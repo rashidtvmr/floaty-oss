@@ -126,6 +126,19 @@ def build_workspace(app):
     sources.pack_start(app.screen_check, False, False, 0)
     # Compatibility alias for existing integrations; this now selects screen capture.
     app.read_screen_check = app.screen_check
+    app.conversation_check = Gtk.CheckButton(label="AI conversation grouping")
+    app.conversation_check.set_tooltip_text(
+        "Audio only. Group rolling transcripts into one AI conversation with a bounded "
+        "memory of this session. Only the transcript and summarized context are sent to "
+        "your provider; raw audio is never uploaded.")
+    app.conversation_check.get_accessible().set_name("AI conversation grouping")
+    app.conversation_check.set_active(True)
+    app.conversation_check.connect("toggled", app.update_start_button)
+    sources.pack_start(app.conversation_check, False, False, 0)
+    app.conversation_hint = label(
+        "Groups selected audio into one conversation · rolling transcripts and a bounded "
+        "memory are sent to your provider; no raw audio upload.")
+    sources.pack_start(app.conversation_hint, False, False, 0)
     source_options = Gtk.Box(spacing=8)
     sources.pack_start(source_options, False, False, 0)
     app.add_button(source_options, "Audio options", app.audio_options)
@@ -269,6 +282,9 @@ def build_workspace(app):
     shortcuts.pack_start(style(label("In-app shortcuts · active while the SocketStream control window is focused.", "ss-small"), "ss-banner"), False, False, 0)
     app.shortcut_enabled = Gtk.CheckButton(label="Enable keyboard shortcuts")
     shortcuts.pack_start(app.shortcut_enabled, False, False, 0)
+    app.global_status = style(label("Global shortcuts: checking…", "ss-small"), "ss-banner")
+    app.global_status.set_line_wrap(True)
+    shortcuts.pack_start(app.global_status, False, False, 0)
     shortcut_card = card(shortcuts)
     grid = Gtk.Grid(column_spacing=18, row_spacing=9)
     shortcut_card.pack_start(grid, False, False, 0)

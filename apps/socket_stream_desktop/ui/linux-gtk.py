@@ -35,6 +35,7 @@ from shortcuts import (  # noqa: E402  (path set just above)
     save_config_file,
     save_cursor_blending,
 )
+from global_shortcuts import Debouncer, GlobalShortcutService  # noqa: E402
 from answer_format import question_title  # noqa: E402
 from ui_theme import style  # noqa: E402
 from provider_settings import (  # noqa: E402  (path set just above)
@@ -65,10 +66,24 @@ def observe_args(provider, interval=5):
 
 def live_start_args(audio, screen, provider, interval=5, force_ocr=False,
                     portal=False, audio_source="system", audio_device="default",
-                    speaker_role="interviewer"):
-    """Build exactly one live pipeline for the selected sources."""
+                    speaker_role="interviewer", conversation=False,
+                    conversation_pause_ms=None):
+    """Build exactly one live pipeline for the selected sources.
+
+    ``conversation`` adds the structured AI conversation grouping flag to an
+    audio pipeline only; the legacy defaults are unchanged when it is omitted.
+    """
     if not audio and not screen:
         raise ValueError("Select audio and/or screen before starting.")
+    if conversation and not audio:
+        raise ValueError("AI conversation grouping needs audio and/or screen selected.")
+    if conversation_pause_ms is not None:
+        try:
+            pause = int(conversation_pause_ms)
+        except (TypeError, ValueError):
+            raise ValueError("Conversation pause must be an integer number of milliseconds.")
+        if not 500 <= pause <= 10000:
+            raise ValueError("Conversation pause must be between 500 and 10000 ms.")
     if audio:
         if audio_source not in ("microphone", "system"):
             raise ValueError("Audio source must be microphone or system.")
@@ -79,18 +94,135 @@ def live_start_args(audio, screen, provider, interval=5, force_ocr=False,
                 "--provider", provider]
         if audio_device:
             args.extend(["--device", audio_device])
+        if conversation:
+            args.append("--conversation")
+            if conversation_pause_ms is not None:
+                args.extend(["--conversation-pause-ms", str(int(conversation_pause_ms))])
         if screen:
             args.extend(["--read-screen", "--read-interval", str(interval)])
             if force_ocr:
                 args.append("--allow-ocr")
+            else:
+                # The OCR checkbox is off: force text-only so a saved config
+                # (ocr.enabled && a11y.ocr_images) cannot silently enable region
+                # OCR or attach a screenshot.
+                args.extend(["--no-vision", "--no-ocr-images"])
         return args
     args = observe_args(provider, interval)
     args[0] = "observe-live"
     if force_ocr:
         args.append("--allow-ocr")
+    else:
+        args.extend(["--no-vision", "--no-ocr-images"])
     if portal:
         args.append("--portal")
     return args
+
+
+def start_description(audio, screen, provider_label, *, audio_source="system",
+                      window_title=None, force_ocr=False, conversation=False,
+                      fallback_profile=""):
+    """Honest, mode-aware description of what an explicit Start will do.
+
+    An explicit Start is the user's authorization for exactly the currently
+    selected sources, so this text is shown as status rather than a second
+    confirmation dialog.
+    """
+    if not audio and not screen:
+        raise ValueError("Select audio and/or screen before starting.")
+    sources = []
+    if audio:
+        sources.append(f"{audio_source} audio")
+    if screen:
+        sources.append(f"selected window: {window_title} (accessibility only, no screenshots)"
+                       if window_title else "foreground screen reading")
+    text = ("Starting " + " and ".join(sources) + ". Answer provider: "
+            + provider_label + ". ")
+    if audio:
+        text += ("Audio is transcribed on device by Moonshine; finalized speech is sent to "
+                 "your selected provider. ")
+        if conversation:
+            text += ("AI conversation grouping is on: rolling transcripts and a bounded memory "
+                     "of this session are sent to your provider as structured batches with "
+                     "summarized context; no raw audio is uploaded. ")
+        else:
+            text += ("AI conversation grouping is off: follow-ups include up to three completed "
+                     "turns from this live session; Start fresh clears that context. ")
+    if screen:
+        if window_title:
+            text += ("Screen reads only the selected window's accessibility text, even when "
+                     "unfocused; no screenshots or OCR. ")
+        else:
+            text += ("Screen reads foreground accessibility text"
+                     + (" and may use local OCR when enabled. " if force_ocr
+                        else "; local OCR and screenshots are off. "))
+        text += ("Screen-only reading is not grouped into an AI conversation yet; each screen "
+                 "question is answered on its own. ")
+    if fallback_profile:
+        text += (f"On failure, saved fallback {fallback_profile} may also receive the "
+                 "question/text and incur charges. ")
+    text += ("Only the currently selected sources are used. Only capture applications where "
+             "assistance is permitted.")
+    return text
+
+
+def manual_capture_args(provider, *, selected_window=False, force_ocr=False, portal=False):
+    """Build the one-shot ``ask`` args for an explicit Capture press.
+
+    Only the visibly configured scope is used. When the "Enable local OCR
+    fallback" checkbox is off the read is forced to accessibility text only:
+    ``--no-vision`` and ``--no-ocr-images`` override any saved config that would
+    otherwise enable region OCR or attach a screenshot, so the visible
+    description ("local OCR and screenshots are off") stays true. A screenshot
+    fallback is never added silently.
+    """
+    args = ["ask", "--read-screen", "--authorized"]
+    if selected_window:
+        # A selected window stays accessibility-text-only regardless of config.
+        args.extend(["--no-vision", "--no-ocr-images"])
+    elif force_ocr:
+        args.append("--allow-ocr")
+        if portal:
+            args.append("--portal")
+    else:
+        # Checkbox off: force text-only even if the config enables region OCR.
+        args.extend(["--no-vision", "--no-ocr-images"])
+        if portal:
+            args.append("--portal")
+    args.extend(["--provider", provider])
+    return args
+
+
+def manual_capture_description(selected_window, window_title, force_ocr):
+    """Honest description of one explicit Capture press."""
+    if selected_window:
+        return (f"Reading only the selected window: {window_title}. "
+                "Accessibility text only; no screenshots or OCR. "
+                "Only capture applications where assistance is permitted.")
+    if force_ocr:
+        return ("Reading foreground accessibility text once. Local OCR and model vision may "
+                "run if no text is readable. Only capture applications where assistance is "
+                "permitted.")
+    return ("Reading foreground accessibility text once. Local OCR and screenshots are off; "
+            "only accessibility text is read. Only capture applications where assistance is "
+            "permitted.")
+
+
+def conversation_hint_text(conversation, audio=True):
+    """Mode-aware privacy hint shown next to the grouping checkbox.
+
+    ``conversation`` mirrors the checkbox; the text changes with the mode so the
+    visible description always matches what Start will actually send. Screen-only
+    runs never group, so the hint says so honestly.
+    """
+    if not audio:
+        return ("AI conversation grouping applies to selected audio only; screen reading is "
+                "not grouped into a conversation yet.")
+    if conversation:
+        return ("Groups selected audio into one conversation · rolling transcripts and a "
+                "bounded memory are sent to your provider; no raw audio upload.")
+    return ("Each finalized utterance is answered on its own · follow-ups include up to three "
+            "completed turns from this session; no raw audio upload.")
 
 
 def start_if_consented(audio, screen, accepted, args, launch):
@@ -227,6 +359,8 @@ def create_window():
             self._stdin_live = False
             self._pause_pending = False
             self._accel_group = None
+            self._global_shortcuts = None
+            self._global_debounce = Debouncer(0.120)
             self._recording_action = ""
             self._navigating = False
             self._syncing_blending = False
@@ -638,9 +772,11 @@ def create_window():
             """Build the shortcut map and register every action.
 
             In-app accelerators are installed on the main window with
-            Gtk.AccelGroup. Out-of-focus global shortcuts are NOT grabbed: they
-            need the desktop's own hotkey tool (see docs/SHORTCUTS.md). The app
-            never installs a grab silently and never bypasses OS permission.
+            Gtk.AccelGroup. When the global backend has been started (only in
+            the real GUI run, never in the test factory) the same configured
+            combinations are also registered out of focus through the desktop's
+            own mechanism; the app never installs a grab silently and never
+            bypasses OS permission.
             """
             self.shortcuts = shortcut_map if shortcut_map is not None else from_config_file()
             self.shortcuts_enabled = enabled if enabled is not None else enabled_from_config_file()
@@ -673,36 +809,92 @@ def create_window():
                 self.remove_accel_group(self._accel_group)
                 self.floating.window.remove_accel_group(self._accel_group)
                 self._accel_group = None
-            if not self.shortcuts_enabled:
-                return
-            group = Gtk.AccelGroup()
-            self._accel_group = group
-            self.add_accel_group(group)
-            self.floating.window.add_accel_group(group)
-            for action in self.shortcuts.actions():
-                accelerator = self.shortcuts.accelerator_for(action)
-                keyval = Gdk.keyval_from_name(gtk_key_name(accelerator.key))
-                if not keyval:
-                    self.write(f"Shortcut for {action} could not be registered.\n")
-                    continue
-                group.connect(
-                    keyval, gtk_modifier_mask(Gdk, accelerator),
-                    Gtk.AccelFlags.VISIBLE,
-                    lambda *_args, name=action: self._run_shortcut(name),
-                )
+            if self.shortcuts_enabled:
+                group = Gtk.AccelGroup()
+                self._accel_group = group
+                self.add_accel_group(group)
+                self.floating.window.add_accel_group(group)
+                for action in self.shortcuts.actions():
+                    accelerator = self.shortcuts.accelerator_for(action)
+                    keyval = Gdk.keyval_from_name(gtk_key_name(accelerator.key))
+                    if not keyval:
+                        self.write(f"Shortcut for {action} could not be registered.\n")
+                        continue
+                    group.connect(
+                        keyval, gtk_modifier_mask(Gdk, accelerator),
+                        Gtk.AccelFlags.VISIBLE,
+                        lambda *_args, name=action: self._run_shortcut(name),
+                    )
+            if self._global_shortcuts is not None:
+                self._global_shortcuts.refresh(self.shortcuts, self.shortcuts_enabled)
+                self._update_global_status()
 
-        def _run_shortcut(self, action):
-            """Dispatch an action from the AccelGroup; never raise into GTK."""
+        def enable_global_shortcuts(self, backend=None):
+            """Start out-of-focus registration; only called from the real GUI run.
+
+            The test factory (``create_window``) never calls this, so unit and
+            GTK checks never spawn a global helper or make a real grab.
+            Registration is asynchronous: this returns immediately with a
+            visible "Registering…" status and the final result arrives through
+            ``_global_shortcuts_updated`` on the GTK main loop.
+            """
+            if self._global_shortcuts is None:
+                self._global_shortcuts = GlobalShortcutService(
+                    self._global_action, backend=backend,
+                    on_update=self._global_shortcuts_updated)
+            self._install_shortcuts(self.shortcuts, self.shortcuts_enabled)
+            return self._global_shortcuts
+
+        def _global_shortcuts_updated(self):
+            """Backend worker thread -> GTK main loop status refresh.
+
+            Called from the registration worker thread (or the main thread when
+            a refresh resolves synchronously), so it only ever marshals onto the
+            main loop; the label is never touched off the main thread.
+            """
+            GLib.idle_add(self._apply_global_status)
+
+        def _apply_global_status(self):
+            self._update_global_status()
+            return False
+
+        def _update_global_status(self):
+            label = getattr(self, "global_status", None)
+            if label is None:
+                return
+            if self._global_shortcuts is None:
+                label.set_text("Global shortcuts: not started yet.")
+            else:
+                label.set_text(self._global_shortcuts.status_text())
+
+        def _global_action(self, action):
+            """Backend thread -> GTK main loop, with a per-action debounce."""
+            if self._exiting:
+                return
+            GLib.idle_add(lambda: (self._dispatch_action(action, "global"), False)[1])
+
+        def _dispatch_action(self, action, source="local"):
+            """Run one shortcut action once, from either the local or global path."""
             # GTK accelerators can run before an Entry's key-press handler.
             # Recording Quit/Start/Stop must never invoke those actions.
-            if (self._exiting or self._recording_action
-                    or (self.is_active() and self.get_focus() in self.shortcut_entries.values())):
+            if self._exiting or self._recording_action:
+                return False
+            if self.is_active() and self.get_focus() in self.shortcut_entries.values():
+                return False
+            # An X11 passive grab is global, so a focused window can see both the
+            # AccelGroup and the grab for one press. Debounce per action so the
+            # action runs once.
+            if not self._global_debounce.allow(action):
                 return False
             try:
                 self.shortcuts.dispatch(self.shortcuts.accelerator_for(action))
             except Exception as exc:  # noqa: BLE001 - a shortcut must not crash the UI
                 self.write(f"Shortcut '{action}' failed: {exc}\n")
             return True
+
+        def _run_shortcut(self, action):
+            """Dispatch an action from the AccelGroup; never raise into GTK."""
+            return self._dispatch_action(action, "local")
 
         def _fill_shortcut_form(self, shortcut_map=None, enabled=None):
             self._cancel_shortcut_recording()
@@ -720,6 +912,12 @@ def create_window():
             entry.set_text(self._recording_previous)
             entry.get_style_context().remove_class("ss-recording")
             self.feedback(self.shortcut_message, "Recording cancelled.")
+            self._resume_global_shortcuts()
+
+        def _resume_global_shortcuts(self):
+            """Re-register the grabs released while recording a new key."""
+            if self._global_shortcuts is not None:
+                self._install_shortcuts(self.shortcuts, self.shortcuts_enabled)
 
         def record_shortcut(self, action):
             self._cancel_shortcut_recording()
@@ -730,6 +928,12 @@ def create_window():
             entry.set_placeholder_text("Press a shortcut…")
             style(entry, "ss-recording")
             entry.grab_focus()
+            if self._global_shortcuts is not None:
+                # An X11 passive grab swallows the key press, so a grabbed
+                # combination could never be recorded. Release the grabs for the
+                # duration of the recording; finish/cancel restores them.
+                self._global_shortcuts.suspend()
+                self._update_global_status()
             self.feedback(self.shortcut_message,
                           f"Press the keys for {ACTION_LABELS[action]}. Escape cancels.")
 
@@ -776,6 +980,7 @@ def create_window():
                 self.feedback(self.shortcut_message, str(exc), error=True)
             else:
                 self.feedback(self.shortcut_message, "Shortcut recorded · Save to apply.")
+            self._resume_global_shortcuts()
             return True
 
         def save_shortcuts(self, _button=None):
@@ -1109,13 +1314,17 @@ def create_window():
             self.start_button.set_sensitive(available and self.proc is None and not self._starting)
             editable = self.proc is None and not self._starting
             for widget in (self.provider, self.profile_select, self.use_codex_button,
-                           self.audio_check, self.screen_check):
+                           self.audio_check, self.screen_check, self.conversation_check):
                 widget.set_sensitive(editable)
             self.sync_panel_session()
+            if hasattr(self, "conversation_hint"):
+                self.conversation_hint.set_text(conversation_hint_text(
+                    bool(self.conversation_check.get_active()), audio))
             if not available and self.proc is None:
                 self.feedback(self.session_message, "Select audio and/or screen before starting.")
             elif self.proc is None:
-                self.feedback(self.session_message, "Selected sources start only after confirmation.")
+                self.feedback(self.session_message,
+                              "Start uses exactly the selected sources; nothing is captured until you press Start.")
 
         def set_status(self, detail=""):
             process_status = capture_status(self.proc, self.stopping)
@@ -1428,8 +1637,10 @@ def create_window():
 
             Inside a live session this is a ``read-screen`` control line (the
             read becomes the question). Otherwise it runs one-shot
-            ``ask --read-screen`` with the same consent confirmation as the
-            observation start.
+            ``ask --read-screen``. An explicit Capture press is the
+            authorization for exactly one read within the visibly configured
+            scope: a selected window stays accessibility-text-only, and the
+            local OCR/screenshot fallback is added only when its checkbox is on.
             """
             proc = self.proc
             if self._stdin_live and proc is not None and proc.poll() is None and proc.stdin is not None:
@@ -1438,25 +1649,21 @@ def create_window():
                     proc.stdin.flush()
                 except (BrokenPipeError, OSError):
                     self.write("Could not request a screen read from the live session.\n")
+                    return
+                self.floating.set_status("Reading the screen once")
                 return
             if proc is not None:
                 self.write("Stop the active operation before running a standalone capture.\n")
                 return
-            explanation = (f"Read only the selected window: {self.question_window_title}? "
-                           "Accessibility text only; no screenshots or OCR. "
-                           if self.question_window_target is not None else
-                    "The app reads foreground accessibility text and, when no text "
-                    "is readable, takes a local screenshot for OCR and model vision. "
-                    )
-            if not self.confirmation("Read the screen once?", explanation +
-                    "Only capture applications where assistance is permitted."):
-                self.set_status("Permission declined")
-                return
-            args = ["ask", "--read-screen", "--authorized", "--allow-ocr",
-                    "--provider", self.selected_provider()]
-            if self.question_window_target is not None:
-                args.remove("--allow-ocr")
-                args.append("--no-vision")
+            selected = self.question_window_target is not None
+            force_ocr = bool(self.force_ocr.get_active())
+            args = manual_capture_args(
+                self.selected_provider(), selected_window=selected,
+                force_ocr=force_ocr, portal=bool(self.portal.get_active()))
+            description = manual_capture_description(selected, self.question_window_title, force_ocr)
+            self.feedback(self.session_message, description)
+            self.write(description + "\n")
+            self.floating.set_status("Reading the screen once")
             if self.run_cli(args):
                 self.show_answer_panel()
 
@@ -1477,34 +1684,33 @@ def create_window():
                 return
             audio = self.audio_check.get_active()
             screen = self.screen_check.get_active()
+            # AI conversation grouping applies to a selected audio pipeline only.
+            conversation = bool(self.conversation_check.get_active()) and audio
             try:
                 args = live_start_args(
                     audio, screen, self.selected_provider(), self.interval.get_value_as_int(),
                     self.force_ocr.get_active(), self.portal.get_active(),
-                    self.audio_source, self.audio_device, self.speaker_role)
+                    self.audio_source, self.audio_device, self.speaker_role,
+                    conversation=conversation)
             except ValueError as exc:
                 self.feedback(self.session_message, str(exc), error=True)
                 return
-            sources = []
-            if audio:
-                sources.append(f"{self.audio_source} audio")
-            if screen:
-                sources.append(f"selected window: {self.question_window_title} (accessibility only, no screenshots)"
-                               if self.question_window_target is not None else "foreground screen reading")
-            explanation = ("Start " + " and ".join(sources) + "? Answer provider: " + self.provider_display() + ". Audio uses local Moonshine; "
-                            "finalized speech is sent to your selected provider. Screen reads "
-                             + ("only the selected window's accessibility text, even when unfocused; no screenshots or OCR. "
-                                if self.question_window_target is not None else
-                                "foreground accessibility text and may use local OCR when enabled. ") +
-                             "New screen questions are sent to the selected AI provider automatically. "
-                             "Follow-ups include up to three completed turns from this live session; Start fresh clears that context. "
-                            + (f"On failure, saved fallback {self.fallback_profile} may also receive the question/text and incur charges. " if self.fallback_profile else "") +
-                            "Only selected sources are used, after confirmation. Only capture "
-                           "applications where assistance is permitted.")
-            accepted = self.confirmation("Start selected sources?", explanation)
-            if not accepted:
-                self.feedback(self.session_message, "Start cancelled. No sources were captured.")
+            # An explicit Start is the user's authorization for exactly these
+            # selected sources; no second confirmation dialog is shown. The
+            # description states the scope honestly in the status area.
+            try:
+                description = start_description(
+                    audio, screen, self.provider_display(),
+                    audio_source=self.audio_source, window_title=self.question_window_title,
+                    force_ocr=self.force_ocr.get_active(), conversation=conversation,
+                    fallback_profile=self.fallback_profile)
+            except ValueError as exc:
+                self.feedback(self.session_message, str(exc), error=True)
                 return
+            self.feedback(self.session_message, description)
+            self.write(description + "\n")
+            self.floating.notice.set_text(description)
+            self.floating.notice.set_visible(True)
             self._starting = True
             generation = self._process_generation
             self._live_mode = True
@@ -1539,7 +1745,7 @@ def create_window():
                         self.floating.notice.set_visible(True)
                     else:
                         self.write("Readiness checks passed. " + " ".join(notes) + "\n")
-                        if start_if_consented(audio, screen, accepted, args, self.run_cli):
+                        if start_if_consented(audio, screen, True, args, self.run_cli):
                             self.show_answer_panel()
                     return False
 
@@ -2276,6 +2482,8 @@ def create_window():
             self._theme_signals = []
             self.stop()
             self.stop_local_ai()
+            if self._global_shortcuts is not None:
+                self._global_shortcuts.stop()
             if self.share_timeout is not None:
                 GLib.source_remove(self.share_timeout)
                 self.share_timeout = None
@@ -2322,7 +2530,14 @@ def _run_gui(guard):
 
     signal.signal(signal.SIGUSR1, lambda *_: GLib.idle_add(window.restore_from_background))
     guard.ready()
+    # Show the window first so the UI is visible immediately, then schedule
+    # global (out-of-focus) registration on the main loop. Registration runs on
+    # a worker thread, so it never blocks Gtk.main and the window stays
+    # responsive while a helper (or the Wayland portal's approval dialog) is
+    # starting. The test factory (create_window) never calls
+    # enable_global_shortcuts, so tests never make a real grab.
     window.show_all()
+    GLib.idle_add(lambda: (window.enable_global_shortcuts(), False)[1])
     if os.environ.get("SOCKET_STREAM_PREVIEW_DEMO") == "1":
         def show_preview():
             window.active_provider = "Local preview · no capture"

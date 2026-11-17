@@ -9,9 +9,11 @@ control window or answer panel is focused. macOS retains twelve Swift actions. S
 **Ctrl+Alt+Up** (`scroll_answer_up`) and **Ctrl+Alt+Down** (`scroll_answer_down`)
 scroll the Linux answer by a readable page. Both can be rebound in Keyboard
 shortcuts. Mouse wheel/trackpad scrolling works over the answer even with cursor
-blending on. Out-of-focus use requires user-managed desktop shortcut bindings;
-the app installs no global key grab. Native macOS does not yet implement these
-two actions.
+blending on. Out-of-focus (global) shortcuts are registered by the Linux app
+through the desktop's own mechanism — X11 passive grabs via an isolated helper,
+or the Wayland `org.freedesktop.portal.GlobalShortcuts` portal when the
+compositor provides it. Conflicts are reported, never stolen, and no OS
+permission is bypassed. Native macOS does not yet implement these two actions.
 
 ## Actions and defaults
 
@@ -53,6 +55,30 @@ provider through **Session → AI provider → Configure**.
 
 Capture behavior is documented separately in
 [GNOME-CAPTURE-EXCLUSION.md](GNOME-CAPTURE-EXCLUSION.md).
+
+## Starting a session and AI conversation grouping
+
+**Start** acts directly: pressing the button or the `start` shortcut begins
+exactly the currently selected sources. There is no second confirmation dialog.
+The empty-source gate (select audio and/or screen), the preflight readiness
+check and the explicit **Use model** gate still apply, and the mandatory OS
+permission prompts (microphone, ScreenCast/portal, accessibility) are never
+bypassed. The status area states the scope honestly before capture begins.
+
+The **AI conversation grouping** checkbox (on by default, audio only) controls
+whether the audio pipeline sends `--conversation`:
+
+- **On** — rolling transcripts and a bounded memory of this session are sent to
+  your provider as structured batches with summarized context. Raw audio is
+  never uploaded; only the on-device Moonshine transcript and summarized context
+  leave the machine.
+- **Off** — each finalized utterance is answered on its own; follow-ups include
+  up to three completed turns from this live session. **Start fresh** clears
+  that context.
+
+The hint next to the checkbox updates with the mode. Screen-only runs are not
+grouped into a conversation yet; each screen question is answered on its own,
+and the UI says so. The checkbox is disabled while a session is active.
 
 ## Editing shortcuts
 
@@ -100,7 +126,8 @@ Rules:
 - On Linux, portable Meta/Cmd/Super/Win means the physical **Super** key.
 - Duplicates and invalid entries are rejected. The CLI reports malformed config;
   desktop shortcut loading falls back to defaults so the app remains usable.
-- `shortcuts.enabled = false` disables accelerators, leaving buttons available.
+- `shortcuts.enabled = false` disables accelerators and releases any global
+  grabs, leaving buttons available.
 
 ### Shared persistence and appearance
 
@@ -149,10 +176,40 @@ a snapshot. `hotkeys init --force` only resets bindings and enables them.
 ### Linux — X11
 
 `Gtk.AccelGroup` is attached to the **main/control window**. The non-activating
-answer panel does not register a separate accelerator group. Out-of-focus global
-shortcuts are not registered by SocketStream.
+answer panel does not register a separate accelerator group.
 
-For user-managed registration, `hotkeys print` emits an `sxhkdrc` block:
+When shortcuts are enabled, the app also registers the same configured
+combinations as **X11 passive grabs** (`XGrabKey`) through an isolated helper
+process that uses `ctypes`/libX11 on its own X connection. The helper grabs only
+the configured combinations, plus their CapsLock/NumLock variants, and reports
+per-action results in the **Keyboard shortcuts** page:
+
+- A combination another client already owns fails with `BadAccess` and is
+  reported as a conflict; it is **never stolen**, so a reserved compositor
+  binding is left untouched.
+- Registration is released when you **exit** the app, **disable** shortcuts in
+  Settings, or **Save** a rebind (a rebind releases the previous grab first).
+  Stopping a capture session does **not** release the grabs: the global Start
+  shortcut stays available so you can start again.
+- While you are **recording a new key** the grabs are released temporarily and
+  restored when the recording finishes or is cancelled. A passive grab would
+  otherwise swallow the very combination you are trying to press.
+- Registration is asynchronous: the **Keyboard shortcuts** page shows
+  "Registering…" while the helper starts and the final per-action result when it
+  is ready, so a slow helper (or the portal's own approval dialog) never freezes
+  the window.
+- If the app exits or crashes, the helper sees its stdin pipe close and releases
+  the grab (or aborts the portal session) instead of leaving a stale binding.
+- No capture, AI request or OS permission bypass happens in the helper. A grab
+  registered while another application is focused is the desktop's own passive
+  grab; it does not grant screen or audio access.
+
+On a native Wayland session the app does **not** fall back to XWayland grabs
+(they only reach the compositor while an XWayland window is focused). It uses
+the portal instead (below), and reports global shortcuts as unavailable when the
+portal is missing.
+
+For a user-managed alternative, `hotkeys print` still emits an `sxhkdrc` block:
 
 ```text
 ctrl + alt + s
@@ -162,16 +219,33 @@ ctrl + alt + s
 The anchored pattern selects one-word status titles (`Stopped`, `Active`,
 `Stopping`), excluding `SocketStream — Practice Answer`. Merge the block into
 your `sxhkdrc` if desired. This forwarding path depends on desktop grabs and XKB
-symbol synthesis; it is not an app-owned global binding. SocketStream installs
-nothing automatically.
+symbol synthesis; it is an alternative to the app-owned grab, not a replacement
+for it.
 
 ### Linux — Wayland
 
-Out-of-focus shortcuts need compositor settings or the
-`org.freedesktop.portal.GlobalShortcuts` portal. SocketStream does not register
-with that portal. In-app shortcuts operate with the control window focused;
-GNOME uses the app's XWayland window. Native Wayland compositor-specific global
-registration remains unimplemented.
+Out-of-focus shortcuts use the `org.freedesktop.portal.GlobalShortcuts` portal
+through an isolated helper when the compositor provides it. The compositor owns
+the binding and may show its own approval dialog; a refused or reserved binding
+is reported, never forced, and the app never bypasses that decision.
+
+This path is **best-effort and not yet verified on a real compositor**. If the
+portal or `python3-dbus` is unavailable the app reports global shortcuts as
+unavailable (it does not pretend they work) and does not fall back to XWayland
+grabs. In-app shortcuts operate with the control window focused; GNOME uses the
+app's XWayland window. Native Wayland compositor-specific global registration
+remains best-effort.
+
+### Verification
+
+`tests/gtk_global_shortcut_checks.py` is the opt-in real-desktop check. Under
+Xvfb or a real X11 session it drives the controller (direct Start without a
+confirmation dialog, the empty-source gate, the conversation flag, the manual
+Capture scope), injects a fake backend to prove the wiring makes no real grab,
+and makes **real** `XGrabKey` grabs to prove conflict reporting, release/rebind
+and — with `xdotool` — that a grab fires while a separate external window is
+focused. It is skipped without GTK/X11. The Wayland portal path is not exercised
+there and remains unverified.
 
 ### macOS
 

@@ -345,21 +345,28 @@ class ManualQuestionDispatch(unittest.TestCase):
         tree = ast.parse((ROOT / "apps/socket_stream_desktop/ui/linux-gtk.py").read_text())
         function = next(node for node in ast.walk(tree)
                         if isinstance(node, ast.FunctionDef) and node.name == name)
-        scope = {"sanitize_manual_question": GTK.sanitize_manual_question}
+        scope = {"sanitize_manual_question": GTK.sanitize_manual_question,
+                 "manual_capture_args": GTK.manual_capture_args,
+                 "manual_capture_description": GTK.manual_capture_description}
         exec(compile(ast.Module(body=[function], type_ignores=[]), name, "exec"), scope)
         return scope[name]
 
-    def controller(self, proc=None, stdin_live=False):
+    def controller(self, proc=None, stdin_live=False, force_ocr=False, portal=False):
         sent, launched, shown, messages, confirmed = [], [], [], [], []
         fake = SimpleNamespace(
             proc=proc, _stdin_live=stdin_live,
             question_window_target=None, question_window_title="",
+            session_message=object(),
             write=lambda text: messages.append(text),
             run_cli=lambda args: (launched.append(args) or True),
             selected_provider=lambda: "mock",
             show_answer_panel=lambda: shown.append(True),
             confirmation=lambda title, text: confirmed.append((title, text)) or self.confirm_result,
             set_status=lambda status: messages.append(f"status:{status}"),
+            floating=SimpleNamespace(set_status=lambda status: messages.append(f"status:{status}")),
+            feedback=lambda label, text, error=False: messages.append(text),
+            force_ocr=SimpleNamespace(get_active=lambda: force_ocr),
+            portal=SimpleNamespace(get_active=lambda: portal),
         )
         return fake, SimpleNamespace(sent=sent, launched=launched, shown=shown,
                                      messages=messages, confirmed=confirmed)
@@ -412,31 +419,50 @@ class ManualQuestionDispatch(unittest.TestCase):
         self.assertEqual(lines, ["read-screen\n"])
         self.assertEqual(seen.launched, [])
 
-    def test_standalone_capture_confirms_then_runs_authorized_ask(self):
+    def test_standalone_capture_acts_directly_with_configured_scope(self):
         fake, seen = self.controller()
         self._method("manual_capture")(fake)
-        self.assertEqual(len(seen.confirmed), 1)
+        # An explicit Capture press is the authorization; no second dialog.
+        self.assertEqual(seen.confirmed, [])
         self.assertEqual(seen.launched,
-                         [["ask", "--read-screen", "--authorized", "--allow-ocr",
+                         [["ask", "--read-screen", "--authorized",
+                           "--no-vision", "--no-ocr-images",
                            "--provider", "mock"]])
         self.assertEqual(seen.shown, [True])
 
-    def test_standalone_capture_respects_declined_consent(self):
-        self.confirm_result = False
-        fake, seen = self.controller()
+    def test_standalone_capture_never_adds_unselected_screenshot_fallback(self):
+        # OCR/screenshot fallback is off unless its visible checkbox is on, and
+        # when it is off the arguments pin pixels off even if a saved config
+        # enables region OCR.
+        fake, seen = self.controller(force_ocr=False)
         self._method("manual_capture")(fake)
-        self.assertEqual(seen.launched, [])
-        self.assertIn("status:Permission declined", seen.messages)
+        self.assertNotIn("--allow-ocr", seen.launched[0])
+        self.assertIn("--no-vision", seen.launched[0])
+        self.assertIn("--no-ocr-images", seen.launched[0])
+        fake, seen = self.controller(force_ocr=True)
+        self._method("manual_capture")(fake)
+        self.assertIn("--allow-ocr", seen.launched[0])
+        self.assertNotIn("--no-ocr-images", seen.launched[0])
 
-    def test_selected_window_capture_consent_and_no_pixel_arguments(self):
+    def test_standalone_capture_uses_portal_only_when_configured(self):
+        fake, seen = self.controller(portal=True)
+        self._method("manual_capture")(fake)
+        self.assertIn("--portal", seen.launched[0])
+        fake, seen = self.controller(portal=False)
+        self._method("manual_capture")(fake)
+        self.assertNotIn("--portal", seen.launched[0])
+
+    def test_selected_window_capture_describes_policy_and_uses_no_pixel_arguments(self):
         fake, seen = self.controller()
         fake.question_window_target = '[":1.99","/window/1"]'
         fake.question_window_title = "Practice fixture"
         self._method("manual_capture")(fake)
-        self.assertIn("Practice fixture", seen.confirmed[0][1])
-        self.assertIn("no screenshots", seen.confirmed[0][1])
+        self.assertEqual(seen.confirmed, [])
+        self.assertTrue(any("Practice fixture" in text for text in seen.messages))
+        self.assertTrue(any("no screenshots" in text for text in seen.messages))
         self.assertNotIn("--allow-ocr", seen.launched[0])
         self.assertIn("--no-vision", seen.launched[0])
+        self.assertIn("--no-ocr-images", seen.launched[0])
 
 
 if __name__ == "__main__":
