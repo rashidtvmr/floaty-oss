@@ -1,0 +1,86 @@
+name: Runner diagnostics
+
+# Ordinary, read-only diagnostics for the dedicated self-hosted release
+# runners. Manual dispatch only, so it can never be reached by a fork pull
+# request. It installs nothing, registers nothing and reads no secrets: it only
+# reports which tools are present and whether the host architecture matches the
+# bundle it is expected to build.
+#
+# Two gates protect the self-hosted hosts: a hosted `guard` job refuses any ref
+# other than the default branch, and each self-hosted job uses the `release`
+# environment so a required reviewer must approve it. The guard is
+# defense-in-depth only (a maintainer can dispatch a branch whose workflow file
+# has itself been modified); the environment approval and the repository-level
+# runner scope are the real controls. This repository belongs to a personal user
+# account, so there is no organization runner group to isolate it. See
+# docs/CI-CD.md.
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: 'Runner platform to inspect'
+        required: true
+        type: choice
+        options:
+          - macos
+          - linux
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runner-diagnostics-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Defense-in-depth only. A workflow_dispatch can only be started by a user
+  # with write access, and this guard refuses any ref other than the default
+  # branch. It cannot protect against a maintainer who dispatches a branch whose
+  # workflow file has itself been modified: the real controls are the
+  # repository-level runner scope, protected branches and tags, and maintainer
+  # discipline. The repository is owned by a personal user account, so there is
+  # no organization runner group or allowlist to rely on (see docs/CI-CD.md).
+  guard:
+    name: Require the default branch
+    runs-on: ubuntu-latest
+    steps:
+      - name: Refuse non-default refs
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REF: ${{ github.ref }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -eu
+          if [ "$REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::Runner diagnostics may only be dispatched from the default branch ($DEFAULT_BRANCH), not $REF"
+            exit 1
+          fi
+          echo "Diagnostics requested from $REF by $ACTOR"
+
+  macos:
+    name: macOS arm64 runner
+    needs: guard
+    if: ${{ inputs.platform == 'macos' }}
+    runs-on: [self-hosted, macOS, ARM64, socketstream]
+    environment: release
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout v4, commit-pinned
+        with:
+          persist-credentials: false
+      - name: Diagnostics
+        run: ./scripts/ci-runner-diagnostics.sh --platform macos
+
+  linux:
+    name: Linux x86_64 runner
+    needs: guard
+    if: ${{ inputs.platform == 'linux' }}
+    runs-on: [self-hosted, Linux, X64, socketstream]
+    environment: release
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout v4, commit-pinned
+        with:
+          persist-credentials: false
+      - name: Diagnostics
+        run: ./scripts/ci-runner-diagnostics.sh --platform linux

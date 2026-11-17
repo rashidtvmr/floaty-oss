@@ -1,0 +1,388 @@
+name: Release
+
+# Publishing happens only for version tags (v*) or an explicit, authorized
+# manual dispatch. There is no branch or main auto-publishing.
+#
+# Security model:
+#   * This is the only workflow that references self-hosted runners.
+#   * It never runs on pull_request, so a fork pull request cannot reach a
+#     self-hosted machine through this file.
+#   * Every job that touches a self-hosted runner uses the `release`
+#     environment, which must be configured with required reviewers.
+#   * Builders get contents: read only. Only the hosted publisher can write.
+on:
+  push:
+    tags:
+      - 'v[0-9]*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing version tag to release (for example v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# One release per tag. Never cancel a release in progress: a cancelled run
+# must not be replaced by a partial one, and unrelated tags are unaffected.
+concurrency:
+  group: release-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    name: Validate release request
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+    steps:
+      - name: Resolve and validate the release tag
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -eu
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          # Reject anything that is not a plain printable tag before matching.
+          # This blocks newlines and shell/output injection in the tag value.
+          case "$TAG" in
+            *[!A-Za-z0-9.+-]*)
+              echo "::error::Release tag contains unsupported characters: '$TAG'"
+              exit 1
+              ;;
+          esac
+          # Anchored strict semver: vMAJOR.MINOR.PATCH with an optional
+          # prerelease (-rc1) and optional build metadata (+build). A tag such as
+          # v1.2.3-rc1 is accepted but is published as a prerelease, never as the
+          # latest stable release.
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?(\+[0-9A-Za-z.]+)?$'; then
+            echo "::error::Release tag must be strict semver like v1.2.3 or v1.2.3-rc1 (got '$TAG')"
+            exit 1
+          fi
+          VERSION=${TAG#v}
+          # A prerelease has a '-' before any '+' build metadata; build metadata
+          # alone (v1.2.3+build) is still a stable release.
+          CORE=${VERSION%%+*}
+          case "$CORE" in
+            *-*) PRERELEASE=true ;;
+            *) PRERELEASE=false ;;
+          esac
+          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
+          printf 'version=%s\n' "$VERSION" >> "$GITHUB_OUTPUT"
+          printf 'prerelease=%s\n' "$PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "Releasing $TAG (version=$VERSION prerelease=$PRERELEASE)"
+
+  build-macos-arm64:
+    name: macOS arm64 bundle
+    needs: guard
+    runs-on: [self-hosted, macOS, ARM64, socketstream]
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout v4, commit-pinned
+        with:
+          ref: ${{ needs.guard.outputs.tag }}
+          persist-credentials: false
+          clean: false
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # dtolnay/rust-toolchain stable, commit-pinned
+        with:
+          components: rustfmt, clippy
+      - name: Scoped clean of prior release outputs
+        env:
+          SOCKET_STREAM_DIST_DIR: ${{ runner.temp }}/socketstream-dist
+        run: ./scripts/ci-clean-build-outputs.sh
+      - name: Runner preflight (fail closed on missing tooling)
+        run: ./scripts/ci-runner-diagnostics.sh --platform macos --strict
+      - name: Rust gates
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+      - name: Python unit and acceptance suites
+        run: ./scripts/ci-run-python-tests.sh --all
+      - name: Build macOS bundle (no install)
+        env:
+          SOCKET_STREAM_DIST_DIR: ${{ runner.temp }}/socketstream-dist
+        run: |
+          mkdir -p "$SOCKET_STREAM_DIST_DIR"
+          ./scripts/build-macos-app.sh --no-install --release
+      - name: Package bundle
+        env:
+          SOCKET_STREAM_DIST_DIR: ${{ runner.temp }}/socketstream-dist
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: |
+          set -eu
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$SOCKET_STREAM_DIST_DIR/SocketStream.app" \
+            "$SOCKET_STREAM_DIST_DIR/socket_stream-$VERSION-macos-arm64.zip"
+      - name: Verify bundle and write manifest
+        env:
+          SOCKET_STREAM_DIST_DIR: ${{ runner.temp }}/socketstream-dist
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: |
+          ./scripts/ci-verify-bundle.sh macos \
+            --app "$SOCKET_STREAM_DIST_DIR/SocketStream.app" \
+            --zip "$SOCKET_STREAM_DIST_DIR/socket_stream-$VERSION-macos-arm64.zip" \
+            --arch arm64 \
+            --version "$VERSION" \
+            --manifest "$SOCKET_STREAM_DIST_DIR/release-manifest-macos-arm64.json"
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact v4, commit-pinned
+        with:
+          name: macos-arm64
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            ${{ runner.temp }}/socketstream-dist/socket_stream-*-macos-arm64.zip
+            ${{ runner.temp }}/socketstream-dist/socket_stream-*-macos-arm64.zip.sha256
+            ${{ runner.temp }}/socketstream-dist/release-manifest-macos-arm64.json
+
+  build-linux-x86_64:
+    name: Linux x86_64 bundle
+    needs: guard
+    runs-on: [self-hosted, Linux, X64, socketstream]
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout v4, commit-pinned
+        with:
+          ref: ${{ needs.guard.outputs.tag }}
+          persist-credentials: false
+          clean: false
+      - name: Install Rust with the musl target
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # dtolnay/rust-toolchain stable, commit-pinned
+        with:
+          targets: x86_64-unknown-linux-musl
+          components: rustfmt, clippy
+      - name: Scoped clean of prior release outputs
+        env:
+          SOCKET_STREAM_DIST_DIR: ${{ runner.temp }}/socketstream-dist
+        run: ./scripts/ci-clean-build-outputs.sh
+      - name: Runner preflight (fail closed on missing tooling)
+        run: ./scripts/ci-runner-diagnostics.sh --platform linux --strict
+      - name: Rust gates
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+      - name: Python unit and acceptance suites
+        run: ./scripts/ci-run-python-tests.sh --all
+      - name: Headless GTK checks
+        run: ./scripts/ci-gtk-smoke.sh
+      - name: Build native Moonshine runtime for x86_64
+        env:
+          SOCKET_STREAM_BUILD_PYTHON: python3.12
+        run: python3.12 scripts/build-moonshine.py
+      - name: Build portable Linux archive
+        env:
+          SOCKET_STREAM_DIST_DIR: ${{ runner.temp }}/socketstream-dist
+        run: |
+          mkdir -p "$SOCKET_STREAM_DIST_DIR"
+          ./scripts/build-linux-release.sh x86_64
+      - name: Give the archive its versioned release name
+        env:
+          SOCKET_STREAM_DIST_DIR: ${{ runner.temp }}/socketstream-dist
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: |
+          set -eu
+          SRC=$(ls "$SOCKET_STREAM_DIST_DIR"/socket_stream_linux-x86_64-*.tar.gz | head -n1)
+          cp "$SRC" "$SOCKET_STREAM_DIST_DIR/socket_stream-$VERSION-linux-x86_64.tar.gz"
+      - name: Verify bundle and write manifest
+        env:
+          SOCKET_STREAM_DIST_DIR: ${{ runner.temp }}/socketstream-dist
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: |
+          ./scripts/ci-verify-bundle.sh linux \
+            --archive "$SOCKET_STREAM_DIST_DIR/socket_stream-$VERSION-linux-x86_64.tar.gz" \
+            --arch x86_64 \
+            --version "$VERSION" \
+            --manifest "$SOCKET_STREAM_DIST_DIR/release-manifest-linux-x86_64.json"
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact v4, commit-pinned
+        with:
+          name: linux-x86_64
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            ${{ runner.temp }}/socketstream-dist/socket_stream-*-linux-x86_64.tar.gz
+            ${{ runner.temp }}/socketstream-dist/socket_stream-*-linux-x86_64.tar.gz.sha256
+            ${{ runner.temp }}/socketstream-dist/release-manifest-linux-x86_64.json
+
+  publish:
+    name: Publish GitHub release
+    # Both platform builds must succeed before anything is published, so a
+    # partial release is never presented as complete.
+    needs: [guard, build-macos-arm64, build-linux-x86_64]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout v4, commit-pinned
+        with:
+          ref: ${{ needs.guard.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # actions/download-artifact v4, commit-pinned
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Resolve the commit the tag points at
+        id: tagcommit
+        env:
+          TAG: ${{ needs.guard.outputs.tag }}
+        run: |
+          set -eu
+          COMMIT=$(git rev-parse "$TAG^{commit}")
+          printf 'commit=%s\n' "$COMMIT" >> "$GITHUB_OUTPUT"
+          echo "Tag $TAG resolves to $COMMIT"
+      - name: Verify release assets (fail closed)
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+          EXPECTED_COMMIT: ${{ steps.tagcommit.outputs.commit }}
+        run: ./scripts/ci-verify-release-assets.sh release-assets "$VERSION" "$EXPECTED_COMMIT"
+      - name: Generate release notes
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+          TAG: ${{ needs.guard.outputs.tag }}
+          COMMIT: ${{ steps.tagcommit.outputs.commit }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          PREVIOUS=$(git describe --tags --abbrev=0 "$TAG^" 2>/dev/null || true)
+          # Curated CHANGELOG.md / RELEASE-HIGHLIGHTS.md sections are
+          # auto-detected by the script when those files exist.
+          python3 scripts/release-notes.py \
+            --tag "$TAG" \
+            --version "$VERSION" \
+            --commit "$COMMIT" \
+            --manifest release-assets \
+            --repo "$GITHUB_REPOSITORY" \
+            --previous-tag "$PREVIOUS" \
+            --out release-notes.md
+          cat release-notes.md
+      - name: Refuse to overwrite an existing release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.guard.outputs.tag }}
+        run: |
+          set -eu
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::release $TAG already exists; refusing to overwrite verified assets"
+            exit 1
+          fi
+      # Atomic publish: an empty draft is created first, then the exact verified
+      # asset list is uploaded, then the upload is confirmed, and only then is
+      # the draft made public. A failure at any point leaves a draft, never a
+      # visible partial release, and the guard above still blocks a retry only
+      # while a release exists.
+      - name: Create an empty draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.guard.outputs.tag }}
+        run: |
+          set -eu
+          gh release create "$TAG" \
+            --draft \
+            --verify-tag \
+            --title "SocketStream $TAG" \
+            --notes-file release-notes.md
+          # Ownership marker, written only after the draft exists, so cleanup
+          # never deletes a release this run did not create.
+          printf '%s\n' "$TAG" > .release-draft-created
+      - name: Upload the verified assets to the draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.guard.outputs.tag }}
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: |
+          set -eu
+          gh release upload "$TAG" \
+            "release-assets/socket_stream-$VERSION-macos-arm64.zip" \
+            "release-assets/socket_stream-$VERSION-macos-arm64.zip.sha256" \
+            "release-assets/socket_stream-$VERSION-linux-x86_64.tar.gz" \
+            "release-assets/socket_stream-$VERSION-linux-x86_64.tar.gz.sha256" \
+            "release-assets/SHA256SUMS" \
+            "release-assets/release-manifest.json"
+      - name: Verify the upload is complete before publishing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.guard.outputs.tag }}
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: |
+          set -eu
+          gh release view "$TAG" --json assets --jq '.assets[].name' | sort > uploaded.txt
+          cat > expected.txt <<EOF
+          SHA256SUMS
+          release-manifest.json
+          socket_stream-$VERSION-linux-x86_64.tar.gz
+          socket_stream-$VERSION-linux-x86_64.tar.gz.sha256
+          socket_stream-$VERSION-macos-arm64.zip
+          socket_stream-$VERSION-macos-arm64.zip.sha256
+          EOF
+          sort -o expected.txt expected.txt
+          if ! diff -u expected.txt uploaded.txt; then
+            echo "::error::the draft release is missing uploaded assets; refusing to publish"
+            exit 1
+          fi
+      - name: Publish the draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.guard.outputs.tag }}
+          PRERELEASE: ${{ needs.guard.outputs.prerelease }}
+        run: |
+          set -eu
+          if [ "$PRERELEASE" = "true" ]; then
+            gh release edit "$TAG" --draft=false --prerelease --latest=false
+          else
+            gh release edit "$TAG" --draft=false --latest
+          fi
+          rm -f .release-draft-created
+      - name: Clean up a draft created by this run
+        # Run on every non-successful outcome, including cancellation, so a
+        # cancelled run cannot leave an orphan draft behind. This is a no-op
+        # unless this run's own ownership marker exists, and it deletes only a
+        # release that is still a draft, so a step failure after a successful
+        # publish can never delete the now-public release.
+        if: ${{ always() }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.guard.outputs.tag }}
+        run: |
+          set -eu
+          if [ ! -f .release-draft-created ]; then
+            echo "No draft was created by this run; nothing to clean up"
+            exit 0
+          fi
+          # Delete only a release this run created that is still a draft. If the
+          # publish step already succeeded (or a later step failed), the release
+          # is public and must never be deleted by cleanup.
+          is_draft=$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null || echo "")
+          case "$is_draft" in
+            true)
+              echo "Removing the draft this run created for $TAG"
+              gh release delete "$TAG" --yes
+              ;;
+            false)
+              echo "Release $TAG is already published; refusing to delete it"
+              ;;
+            *)
+              echo "Release $TAG is gone or unreadable; nothing to clean up"
+              ;;
+          esac
