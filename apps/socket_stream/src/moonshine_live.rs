@@ -699,6 +699,9 @@ async fn run_session(
     )?;
     let mut organizer = crate::conversation::Conversation::default();
     let mut structured_active = false;
+    // Origin of the in-flight structured request, so the batch event reports the
+    // real source (manual/accessibility/ocr/…) instead of the audio label.
+    let mut structured_source = String::new();
     if device.trim().is_empty() || device.len() > 1024 || device.contains('\0') {
         return Err("Invalid audio device.".into());
     }
@@ -772,6 +775,7 @@ async fn run_session(
             answer_id = format!("manual-{manual_number}");
             structured_active = conversation_mode;
             if conversation_mode {
+                structured_source = $source.to_string();
                 let input = organizer.input(
                     &$text,
                     &screen_context,
@@ -984,6 +988,7 @@ async fn run_session(
                     request += 1;
                     answer_id = format!("batch-{request}");
                     structured_active = true;
+                    structured_source = label.to_string();
                     let input = organizer.input(&prompt, &screen_context, &format!("{:?}",turn_gate.role).to_lowercase(), false);
                     emitter.send("conversation_processing", label, Some(&answer_id), None)?;
                     let (task, rx) = start_conversation(provider.clone(), input);
@@ -1024,7 +1029,7 @@ async fn run_session(
                             match organizer.accept(&view.text) {
                                 Ok(batch) => {
                                     let text = serde_json::to_string(&batch).map_err(|_| "Cannot encode conversation batch")?;
-                                    emitter.send("conversation_batch", label, Some(&answer_id), Some(&text))?;
+                                    emitter.send("conversation_batch", &structured_source, Some(&answer_id), Some(&text))?;
                                 }
                                 Err(error) => emitter.send("conversation_failed", "provider", Some(&answer_id), Some(error))?,
                             }
