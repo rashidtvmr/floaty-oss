@@ -22,9 +22,20 @@ runs them:
   status label is only written from the main loop) but **not** that a grab fires
   while another application is focused.
 * ``X11PassiveGrabChecks`` makes **real** ``XGrabKey`` grabs through the isolated
-  helper and, when ``xdotool`` is installed, presses the key while a separate
-  external window is focused. A fake backend cannot establish this; only a real
-  X11 session can. It is skipped elsewhere.
+  helper. When ``xdotool`` is installed it also gives a separate external window
+  input focus with ``XSetInputFocus`` (``xdotool windowfocus --sync``), verifies
+  it with ``XGetInputFocus``, and presses the key through XTEST (libXtst). No
+  window manager is needed: ``windowactivate``/``_NET_ACTIVE_WINDOW`` are not
+  used, so this runs under a bare Xvfb. A fake backend cannot establish this;
+  only a real X11 session can. It is skipped elsewhere.
+
+  The firing check presses the **actual default Start combination**
+  (``Ctrl+Alt+S``), not an F-key. On Linux the X server reserves
+  ``Ctrl+Alt+F1``..``Ctrl+Alt+F12`` for virtual-terminal switching
+  (``XF86Switch_VT_n``) and consumes them before a passive ``XGrabKey`` grab can
+  fire, so those combinations are neither shipped defaults nor valid stand-ins
+  for an out-of-focus grab. F-keys are only used for the conflict/rebind check,
+  which does not depend on the key actually firing.
 
 The Wayland ``org.freedesktop.portal.GlobalShortcuts`` path is **not** exercised
 here: it needs a live compositor with the portal. It remains unverified.
@@ -306,8 +317,10 @@ def _x11_grab_available():
     try:
         if not backend.helper_path().is_file():
             return False
-        # A real grab needs libX11 and an X display; probe by asking the helper.
-        results = start_and_wait(backend, [("start", Accelerator.parse("ctrl+alt+f12"))])
+        # Probe with the real default Start combination. A real grab needs
+        # libX11 and an X display; asking the helper to grab it verifies both.
+        accelerator = ShortcutMap.defaults().accelerator_for("start")
+        results = start_and_wait(backend, [("start", accelerator)])
     except Exception:  # noqa: BLE001 - any failure means we cannot run here
         return False
     finally:
@@ -324,6 +337,10 @@ class X11PassiveGrabChecks(unittest.TestCase):
     application is focused. They are skipped without a real X11 session.
     """
 
+    # Used only by the conflict/rebind check, which needs any free combination
+    # and does not press the key. F-keys must not be used for the firing check:
+    # the X server reserves Ctrl+Alt+F1..F12 for VT switching and consumes them
+    # before a passive grab can fire.
     CANDIDATES = ("ctrl+alt+f9", "ctrl+alt+f10", "ctrl+alt+f11", "ctrl+alt+f12")
 
     def _free_combo(self):
@@ -351,47 +368,155 @@ class X11PassiveGrabChecks(unittest.TestCase):
         rebound = start_and_wait(third, [("start", Accelerator.parse(combo))])
         self.assertTrue(rebound[0].ok, "releasing the grab must free the combination")
 
-    @unittest.skipUnless(shutil.which("xdotool"), "xdotool is required to synthesize a key press")
+    @unittest.skipUnless(shutil.which("xdotool"), "xdotool is required for window focus")
     def test_grab_fires_while_an_external_window_is_focused(self):
-        combo, probe = self._free_combo()
-        probe.stop()
+        # Press the shipped Start binding, not an F-key stand-in. On Linux the X
+        # server reserves Ctrl+Alt+F1..F12 for virtual-terminal switching and
+        # consumes them before a passive XGrabKey can fire, so they can neither
+        # prove out-of-focus firing nor represent a binding users would ship.
+        accelerator = ShortcutMap.defaults().accelerator_for("start")
         fired = []
         backend = gs.X11GrabBackend(timeout=3.0)
         self.addCleanup(backend.stop)
-        results = start_and_wait(backend, [("start", Accelerator.parse(combo))], fired.append)
-        self.assertTrue(results[0].ok)
+        results = start_and_wait(backend, [("start", accelerator)], fired.append)
+        self.assertTrue(results and results[0].ok,
+                        f"default Start {accelerator.display()} must grab freely on Xvfb: {results!r}")
 
+        title = "SocketStream external focus fixture 20261117"
         fixture = subprocess.Popen(
             [sys.executable, "-c", (
                 "import gi; gi.require_version('Gtk','3.0'); from gi.repository import Gtk, GLib\n"
-                "w = Gtk.Window(title='SocketStream external focus fixture 20261117')\n"
+                f"w = Gtk.Window(title={title!r})\n"
                 "w.set_default_size(400, 200); w.show_all()\n"
                 "GLib.timeout_add_seconds(20, lambda: Gtk.main_quit() or False); Gtk.main()\n")],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(fixture.terminate)
-        window_id = None
-        for _ in range(40):
-            found = subprocess.run(
-                ["xdotool", "search", "--name", "SocketStream external focus fixture 20261117"],
-                capture_output=True, text=True)
-            ids = found.stdout.split()
-            if ids:
-                window_id = ids[0]
-                break
-            time.sleep(0.25)
-        if window_id is None:
-            self.skipTest("the external focus fixture window never appeared")
-        subprocess.run(["xdotool", "windowactivate", "--sync", window_id], check=False)
-        # Confirm the fixture, not our app, owns the focus.
-        active = subprocess.run(["xdotool", "getactivewindow"], capture_output=True, text=True)
-        if active.stdout.strip() != window_id:
-            self.skipTest("could not focus the external fixture window")
-        subprocess.run(["xdotool", "key", "--clearmodifiers", combo], check=False)
+
+        # Give the fixture input focus directly with XSetInputFocus. This is the
+        # WM-independent path: ``windowactivate`` needs _NET_ACTIVE_WINDOW, which
+        # Xvfb without a window manager does not provide, but XSetInputFocus is
+        # core X11 and needs no WM.
+        window_id = self._wait_for_viewable_window(title)
+        self.assertIsNotNone(window_id, "the external focus fixture window never appeared")
+        self.assertTrue(self._focus_window(window_id),
+                        "could not give the external fixture window input focus")
+        # Independently confirm the fixture — not our app — owns the input focus,
+        # reading it back with XGetInputFocus (falling back to xdotool).
+        self.assertEqual(self._input_focus(), window_id,
+                         "the external fixture must own the X input focus")
+
+        # XTest synthesizes the press through the normal input pipeline, so the
+        # passive grab fires no matter which window is focused. xdotool's own
+        # ``key`` command is not used for this: on this build it delivers a
+        # synthetic event to the focused window, and synthetic events do not
+        # trigger passive grabs.
+        self._xtest_key(accelerator)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline and not fired:
             time.sleep(0.1)
         self.assertEqual(fired, ["start"],
                          "the grab must fire while another application is focused")
+
+    @staticmethod
+    def _xtest_key(accelerator):
+        """Press the accelerator through XTEST (libXtst).
+
+        XTEST fake input is processed as if it came from the keyboard, so a
+        passive ``XGrabKey`` grab activates. The keysym and modifiers are mapped
+        with the same names the grab helper uses (e.g. ``s`` and ``Control_L``),
+        so the synthesized event.state matches the registered modifier mask.
+        """
+        import ctypes
+        import ctypes.util
+
+        xlib = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
+        xtst = ctypes.CDLL(ctypes.util.find_library("Xtst") or "libXtst.so.6")
+        xlib.XOpenDisplay.restype = ctypes.c_void_p
+        xlib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        xlib.XStringToKeysym.restype = ctypes.c_ulong
+        xlib.XStringToKeysym.argtypes = [ctypes.c_char_p]
+        xlib.XKeysymToKeycode.restype = ctypes.c_ubyte
+        xlib.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        xlib.XSync.restype = ctypes.c_int
+        xlib.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        xtst.XTestFakeKeyEvent.restype = ctypes.c_int
+        xtst.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                           ctypes.c_int, ctypes.c_ulong]
+
+        display = xlib.XOpenDisplay(None)
+        if not display:
+            raise RuntimeError("cannot open the X display for XTEST")
+        display = ctypes.c_void_p(display)
+
+        def keycode(name):
+            return xlib.XKeysymToKeycode(display, xlib.XStringToKeysym(name.encode()))
+
+        modifiers = []
+        if accelerator.ctrl:
+            modifiers.append("Control_L")
+        if accelerator.alt:
+            modifiers.append("Alt_L")
+        if accelerator.shift:
+            modifiers.append("Shift_L")
+        if accelerator.meta:
+            modifiers.append("Super_L")
+        key = gs.x11_keysym_name(accelerator.key)
+        for name in modifiers:
+            xtst.XTestFakeKeyEvent(display, keycode(name), 1, 0)
+        xtst.XTestFakeKeyEvent(display, keycode(key), 1, 0)
+        xtst.XTestFakeKeyEvent(display, keycode(key), 0, 0)
+        for name in reversed(modifiers):
+            xtst.XTestFakeKeyEvent(display, keycode(name), 0, 0)
+        xlib.XSync(display, 0)
+
+    def _wait_for_viewable_window(self, title, timeout=10.0):
+        """Return the id of a mapped window with ``title``, or None."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            found = subprocess.run(
+                ["xdotool", "search", "--onlyvisible", "--name", title],
+                capture_output=True, text=True)
+            ids = found.stdout.split()
+            if ids:
+                return ids[-1]
+            time.sleep(0.25)
+        return None
+
+    def _focus_window(self, window_id):
+        """XSetInputFocus via ``xdotool windowfocus --sync``, retrying."""
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            result = subprocess.run(
+                ["xdotool", "windowfocus", "--sync", window_id],
+                capture_output=True, text=True, timeout=10)
+            if result.returncode == 0 and self._input_focus() == window_id:
+                return True
+            time.sleep(0.1)
+        return False
+
+    def _input_focus(self):
+        """The window with X input focus, read back with XGetInputFocus.
+
+        Falls back to ``xdotool getwindowfocus`` when libX11 cannot be loaded.
+        """
+        try:
+            import ctypes
+
+            xlib = ctypes.cdll.LoadLibrary("libX11.so.6")
+            xlib.XOpenDisplay.restype = ctypes.c_void_p
+            display = xlib.XOpenDisplay(None)
+            if display:
+                focus = ctypes.c_ulong()
+                revert = ctypes.c_int()
+                xlib.XGetInputFocus(ctypes.c_void_p(display), ctypes.byref(focus),
+                                    ctypes.byref(revert))
+                xlib.XCloseDisplay(ctypes.c_void_p(display))
+                if focus.value:
+                    return str(focus.value)
+        except Exception:  # noqa: BLE001 - fall back to xdotool below
+            pass
+        out = subprocess.run(["xdotool", "getwindowfocus"], capture_output=True, text=True)
+        return out.stdout.strip()
 
 
 if __name__ == "__main__":

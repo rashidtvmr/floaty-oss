@@ -554,6 +554,17 @@ class GlobalShortcutService:
                     "XWayland grabs only work while an XWayland window is focused, so they "
                     "are not used as a fallback. In-app shortcuts still work while a "
                     "SocketStream window is focused.")
+        if registered:
+            # A backend that is neither the X11 grab helper nor the Wayland
+            # portal but still reports successes: describe it by its own name
+            # rather than claiming X11 passive grabs or the compositor portal.
+            # An unknown mechanism is never presented as one of those two.
+            text = (f"Global shortcuts active via {name}: "
+                    f"{len(registered)} of {len(self._results)} registered")
+            if unavailable:
+                text += (f"; unavailable: {', '.join(r.action for r in unavailable[:5])} "
+                         f"({unavailable[0].reason})")
+            return text + "."
         reason = unavailable[0].reason if unavailable else "this session type is not supported"
         return (f"Global shortcuts unavailable: {reason}. "
                 "In-app shortcuts work while a SocketStream window is focused.")

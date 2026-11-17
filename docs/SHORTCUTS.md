@@ -203,6 +203,12 @@ per-action results in the **Keyboard shortcuts** page:
 - No capture, AI request or OS permission bypass happens in the helper. A grab
   registered while another application is focused is the desktop's own passive
   grab; it does not grant screen or audio access.
+- **`Ctrl+Alt+F1` through `Ctrl+Alt+F12` cannot be used as X11 global shortcuts.**
+  The X server owns those combinations for virtual-terminal switching
+  (`XF86Switch_VT_n`) and consumes them before a passive `XGrabKey` grab can
+  fire, even though the grab registration itself succeeds. They are kept out of
+  the defaults and out of the out-of-focus firing check; use an ordinary key
+  (such as the default `Ctrl+Alt+S`) instead.
 
 On a native Wayland session the app does **not** fall back to XWayland grabs
 (they only reach the compositor while an XWayland window is focused). It uses

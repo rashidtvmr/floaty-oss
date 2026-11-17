@@ -283,6 +283,29 @@ class ServiceTests(unittest.TestCase):
         self.assertIn("not used as a fallback", text)
         self.assertNotIn("active (X11 passive grabs)", text)
 
+    def test_custom_backend_reports_active_by_its_own_name(self):
+        # A backend that is neither the X11 grab helper nor the Wayland portal
+        # must be described by its own name, never presented as one of them.
+        results = [gs.RegistrationResult("start", "Ctrl+Alt+S", True, "registered"),
+                   gs.RegistrationResult("quit", "Ctrl+Alt+Q", False, "not bound")]
+        service, _ = self._service(FakeBackend(results, name="fake-injected"))
+        service.refresh(ShortcutMap.defaults(), True)
+        text = service.status_text()
+        self.assertIn("active via fake-injected", text)
+        self.assertIn("1 of 2 registered", text)
+        self.assertIn("quit", text)
+        self.assertNotIn("X11 passive grabs", text)
+        self.assertNotIn("desktop portal", text)
+
+    def test_null_backend_stays_unavailable_and_never_claims_active(self):
+        service, _ = self._service(gs.NullBackend("no display"))
+        service.refresh(ShortcutMap.defaults(), True)
+        text = service.status_text()
+        self.assertIn("Global shortcuts unavailable", text)
+        self.assertIn("no display", text)
+        self.assertNotIn("active via", text)
+        self.assertNotIn("registered", text)
+
     # -- async contract ---------------------------------------------------
 
     def test_refresh_returns_immediately_with_registering_status(self):
