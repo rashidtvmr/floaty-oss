@@ -254,5 +254,163 @@ class LiveStateTests(unittest.TestCase):
         self.assertEqual(snapshot["question"], "Why does this fail?")
 
 
+def conversation_batch(kind="question", questions=None, memory="context",
+                       keep_listening=True, version=1):
+    return json.dumps({
+        "version": version, "kind": kind, "keep_listening": keep_listening,
+        "memory": memory, "questions": questions if questions is not None else [],
+    })
+
+
+def convo(qid, question, answer):
+    return {"id": qid, "question": question, "answer": answer}
+
+
+class ConversationStateTests(unittest.TestCase):
+    """Structured Q/A grouping must never erase or mislabel retained answers."""
+
+    def setUp(self):
+        self.state = mod.LiveState()
+        self.assertTrue(self.state.apply(ev("session_started", 1)))
+
+    def _answer(self, rid, text, seq, question="First question"):
+        self.state.apply(ev("question_detected", seq, rid, text=question))
+        self.state.apply(ev("answer_delta", seq + 1, rid, text=text))
+        self.state.apply(ev("answer_completed", seq + 2, rid))
+        return seq + 3
+
+    def test_batch_groups_questions_and_keeps_earlier_answers(self):
+        seq = self._answer("q1", "First answer", 2)
+        self.assertTrue(self.state.apply(ev("conversation_processing", seq, "batch-1")))
+        self.assertEqual(self.state.snapshot()["status"], "thinking")
+        self.assertTrue(self.state.apply(ev(
+            "conversation_batch", seq + 1, "batch-1",
+            text=conversation_batch("question", [
+                convo("conversation-1", "Second question", "Second answer"),
+                convo("conversation-2", "Third question", "Third answer"),
+            ])),))
+        history = self.state.history()
+        self.assertEqual([item["request_id"] for item in history],
+                         ["q1", "conversation-1", "conversation-2"])
+        self.assertTrue(all(item["status"] == "ready" for item in history))
+        snapshot = self.state.snapshot()
+        self.assertEqual(snapshot["request_id"], "conversation-2")
+        self.assertEqual(snapshot["answer"], "Third answer")
+        self.assertEqual(snapshot["status"], "ready")
+        self.assertIn("2 question(s) organized", self.state.flow_text())
+
+    def test_empty_batch_keeps_prior_answer_and_never_shows_sentinel(self):
+        seq = self._answer("q1", "Useful answer", 2)
+        self.state.apply(ev("conversation_processing", seq, "batch-1"))
+        self.assertTrue(self.state.apply(ev(
+            "conversation_batch", seq + 1, "batch-1",
+            text=conversation_batch("chatter", []))))
+        self.assertEqual(self.state.snapshot()["answer"], "Useful answer")
+        self.assertEqual(self.state.snapshot()["request_id"], "q1")
+        self.assertEqual(self.state.snapshot()["status"], "observing")
+        self.assertEqual([item["request_id"] for item in self.state.history()], ["q1"])
+        self.assertNotIn("No question detected.", self.state.flow_text())
+
+    def test_invalid_batch_keeps_prior_answers_and_reports_error(self):
+        seq = self._answer("q1", "Useful answer", 2)
+        self.state.apply(ev("conversation_processing", seq, "batch-1"))
+        self.assertTrue(self.state.apply(ev(
+            "conversation_batch", seq + 1, "batch-1", text="not json")))
+        self.assertEqual(self.state.snapshot()["answer"], "Useful answer")
+        self.assertIn("Invalid conversation response", self.state.snapshot()["error"])
+        self.assertEqual([item["request_id"] for item in self.state.history()], ["q1"])
+
+    def test_clarification_requires_an_existing_target(self):
+        seq = self._answer("q1", "Useful answer", 2)
+        # Seed one structured pair so a clarification has a real target.
+        self.state.apply(ev("conversation_processing", seq, "batch-1"))
+        self.state.apply(ev("conversation_batch", seq + 1, "batch-1",
+                            text=conversation_batch("question", [
+                                convo("conversation-1", "Second question", "Second answer")])))
+        # An unknown clarification target is refused and retained answers stay.
+        self.state.apply(ev("conversation_processing", seq + 2, "batch-2"))
+        self.assertTrue(self.state.apply(ev(
+            "conversation_batch", seq + 3, "batch-2",
+            text=conversation_batch("clarification", [
+                convo("conversation-9", "Unknown", "Answer")]))))
+        self.assertIn("Unknown clarification target", self.state.snapshot()["error"])
+        self.assertEqual([item["request_id"] for item in self.state.history()],
+                         ["q1", "conversation-1"])
+        # A clarification of an existing pair refines it in place.
+        self.state.apply(ev("conversation_processing", seq + 4, "batch-3"))
+        self.assertTrue(self.state.apply(ev(
+            "conversation_batch", seq + 5, "batch-3",
+            text=conversation_batch("clarification", [
+                convo("conversation-1", "Second question", "Refined answer")]))))
+        self.assertEqual(self.state.snapshot()["answer"], "Refined answer")
+        self.assertEqual([item["request_id"] for item in self.state.history()],
+                         ["q1", "conversation-1"])
+
+    def test_failed_and_cancelled_are_correlated_by_batch_id(self):
+        seq = self._answer("q1", "Useful answer", 2)
+        self.state.apply(ev("conversation_processing", seq, "batch-1"))
+        # A batch id that does not match the active one is ignored.
+        self.assertFalse(self.state.apply(ev("conversation_failed", seq + 1, "batch-9",
+                                             text="stale")))
+        self.assertEqual(self.state.snapshot()["answer"], "Useful answer")
+        self.assertTrue(self.state.apply(ev("conversation_failed", seq + 2, "batch-1",
+                                            text="Provider rejected request")))
+        self.assertEqual(self.state.snapshot()["answer"], "Useful answer")
+        self.assertIn("Provider rejected request", self.state.snapshot()["error"])
+        # A late batch after the failure is rejected; the answer is retained.
+        self.assertFalse(self.state.apply(ev("conversation_batch", seq + 3, "batch-1",
+                                             text=conversation_batch("question", [
+                                                 convo("conversation-1", "Late", "Late")]))))
+        self.assertEqual(self.state.snapshot()["answer"], "Useful answer")
+
+    def test_paused_session_ignores_processing_and_batch(self):
+        seq = self._answer("q1", "Useful answer", 2)
+        self.state.apply(ev("session_paused", seq))
+        self.assertFalse(self.state.apply(ev("conversation_processing", seq + 1, "batch-1")))
+        self.assertFalse(self.state.apply(ev(
+            "conversation_batch", seq + 2, "batch-1",
+            text=conversation_batch("question", [convo("conversation-1", "Q", "A")]))))
+        self.assertEqual(self.state.snapshot()["answer"], "Useful answer")
+        self.assertEqual(self.state.snapshot()["status"], "paused")
+
+    def test_transcript_during_processing_does_not_clobber_answered_entry(self):
+        seq = self._answer("q1", "Useful answer", 2)
+        self.state.apply(ev("conversation_processing", seq, "batch-1"))
+        self.state.apply(ev("transcript_updated", seq + 1, text="still talking"))
+        self.state.apply(ev("speech_status", seq + 2, text="Transcribing"))
+        entry = next(item for item in self.state.history() if item["request_id"] == "q1")
+        # The retained answer must stay "ready", not flip to "thinking".
+        self.assertEqual(entry["status"], "ready")
+        self.assertEqual(entry["answer"], "Useful answer")
+
+    def test_new_session_clears_conversation_history_and_batch(self):
+        seq = self._answer("q1", "Useful answer", 2)
+        self.state.apply(ev("conversation_processing", seq, "batch-1"))
+        self.state.apply(ev("conversation_batch", seq + 1, "batch-1",
+                            text=conversation_batch("question", [
+                                convo("conversation-1", "Q", "A")])))
+        self.state.apply(ev("session_stopped", seq + 2))
+        self.assertTrue(self.state.apply(ev("session_started", seq + 3, sid="second")))
+        self.assertEqual(self.state.history(), [])
+        # A batch from the previous session is rejected after restart.
+        self.assertFalse(self.state.apply(ev("conversation_batch", seq + 4, "batch-1",
+                                             text=conversation_batch("question", [
+                                                 convo("conversation-1", "Q", "A")]))))
+
+    def test_pinned_entry_survives_conversation_eviction(self):
+        seq = self._answer("q1", "Pinned answer", 2)
+        self.assertTrue(self.state.pin("q1"))
+        for batch in range(16):
+            self.state.apply(ev("conversation_processing", seq, f"batch-{batch}"))
+            questions = [convo(f"conversation-{batch * 6 + n}", f"Q{batch}-{n}", f"A{batch}-{n}")
+                         for n in range(1, 7)]
+            self.state.apply(ev("conversation_batch", seq + 1, f"batch-{batch}",
+                                text=conversation_batch("question", questions)))
+            seq += 2
+        history = self.state.history()
+        self.assertLessEqual(len(history), 96)
+        self.assertIn("q1", [item["request_id"] for item in history])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -3,7 +3,8 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps/socket_stream_desktop/ui"))
-from answer_format import answer_parts, markdown_runs, question_title, _width
+from answer_format import (MAX_BLOCKS, answer_parts, markdown_blocks, markdown_runs,
+                           question_title, _width)
 
 
 class AnswerFormatTests(unittest.TestCase):
@@ -76,6 +77,51 @@ class AnswerFormatTests(unittest.TestCase):
         self.assertEqual("".join(text for text, _ in markdown_runs(incomplete)), incomplete)
         self.assertTrue(any(tag == "table_header" for _, tag in
                             markdown_runs("| A | B |\n| --- | --- |\n| unfinished")))
+
+
+class MarkdownBlocksTests(unittest.TestCase):
+    def test_blocks_split_prose_code_table_and_pills_in_order(self):
+        raw = ("Intro line\n"
+               "```python\nprint('x')\n```\n"
+               "| A | B |\n| --- | --- |\n| 1 | 2 |\n"
+               "1. first\n2. second\n"
+               "Closing prose\n")
+        blocks = markdown_blocks(raw)
+        self.assertEqual([block['type'] for block in blocks],
+                         ['prose', 'code', 'table', 'pills', 'prose'])
+        self.assertEqual(blocks[1]['language'], 'python')
+        self.assertEqual(blocks[1]['text'], "print('x')\n")
+        self.assertEqual(blocks[2]['rows'], [['A', 'B'], ['1', '2']])
+        self.assertEqual(blocks[3]['items'], ['first', 'second'])
+        self.assertIn("Closing prose", blocks[4]['text'])
+
+    def test_unfinished_fence_stays_one_inert_code_block(self):
+        blocks = markdown_blocks("```rust\nlet x = 1;")
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(blocks[0]['type'], 'code')
+        self.assertEqual(blocks[0]['language'], 'rust')
+        self.assertEqual(blocks[0]['text'], "let x = 1;")
+
+    def test_html_urls_and_control_text_are_never_executable_nodes(self):
+        raw = ("<img src='https://example.test/track'>\n"
+               "[open](file:///private/data)\n"
+               "```html\n<script>alert(1)</script>\n```\n")
+        blocks = markdown_blocks(raw)
+        self.assertEqual(blocks[0]['type'], 'prose')
+        self.assertIn("<img", blocks[0]['text'])
+        self.assertEqual(blocks[1]['type'], 'code')
+        self.assertIn("<script>", blocks[1]['text'])
+
+    def test_pathological_input_is_bounded_to_max_blocks(self):
+        blocks = markdown_blocks("\n".join(f"line {n}" for n in range(4000)))
+        self.assertLessEqual(len(blocks), MAX_BLOCKS)
+        # No content is lost: the tail is folded into the final prose block.
+        self.assertIn("line 3999", blocks[-1]['text'])
+
+    def test_empty_and_whitespace_inputs_have_no_blocks(self):
+        self.assertEqual(markdown_blocks(""), [])
+        self.assertEqual(markdown_blocks(None), [])
+        self.assertEqual(markdown_blocks("   \n\n"), [{'type': 'prose', 'text': '   \n\n'}])
 
 
 if __name__ == "__main__":

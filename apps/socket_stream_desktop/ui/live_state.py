@@ -3,7 +3,19 @@
 This module does no capture or inference. JSONL replay tests use it without GTK.
 """
 import re
+import sys
 import time
+from pathlib import Path
+
+# Sibling modules are imported by name; tests and the acceptance contract load
+# this file by path, so make its own directory importable first (matching
+# floating_overlay.py and linux-gtk.py).
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+from conversation_model import parse_batch  # noqa: E402
+from answer_format import answer_parts  # noqa: E402
 
 _ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
@@ -14,6 +26,7 @@ _TYPES = {
     "session_paused", "session_resumed", "error", "session_stopped",
     "screen_read", "token_usage", "speech_status", "ai_input", "answer_cancelled",
     "recognized_question",
+    "conversation_processing", "conversation_batch", "conversation_failed", "conversation_cancelled",
 }
 
 
@@ -49,6 +62,8 @@ class LiveState:
         self._speech_status = "No speech received yet"
         self._ai_input = ""
         self._screen_notice = ""
+        self._batch_id = ""
+        self._conversation_mode = False
 
     def flow_text(self):
         """Single-line, in-memory preview; never a diagnostic log."""
@@ -185,7 +200,12 @@ class LiveState:
             return False
         changed = self._apply(event, now)
         if changed:
-            self._remember(event["type"])
+            # While a conversation batch is grouping, the visible request_id is
+            # the previously answered pair, not the batch. Recording transient
+            # events (transcript/speech/usage) would rewrite that retained
+            # answer's status to "thinking" and hide it as still answering.
+            if not event['type'].startswith('conversation_') and not self._batch_id:
+                self._remember(event["type"])
         return changed
 
     def _remember(self, kind):
@@ -217,7 +237,7 @@ class LiveState:
         if kind == "answer_cancelled":
             status = "interrupted"
         entry["status"] = status
-        while len(self._history) > HISTORY_LIMIT:
+        while len(self._history) > (96 if self._conversation_mode else HISTORY_LIMIT):
             index = next(i for i, item in enumerate(self._history)
                          if item["request_id"] not in (self._pinned_id, rid))
             del self._history[index]
@@ -243,6 +263,8 @@ class LiveState:
             self._speech_status = "No speech received yet"
             self._ai_input = ""
             self._screen_notice = ""
+            self._batch_id = ""
+            self._conversation_mode = False
             source = event.get("source")
             self._view.update(
                 status="observing", session_id=sid, request_id="",
@@ -269,12 +291,14 @@ class LiveState:
             return False
         self._seq = sequence
         if kind == "session_stopped":
+            self._batch_id = ""
             self._request_open = False
             self._view["status"] = "stopped"
             self._view["stage"] = "stopped"
             self._request_started = None
             return True
         if kind == "session_paused":
+            self._batch_id = ""
             if self._view["status"] == "paused":
                 return False
             self._view["status"] = "paused"
@@ -291,6 +315,54 @@ class LiveState:
             return True
         if self._view["status"] == "paused":
             return False
+        if kind.startswith('conversation_'):
+            rid = event.get('request_id')
+            if not isinstance(rid, str) or not 0 < len(rid) <= 128:
+                return False
+            if kind == 'conversation_processing':
+                self._conversation_mode = True
+                self._batch_id = rid
+                self._view.update(status='thinking', stage='waiting', error='')
+                self._request_started = now
+                self._speech_status = 'Grouping conversation · earlier answers stay visible'
+                return True
+            if rid != self._batch_id:
+                return False
+            if kind in ('conversation_failed', 'conversation_cancelled'):
+                self._batch_id = ''
+                self._request_started = None
+                self._view.update(status='observing', stage='listening', error=clean(event.get('text'), 500) if kind == 'conversation_failed' else '')
+                return True
+            try:
+                batch = parse_batch(event.get('text'))
+            except (ValueError, TypeError):
+                self._batch_id = ''
+                self._view.update(status='observing', stage='listening', error='Invalid conversation response; earlier answers retained. No automatic retry.')
+                self._request_started = None
+                return True
+            if batch['kind'] == 'clarification' and any(not any(old['request_id'] == q['id'] for old in self._history) for q in batch['questions']):
+                self._batch_id = ''
+                self._view.update(status='observing', stage='listening', error='Unknown clarification target; earlier answers retained.')
+                return True
+            source = event.get('source')
+            if source not in ('screen', 'accessibility', 'ocr', 'microphone', 'playback', 'file', 'manual'):
+                source = 'playback'
+            for q in batch['questions']:
+                entry = next((old for old in self._history if old['request_id'] == q['id']), None)
+                if entry is None:
+                    entry = {}; self._history.append(entry)
+                entry.update(session_id=sid, request_id=q['id'], question=clean(q['question'], 2000), question_display=clean(q['question'], 2000),
+                             answer=clean(q['answer'], 12000), source=source, error='', status='ready', token_usage='Cache usage not reported')
+                self._view.update({key: entry[key] for key in ('request_id','question','question_display','answer','source','error','token_usage')})
+            while len(self._history) > 96:
+                index = next(i for i, old in enumerate(self._history) if old['request_id'] != self._pinned_id)
+                del self._history[index]
+            self._batch_id = ''
+            self._request_open = False
+            self._request_started = None
+            self._view.update(status='ready' if batch['questions'] else 'observing', stage='complete' if batch['questions'] else 'listening', error='')
+            self._speech_status = 'Listening for a complete question' if not batch['questions'] else f"{len(batch['questions'])} question(s) organized"
+            return True
         if kind == "error":
             rid = event.get("request_id")
             if rid is not None and (rid != self._view["request_id"] or not self._request_open):
@@ -389,6 +461,13 @@ class LiveState:
             self._view["status"] = "ready"
             self._view["stage"] = "complete"
             self._request_started = None
+            if answer_parts(self._view['answer'])[1].strip().lower() == 'no question detected.':
+                self._history = [old for old in self._history if old['request_id'] != rid]
+                previous = next((old for old in reversed(self._history) if old['status'] == 'ready'), None)
+                for key in ('request_id', 'question', 'question_display', 'answer', 'source', 'error'):
+                    self._view[key] = previous.get(key, '') if previous else ''
+                self._view.update(status='observing', stage='listening')
+                self._speech_status = 'Listening · no new question detected'
             return True
         if kind == "api_request":
             url = clean(event.get("url"), 500)

@@ -1,6 +1,7 @@
 mod ask;
 mod audio_live;
 mod auth_commands;
+mod conversation;
 mod extraction_benchmark;
 mod hotkeys;
 mod live_events;

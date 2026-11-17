@@ -445,6 +445,34 @@ fn start_answer(
     (AnswerTask(task), rx)
 }
 
+fn start_conversation(
+    provider: Provider,
+    input: String,
+) -> (AnswerTask, watch::Receiver<AnswerView>) {
+    let (tx, rx) = watch::channel(AnswerView::default());
+    let task = tokio::spawn(async move {
+        let result = socket_stream_core::ai::conversation_answer(&provider, &input).await;
+        tx.send_modify(|view| {
+            view.done = true;
+            match result {
+                Ok(ref text) if text.len() <= 48_000 => view.text.clone_from(text),
+                Ok(_) => {
+                    view.failed = true;
+                    view.error = Some(
+                        "Conversation response exceeded the size limit; earlier answers retained."
+                            .into(),
+                    );
+                }
+                Err(ref error) => {
+                    view.failed = true;
+                    view.error = Some(error.to_string().chars().take(500).collect());
+                }
+            }
+        });
+    });
+    (AnswerTask(task), rx)
+}
+
 fn controls() -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel(8);
     std::thread::spawn(move || {
@@ -661,6 +689,16 @@ async fn run_session(
     let role =
         SpeechRole::parse(&option(args, "--speaker-role").unwrap_or_else(|| "practice".into()))?;
     let mut turn_gate = TurnGate::new(role);
+    let conversation_mode = has(args, "--conversation");
+    let pause_ms = bounded_u64(
+        args,
+        "--conversation-pause-ms",
+        if conversation_mode { 2000 } else { 900 },
+        500,
+        10_000,
+    )?;
+    let mut organizer = crate::conversation::Conversation::default();
+    let mut structured_active = false;
     if device.trim().is_empty() || device.len() > 1024 || device.contains('\0') {
         return Err("Invalid audio device.".into());
     }
@@ -732,21 +770,36 @@ async fn run_session(
         ($text:expr, $source:expr, $with_context:expr) => {{
             manual_number += 1;
             answer_id = format!("manual-{manual_number}");
-            emitter.send("question_detected", $source, Some(&answer_id), Some(&$text))?;
-            emitter.send("answer_started", $source, Some(&answer_id), None)?;
-            let question_prompt = turn_gate.manual(&$text);
-            let prompt = if $with_context {
-                compose_prompt(&question_prompt, Some(&screen_context))
+            structured_active = conversation_mode;
+            if conversation_mode {
+                let input = organizer.input(
+                    &$text,
+                    &screen_context,
+                    &format!("{:?}", turn_gate.role).to_lowercase(),
+                    true,
+                );
+                emitter.send("conversation_processing", $source, Some(&answer_id), None)?;
+                let (task, rx) = start_conversation(provider.clone(), input);
+                answer_task = Some(task);
+                answer_rx = rx;
+                answer_sent = 0;
             } else {
-                question_prompt
-            };
-            let image = vision_frame(&provider, screen_frame.as_deref());
-            let prompt = conversation.start(&$text, &prompt);
-            emitter.send("ai_input", $source, Some(&answer_id), Some(&prompt))?;
-            let (task, rx) = start_answer(provider.clone(), prompt, image);
-            answer_task = Some(task);
-            answer_rx = rx;
-            answer_sent = 0;
+                emitter.send("question_detected", $source, Some(&answer_id), Some(&$text))?;
+                emitter.send("answer_started", $source, Some(&answer_id), None)?;
+                let question_prompt = turn_gate.manual(&$text);
+                let prompt = if $with_context {
+                    compose_prompt(&question_prompt, Some(&screen_context))
+                } else {
+                    question_prompt
+                };
+                let image = vision_frame(&provider, screen_frame.as_deref());
+                let prompt = conversation.start(&$text, &prompt);
+                emitter.send("ai_input", $source, Some(&answer_id), Some(&prompt))?;
+                let (task, rx) = start_answer(provider.clone(), prompt, image);
+                answer_task = Some(task);
+                answer_rx = rx;
+                answer_sent = 0;
+            }
         }};
     }
     loop {
@@ -776,7 +829,13 @@ async fn run_session(
                         paused = true;
                         generation += 1;
                         if let Some(mut old) = session.take() { old.stop().await; }
-                        answer_task = None;
+                        // Dropping the task aborts the worker, so no late output
+                        // can arrive. A structured batch must be cancelled with
+                        // its own correlated event before the pause gate closes.
+                        if answer_task.take().is_some() && structured_active {
+                            emitter.send("conversation_cancelled", label, Some(&answer_id), None)?;
+                        }
+                        structured_active = false;
                         conversation.finish(false);
                         transcript.pending.clear();
                         manual_pending = None;
@@ -797,8 +856,13 @@ async fn run_session(
                     Some("next-question") if !paused => {
                         if answer_task.take().is_some() {
                             conversation.finish(false);
-                            emitter.send("answer_cancelled", label, Some(&answer_id), None)?;
+                            if structured_active {
+                                emitter.send("conversation_cancelled", label, Some(&answer_id), None)?;
+                            } else {
+                                emitter.send("answer_cancelled", label, Some(&answer_id), None)?;
+                            }
                         }
+                        structured_active = false;
                         if let Some(text) = manual_pending.take() {
                             start_manual!(text, "manual", true);
                         } else if !transcript.pending.is_empty() {
@@ -893,13 +957,13 @@ async fn run_session(
                 if epoch != generation || paused { continue; }
                 match event? {
                     SpeechEvent::Partial(text) => {
-                        if !text.is_empty() && !transcript.pending.is_empty() { due = Some(Instant::now() + Duration::from_millis(900)); }
+                        if !text.is_empty() && !transcript.pending.is_empty() { due = Some(Instant::now() + Duration::from_millis(pause_ms)); }
                         emitter.send("transcript_updated", label, None, Some(&transcript.display(&text)))?;
                         emitter.send("speech_status", label, None, Some("Transcribing · waiting for a speech pause"))?;
                     }
                     SpeechEvent::Final(text) => {
                         if transcript.finalize(&text) {
-                            due = Some(Instant::now() + Duration::from_millis(900));
+                            due = Some(Instant::now() + Duration::from_millis(pause_ms));
                             emitter.send("transcript_updated", label, None, Some(&transcript.display("")))?;
                             emitter.send("recognized_question", label, None, Some(&transcript.pending))?;
                             emitter.send("speech_status", label, None, Some("Final speech received · checking request gate"))?;
@@ -916,6 +980,17 @@ async fn run_session(
                     emitter.send("speech_status", label, None, Some("Not sent · speech too short"))?;
                     continue;
                 }
+                if conversation_mode && matches!(turn_gate.role, SpeechRole::Practice | SpeechRole::Interviewer) {
+                    request += 1;
+                    answer_id = format!("batch-{request}");
+                    structured_active = true;
+                    let input = organizer.input(&prompt, &screen_context, &format!("{:?}",turn_gate.role).to_lowercase(), false);
+                    emitter.send("conversation_processing", label, Some(&answer_id), None)?;
+                    let (task, rx) = start_conversation(provider.clone(), input);
+                    answer_task = Some(task); answer_rx = rx; answer_sent = 0;
+                    continue;
+                }
+                structured_active = false;
                 let Some(permitted_prompt) = turn_gate.speech(&prompt) else {
                     let reason = match turn_gate.role {
                         SpeechRole::Interviewee => "Not sent · My answers mode; choose Solo practice to answer your speech",
@@ -941,6 +1016,25 @@ async fn run_session(
             changed = answer_rx.changed(), if answer_task.is_some() => {
                 if changed.is_err() { return Err("Answer worker stopped unexpectedly.".into()); }
                 let view = answer_rx.borrow_and_update().clone();
+                if structured_active {
+                    if view.done {
+                        if view.failed {
+                            emitter.send("conversation_failed", "provider", Some(&answer_id), view.error.as_deref())?;
+                        } else {
+                            match organizer.accept(&view.text) {
+                                Ok(batch) => {
+                                    let text = serde_json::to_string(&batch).map_err(|_| "Cannot encode conversation batch")?;
+                                    emitter.send("conversation_batch", label, Some(&answer_id), Some(&text))?;
+                                }
+                                Err(error) => emitter.send("conversation_failed", "provider", Some(&answer_id), Some(error))?,
+                            }
+                        }
+                        answer_task = None;
+                        structured_active = false;
+                        if let Some(text) = manual_pending.take() { start_manual!(text, "manual", true); }
+                    }
+                    continue;
+                }
                 if view.text.len() > answer_sent {
                     emitter.send("answer_delta", label, Some(&answer_id), Some(&view.text[answer_sent..]))?;
                     answer_sent = view.text.len();

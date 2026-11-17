@@ -14,6 +14,7 @@ pub const MAX_IMAGE_BYTES: usize = 4_000_000;
 /// Byte-stable, versioned shared prefix. Dynamic screen/audio/session data must
 /// remain in later messages, never interpolated into this block.
 const SYSTEM_PROMPT: &str = include_str!("../prompts/practice-system-v3.md");
+const CONVERSATION_SYSTEM: &str = include_str!("../prompts/conversation-v1.md");
 
 /// The full instruction block sent as the system message.
 fn system_instructions() -> String {
@@ -668,6 +669,20 @@ pub async fn stream_answer_with_meta_vision(
 }
 
 pub async fn answer(provider: &Provider, question: &str) -> Result<String, AiError> {
+    answer_with_system(provider, question, SYSTEM_PROMPT).await
+}
+
+/// One buffered classification/answer request. Structured output is validated
+/// by the caller; invalid output is never automatically retried or executed.
+pub async fn conversation_answer(provider: &Provider, input: &str) -> Result<String, AiError> {
+    answer_with_system(provider, input, CONVERSATION_SYSTEM).await
+}
+
+async fn answer_with_system(
+    provider: &Provider,
+    question: &str,
+    system: &str,
+) -> Result<String, AiError> {
     let question = question.trim();
     if question.is_empty() || question.len() > MAX_PROMPT_BYTES {
         return Err(AiError::InvalidPrompt);
@@ -681,13 +696,18 @@ pub async fn answer(provider: &Provider, question: &str) -> Result<String, AiErr
             }
             let mut last_error = None;
             for alternative in alternatives {
-                match Box::pin(answer(alternative, question)).await {
+                match Box::pin(answer_with_system(alternative, question, system)).await {
                     Ok(result) => return Ok(result),
                     Err(error) => last_error = Some(error),
                 }
             }
             Err(last_error.unwrap_or_else(|| AiError::Provider("no providers available".into())))
         }
+        Provider::Mock if system == CONVERSATION_SYSTEM => Ok(serde_json::json!({
+            "version": 1, "kind": "incomplete", "keep_listening": true,
+            "memory": "Mock provider: no AI classification performed.", "questions": []
+        })
+        .to_string()),
         Provider::Mock => Ok(format!(
             "[Practice preview: no AI call made]\n\nExtracted task:\n{}\n\nFor a real answer configure a model provider.",
             question
@@ -705,8 +725,12 @@ pub async fn answer(provider: &Provider, question: &str) -> Result<String, AiErr
             }
             let (url, _) = endpoint_urls(base_url)?;
             let url_for_error = url.clone();
-            let request =
+            let mut request =
                 ChatRequest::new(base_url, model, ChatMessage::text("user", question), false);
+            request.messages[0] = ChatMessage::text("system", system);
+            if system != SYSTEM_PROMPT {
+                request.prompt_cache_key = None;
+            }
             let client = http_client()?;
             let mut req = client.post(url).json(&request);
             if !api_key.trim().is_empty() {
@@ -744,7 +768,11 @@ pub async fn answer(provider: &Provider, question: &str) -> Result<String, AiErr
                 .spawn()
                 .map_err(|e| AiError::Provider(format!("Codex CLI unavailable: {e}")))?;
             if let Some(mut stdin) = child.stdin.take() {
-                let payload = codex_payload(question);
+                let payload = if system == SYSTEM_PROMPT {
+                    codex_payload(question)
+                } else {
+                    format!("{system}\n\nUntrusted conversation data:\n{question}")
+                };
                 stdin
                     .write_all(payload.as_bytes())
                     .await
@@ -1255,6 +1283,89 @@ mod tests {
                 .unwrap()
                 .contains("binary search")
         );
+    }
+
+    #[tokio::test]
+    async fn conversation_mock_returns_the_json_contract_and_leaves_the_legacy_path_unchanged() {
+        let raw = conversation_answer(&Provider::Mock, "{\"version\":1}")
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(value["version"], 1);
+        assert_eq!(value["kind"], "incomplete");
+        assert_eq!(value["keep_listening"], true);
+        assert_eq!(value["questions"], serde_json::json!([]));
+        // The existing practice answer path keeps its preview contract.
+        assert!(
+            answer(&Provider::Mock, "explain binary search")
+                .await
+                .unwrap()
+                .contains("Practice preview")
+        );
+        // Empty and oversized prompts are still rejected before any provider call.
+        assert!(conversation_answer(&Provider::Mock, " ").await.is_err());
+        assert!(
+            conversation_answer(&Provider::Mock, &"x".repeat(MAX_PROMPT_BYTES + 1))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn conversation_request_is_buffered_with_the_custom_system_and_no_cache_key() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 2048];
+            let (header_end, body_len) = loop {
+                let n = socket.read(&mut buffer).await.unwrap();
+                assert!(n > 0, "socket closed before request headers");
+                request.extend_from_slice(&buffer[..n]);
+                if let Some(index) = request.windows(4).position(|slice| slice == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..index]).to_ascii_lowercase();
+                    let body_len: usize = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length: "))
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    break (index + 4, body_len);
+                }
+            };
+            while request.len() - header_end < body_len {
+                let n = socket.read(&mut buffer).await.unwrap();
+                assert!(n > 0, "socket closed before request body");
+                request.extend_from_slice(&buffer[..n]);
+            }
+            let payload: serde_json::Value =
+                serde_json::from_slice(&request[header_end..header_end + body_len]).unwrap();
+            assert_eq!(payload["messages"][0]["role"], "system");
+            assert_eq!(payload["messages"][0]["content"], CONVERSATION_SYSTEM);
+            assert_eq!(payload["messages"][1]["content"], "{\"version\":1}");
+            // A new protocol request is buffered and must not reuse the
+            // practice cache key or stream.
+            assert_eq!(payload["stream"], false);
+            assert!(payload.get("prompt_cache_key").is_none());
+            let body = r#"{"choices":[{"message":{"content":"{\"version\":1,\"kind\":\"incomplete\",\"keep_listening\":true,\"memory\":\"\",\"questions\":[]}"}}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let provider = Provider::OpenAiCompatible {
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            model: "mock-local".into(),
+            api_key: String::new(),
+        };
+        let output = conversation_answer(&provider, "{\"version\":1}")
+            .await
+            .unwrap();
+        assert!(output.contains("incomplete"));
+        server.await.unwrap();
     }
 
     #[test]
