@@ -78,6 +78,41 @@ CSS = b"""
 .ss-overlay .ss-answer, .ss-overlay .ss-answer text { background: transparent; color: #edf0f4; }
 .ss-overlay .ss-transcript, .ss-overlay .ss-transcript text { background: transparent; color: #abb9c9; font-size: 13px; }
 .ss-overlay .ss-answer text selection { background: #355078; color: #ffffff; }
+/* Native conversation timeline: answers left, questions right. Backgrounds are
+   neutral translucent so they read on both light and dark panels; text color
+   comes from the per-panel appearance CSS. */
+.ss-overlay .ss-answer-card {
+  background: rgba(148,166,196,0.12); border: 1px solid rgba(148,166,196,0.18);
+  border-radius: 12px; padding: 12px 14px;
+}
+.ss-overlay .ss-question-card {
+  background: rgba(80,138,224,0.16); border: 1px solid rgba(106,166,238,0.28);
+  border-radius: 12px; padding: 10px 12px;
+}
+.ss-overlay .ss-pinned-row .ss-answer-card { border-color: rgba(106,166,238,0.60); }
+.ss-overlay .ss-pinned-row .ss-question-card { border-color: rgba(106,166,238,0.60); }
+.ss-overlay .ss-pinned-header {
+  background: rgba(80,138,224,0.18); border: 1px solid rgba(106,166,238,0.38);
+  border-radius: 10px; padding: 1px 10px; margin-bottom: 2px; min-height: 0;
+}
+.ss-overlay .ss-pinned-header-label { color: #cbe3ff; font-size: 13px; }
+.ss-overlay .ss-conversation-prose, .ss-overlay .ss-conversation-prose text {
+  background: transparent; color: #edf0f4;
+}
+.ss-overlay .ss-conversation-prose text selection { background: #355078; color: #ffffff; }
+.ss-overlay .ss-code-card {
+  border: 1px solid rgba(148,166,196,0.20); border-radius: 10px; padding: 8px 10px;
+}
+.ss-overlay .ss-conversation-code, .ss-overlay .ss-conversation-code text {
+  background: transparent; color: #dbe8fa; font-family: monospace;
+}
+.ss-overlay .ss-comparison-table { background: transparent; }
+.ss-overlay .ss-answer-pill {
+  background: rgba(80,138,224,0.16); border: 1px solid rgba(106,166,238,0.30);
+  border-radius: 12px; padding: 6px 10px;
+}
+.ss-overlay .ss-pill-number { color: #78b3f5; font-weight: 700; }
+.ss-overlay .ss-pill-text { color: #e8edf4; }
 .ss-overlay scrollbar slider, .ss-app scrollbar slider { background: #596474; min-width: 5px; min-height: 28px; border-radius: 6px; }
 .ss-overlay scrollbar, .ss-app scrollbar { background: transparent; }
 .ss-overlay scale trough, .ss-app scale trough { background: #394550; min-height: 4px; border-radius: 4px; }

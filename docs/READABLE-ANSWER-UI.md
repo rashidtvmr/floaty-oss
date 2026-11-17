@@ -5,12 +5,32 @@
 The Linux control window is a light workspace with five pages: **Session**,
 **Capture sources**, **Appearance**, **Shortcuts**, and **Tools & diagnostics**.
 The floating window pairs a dark command capsule with a separate translucent
-answer card. The blue, right-aligned question stays above its answer.
+answer card. The conversation feed renders every retained pair as one card with
+the **answer on the left** and its **question on the right**.
 
+- **Conversation timeline.** Every retained question/answer pair stays visible in
+  one scrollable feed (answers left, questions right), not only the latest pair.
+  Cards render incrementally: an unchanged card is never rebuilt, and a new turn
+  never resets the reader's scroll position. Provider Markdown is rendered with
+  native GTK widgets and text tags only — bold, headings, inline code, fenced code
+  with a **Copy** button and horizontal scrolling, tables and numbered pills. There
+  is no HTML renderer, no network load and no code execution; model text is never
+  parsed as Pango markup or as a URI, so untrusted content stays inert and
+  selectable.
+- **Pinned header.** When a pinned pair scrolls out of view and more than one pair
+  is retained, a compact header shows its question and jumps back to that answer
+  (respecting reduced motion). With a single pair nothing scrolls out, so the bar
+  stays hidden rather than spending reading space.
+- **Freeze / Continue.** **Pause answer** freezes the whole presentation, including
+  the retained timeline; **Continue** catches up to the newest state. Answers are
+  retained while a batch is still processing, empty, or failed, and a new session
+  resets the feed. Honest retention is 96 conversation pairs (24 for the legacy
+  single-answer path).
 - **Pin question** holds that Q&A pair as newer speech/questions arrive. Incoming
   tokens still belong to the active request. **N new · Latest** returns to the
   current pair; history rows and previous/next shortcuts select retained pairs.
-- Up to 24 pairs stay in memory, preserving a pinned pair during eviction.
+- Up to 96 conversation pairs stay in memory (24 on the legacy path), preserving a
+  pinned pair during eviction.
   Restarting capture creates a fresh session/history. Stop retains the visible
   answer and its completion/partial status while stopping the live session.
 - Paragraphs, headings, emphasis, lists and fenced code are rendered locally.
@@ -89,6 +109,12 @@ uses the existing XWayland dock path.
 10. Physical-keycode Super+F8 dispatch to the focused control window.
 11. Cursor-blending controls, input-region transitions and saved preference.
 12. Physical prompt click, typing and Enter with default-ON blending.
+13. The full conversation timeline: every retained pair is visible, questions
+    right / answers left, with numbered pills and a code Copy button.
+14. Pinned-header visibility and jump (with reduced-motion), freeze/Continue, and
+    answers retained during processing, empty and failed batches.
+15. New-session reset, follow-the-bottom scroll stability, and the reader's
+    selectable-press focus hook.
 
 The pointer check measures **(600, 230) → (664, 266)** and
 **720 × 620 → 800 × 680**. XTest supplies input under Xvfb. For GNOME Wayland,
@@ -178,3 +204,90 @@ from automated received-share-pixel evidence, which remains incomplete.
   Cursor-only saves intentionally preserve existing appearance values without
   numerically normalizing unrelated fields. Packaging and the bounded restoration
   of the temporary GDM auto-login setting received separate read-only review.
+
+## Conversation timeline verification record (2026-11-17)
+
+Counts are labeled by platform and snapshot; other agents add tests concurrently,
+so a single universal number would be stale. The conversation timeline renders
+every retained pair as one card (answer left, question right) with native Markdown
+— bold, headings, inline code, fenced code with a Copy button and horizontal
+scrolling, tables and numbered pills — and no HTML renderer, network load or code
+execution. Model text is never parsed as Pango markup or as a URI, so untrusted
+content stays inert and selectable.
+
+- **Ubuntu 26.04.1 x86_64, GTK 3.24.52, under Xvfb** (native Wayland remains
+  unverified): `tests/gtk_workspace_checks.py` → **49 tests OK (3 skipped)**. The
+  skipped checks are the physical-pointer/key ones that need a real desktop
+  session; the timeline checks (all pairs visible, numbered pills, code Copy,
+  pinned-header jump with reduced motion, freeze/Continue, retention during
+  processing/empty/failed batches, new-session reset, follow-the-bottom scroll,
+  reader focus hook) run headless and pass.
+- **Ubuntu, real Rust CLI**: `tests/acceptance/test_conversation_e2e.py` →
+  **13 tests OK**.
+- **Ubuntu, freshly built debug CLI**: source acceptance suite → **54 tests OK
+  (6 skipped)**.
+- **macOS (at that time)**: Python unit suite → **819 tests OK (6 skipped)**.
+- **Rust**: `cargo fmt --check` clean and `cargo clippy --workspace --all-targets
+  -- -D warnings` clean. `cargo test --workspace` on the Linux runner → **70 CLI +
+  141 core** passed; the macOS snapshot reports **70 + 142**. The one-test core
+  difference is configuration-specific and was independently verified by the
+  parent; it is not attributed to any particular commit here.
+- **`git diff --check`**: clean.
+- **Global shortcut checks are not passing.** `tests/gtk_global_shortcut_checks.py`
+  → **13 tests, 2 failed, 1 skipped**, now assigned to the shortcut owner. The two
+  failures are a peer-owned status-text mismatch: an injected backend
+  (`name="fake-injected"`) reports every registration as `ok=True,
+  reason="registered"`, but `global_shortcuts.py::_compose_status()` only
+  special-cases `x11-grab`/`wayland-portal` and otherwise falls through to
+  `"Global shortcuts unavailable: this session type is not supported. …"`, which
+  never contains the lowercase `"registered"` the tests wait for. The skip is
+  `test_grab_fires_while_an_external_window_is_focused`: Xvfb has no
+  `_NET_ACTIVE_WINDOW` window manager, so the external fixture cannot be focused.
+  Conflict/release/rebind passes.
+
+Retention is bounded and reported honestly: **96 conversation pairs** (grouped)
+and **24** on the legacy single-answer path, with a bounded summary rather than an
+unlimited history. Grouping semantics: **Solo / Interviewer** pairs group on a
+**2-second** window; **Unknown / Interviewee** turns are auto-suppressed. The
+legacy path is **screen-only**. The macOS SwiftUI surface is unchanged by this
+work. No synthetic UI artifacts or screenshots were retained for this run because
+`SOCKET_STREAM_GTK_ARTIFACT_DIR` was not set; the checks draw only synthetic test
+windows and never capture the real desktop.
+
+### Independent UI review fix pass (2026-11-17)
+
+A read-only UI review required five corrections, all now in the tree:
+
+- **`set_answer(raw)` without a live session.** When no pair is retained but the
+  raw answer is non-empty, the panel presents one bounded local preview card. It
+  uses `set_question`/`answer_parts`, never mutates engine state, capture consent,
+  context or the network, `append_answer` grows the same card, an empty raw answer
+  clears it back to the empty stack page, a new session resets it, and Copy still
+  returns the untouched raw answer.
+- **Empty Markdown table header cells** use a native bold text tag instead of
+  `**` delimiters, so an empty header never renders as a literal `****`.
+- **Incremental streaming.** Only the final prose/code block is grown in place,
+  so a text selection and a code pane's horizontal scroll position survive each
+  80 ms flush; unchanged complete blocks keep their widget identity and are not
+  rebuilt or re-shown. A bounded rich-widget budget (`RICH_WIDGET_BUDGET`) falls
+  back to one inert, selectable plain view that preserves every character when a
+  pathological stream of tiny blocks or a large table would explode the count.
+- **Freeze / Continue** now freezes the whole presentation — timeline, history
+  list and the "Questions N" count — until Continue, while live status text stays
+  separate.
+- **Comparison-table cells** expose positional accessible names (header/row,
+  column, content) instead of every cell reading "Answer text", and the question
+  label falls back to the raw question when the display form is empty.
+
+New headless GTK regressions cover each fix (`test_set_answer_without_history_…`,
+`test_empty_table_header_…`, `test_streaming_preserves_selection_…`,
+`test_code_horizontal_scroll_…`, `test_unchanged_cards_keep_widget_identity_…`,
+`test_pause_freezes_history_list_and_count`,
+`test_pathological_table_falls_back_…`). On macOS the pure suites pass:
+`tests/test_answer_format.py` **15 tests OK** and
+`tests/test_panel_prompt_focus.py` **38 tests OK**. The post-fix GTK suite has
+**not** been re-run: at verification time the Linux GTK runner (Nomad job
+`socket_stream_linux-test-runner`, allocation `3f65f4ce…`) was `dead`/`complete`.
+The **49 OK (3 skipped)** figure above is therefore the last recorded pre-fix
+baseline; `tests/gtk_workspace_checks.py` now has 56 test methods and the full
+timeline suite must be confirmed on a live runner before this pass is signed off.

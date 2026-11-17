@@ -293,10 +293,22 @@ class SourceContract(unittest.TestCase):
             ("self.prompt_entry", "focus-in-event"),
             ("self.prompt_entry", "focus-out-event"),
             ("self.window", "notify::is-active"),
-            ("self.answer", "button-press-event"),
             ("self.full_question", "button-press-event"),
         ):
             self.assertIn(expected, pairs)
+
+    def test_constructor_hands_the_selectable_press_hook_to_the_reader(self):
+        # The single-answer TextView was replaced by the conversation feed, so
+        # the panel no longer connects ``self.answer`` itself. Selection focus
+        # is delegated: the reader is constructed with the same
+        # ``_on_selectable_press`` hook for every selectable view it creates.
+        calls = [node for node in ast.walk(self.method("__init__"))
+                 if isinstance(node, ast.Call)]
+        reader_call = next(node for node in calls
+                           if ast.unparse(node.func) == "ConversationReader")
+        passed = [ast.unparse(arg) for arg in reader_call.args]
+        passed += [ast.unparse(kw.value) for kw in reader_call.keywords]
+        self.assertIn("self._on_selectable_press", passed)
 
     def test_constructor_keeps_the_panel_nonactivating_by_default(self):
         calls = [(ast.unparse(node.func), [ast.unparse(arg) for arg in node.args])
@@ -342,6 +354,51 @@ class SourceContract(unittest.TestCase):
         keywords = {kw.arg for node in ast.walk(main_fn)
                     if isinstance(node, ast.Call) for kw in node.keywords}
         self.assertIn("on_cursor_blending", keywords)
+
+
+class ConversationReaderSourceContract(unittest.TestCase):
+    """The native feed must route selectable text through the focus hook.
+
+    The old single-answer TextView connected ``button-press-event`` to
+    ``_on_selectable_press`` in the panel constructor. That widget is gone, so
+    the equivalent contract now lives in ``conversation_reader.py``: every
+    selectable view it builds asks the injected ``on_press`` hook for focus.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.source = (UI / "conversation_reader.py").read_text(encoding="utf-8")
+        cls.tree = ast.parse(cls.source)
+        cls.klass = next(node for node in ast.walk(cls.tree)
+                         if isinstance(node, ast.ClassDef) and node.name == "ConversationReader")
+
+    def method(self, name):
+        return next(node for node in self.klass.body
+                    if isinstance(node, ast.FunctionDef) and node.name == name)
+
+    def test_selectable_connects_button_press_to_the_injected_hook(self):
+        pairs = []
+        for node in ast.walk(self.method("selectable")):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "connect" and node.args
+                    and isinstance(node.args[0], ast.Constant)):
+                pairs.append((ast.unparse(node.args[0]), ast.unparse(node.args[1])))
+        self.assertIn(("'button-press-event'", "self.on_press"), pairs)
+
+    def test_every_selectable_view_uses_the_hook(self):
+        for name in ("label", "prose", "_code_card"):
+            calls = {ast.unparse(node.func) for node in ast.walk(self.method(name))
+                     if isinstance(node, ast.Call)}
+            self.assertIn("self.selectable", calls, name)
+
+    def test_reader_never_interprets_markup_or_reaches_the_network(self):
+        for banned in ("set_markup", "set_use_markup"):
+            self.assertNotIn(banned, self.source)
+        imports = {alias.name.split(".")[0] for node in ast.walk(self.tree)
+                   if isinstance(node, ast.Import) for alias in node.names}
+        imports |= {node.module.split(".")[0] for node in ast.walk(self.tree)
+                    if isinstance(node, ast.ImportFrom) and node.module}
+        self.assertFalse(imports & {"urllib", "http", "requests", "socket", "webbrowser"})
 
 
 class StandaloneCursorBlendingPersistence(unittest.TestCase):
@@ -410,6 +467,49 @@ class StandaloneCursorBlendingPersistence(unittest.TestCase):
             self.assertEqual(reloaded["opacity"], 0.75)
             self.assertEqual(reloaded["font_size"], 17)
             self.assertFalse(reloaded["reduced_motion"])
+
+
+class ConversationReaderBlockBudget(unittest.TestCase):
+    """Pure checks for the reader's incremental block reconciliation.
+
+    These import ``conversation_reader`` without GTK: it only imports
+    ``answer_format`` at module scope, so the block-key/budget logic is testable
+    headlessly.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import answer_format
+        import conversation_reader
+        cls.reader = conversation_reader
+        cls.answer_format = answer_format
+
+    def test_block_cost_counts_table_cells(self):
+        table = {'type': 'table', 'rows': [['a', 'b'], ['c', 'd'], ['e', 'f']]}
+        self.assertEqual(self.reader._block_cost(table), 6)
+        self.assertEqual(self.reader._block_cost({'type': 'prose', 'text': 'x'}), 1)
+        self.assertEqual(self.reader._block_cost({'type': 'code', 'text': 'x'}), 1)
+
+    def test_block_key_tracks_content_identity(self):
+        key = self.reader.ConversationReader._block_key
+        self.assertEqual(key(None, {'type': 'prose', 'text': 'a'}), ('prose', 'a'))
+        self.assertNotEqual(key(None, {'type': 'prose', 'text': 'a'}),
+                            key(None, {'type': 'prose', 'text': 'ab'}))
+        self.assertEqual(key(None, {'type': 'code', 'language': 'py', 'text': 'x'}),
+                         ('code', 'py', 'x'))
+        self.assertEqual(key(None, {'type': 'table', 'rows': [['a']]}), ('table', (('a',),)))
+        self.assertEqual(key(None, {'type': 'pills', 'items': ['1']}), ('pills', ('1',)))
+
+    def test_rich_widget_budget_is_bounded(self):
+        self.assertGreater(self.reader.RICH_WIDGET_BUDGET, 0)
+        self.assertLessEqual(self.reader.RICH_WIDGET_BUDGET, 512)
+
+    def test_empty_table_header_cell_is_parsed_as_empty(self):
+        blocks = self.answer_format.markdown_blocks(
+            "|  | B |\n| --- | --- |\n| x | y |\n")
+        table = next(block for block in blocks if block['type'] == 'table')
+        self.assertEqual(table['rows'][0][0], '')
+        self.assertEqual(table['rows'][0][1], 'B')
 
 
 if __name__ == "__main__":

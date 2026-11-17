@@ -33,7 +33,7 @@ import gi
 
 gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gdk, GLib, Gtk
+from gi.repository import Gdk, GLib, Gtk, Pango
 
 import ui_theme
 
@@ -76,6 +76,46 @@ def wait_for(predicate, timeout=4000):
 def text_of(widget):
     buffer = widget.get_buffer()
     return buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), True)
+
+
+def feed_widgets(reader, kind):
+    """Every descendant of the native conversation feed of a given GTK type."""
+    found, pending = [], [reader.content]
+    while pending:
+        widget = pending.pop()
+        if isinstance(widget, kind):
+            found.append(widget)
+        if isinstance(widget, Gtk.Container):
+            pending.extend(widget.get_children())
+    return found
+
+
+def feed_text(reader):
+    """All readable text the feed currently shows, concatenated.
+
+    Prose and code live in TextViews; pills, question labels and eyebrows are
+    selectable Labels, so both kinds are gathered to represent the whole feed.
+    """
+    chunks = []
+    for view in reader._text_views():
+        buffer = view.get_buffer()
+        chunks.append(buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), True))
+    for label in feed_widgets(reader, Gtk.Label):
+        if label.get_selectable():
+            chunks.append(label.get_text())
+    return "\n".join(chunks)
+
+
+def ancestor_of(widget, kind):
+    """The nearest ancestor of ``widget`` of a given GTK type, if any."""
+    parent = widget.get_parent()
+    while parent is not None and not isinstance(parent, kind):
+        parent = parent.get_parent()
+    return parent
+
+
+def feed_card_ids(reader):
+    return list(reader.cards)
 
 
 def artifact(widget, name):
@@ -329,9 +369,14 @@ class WorkspaceChecks(unittest.TestCase):
         self.send("answer_delta", "two", text="Second answer")
         self.send("transcript_updated", text="New speech while the first answer stays pinned")
         pump()
-        self.assertIn("two_sum", text_of(self.panel.answer))
-        self.assertNotIn("```", text_of(self.panel.answer))
-        self.assertNotIn("Question:", text_of(self.panel.answer))
+        # The feed retains every pair: the pinned Two Sum answer and the new
+        # one are both visible, so pinning never hides earlier work.
+        feed = feed_text(self.panel.conversation)
+        self.assertIn("two_sum", feed)
+        self.assertIn("Second answer", feed)
+        self.assertNotIn("```", feed)
+        self.assertNotIn("Question:", feed)
+        self.assertEqual(self.panel.conversation.card_count(), 2)
         self.assertEqual(self.panel.question.get_text(), "How can you solve Two Sum in O(n) time?")
         self.assertEqual(self.panel.latest_button.get_label(), "1 new · Latest")
         self.assertEqual(len(self.app.session_questions.get_children()), 2)
@@ -353,10 +398,12 @@ class WorkspaceChecks(unittest.TestCase):
         self.assertNotIn("Question:", copied[0])
         self.panel.latest_button.clicked()
         pump()
-        self.assertEqual(text_of(self.panel.answer), "Second answer")
+        # Following latest keeps the full timeline, not only the newest answer.
+        self.assertIn("two_sum", feed_text(self.panel.conversation))
+        self.assertIn("Second answer", feed_text(self.panel.conversation))
         self.panel.history_list.emit("row-activated", self.panel.history_list.get_row_at_index(1))
         pump()
-        self.assertIn("two_sum", text_of(self.panel.answer))
+        self.assertIn("two_sum", feed_text(self.panel.conversation))
         self.assertTrue(self.app.live_state.display_snapshot()["pinned"])
 
     def test_appearance_preview_save_and_reduced_motion(self):
@@ -425,20 +472,31 @@ class WorkspaceChecks(unittest.TestCase):
         self.assertEqual(saved["desktop"]["appearance"]["font_size"], 20)
 
     def test_comparison_table_and_provider_reported_usage(self):
-        self.seed()
-        self.panel.set_answer(
-            "Question: Type vs interface?\nAnswer: Both describe object shapes.\n\n"
+        self.send("session_started")
+        self.send("question_detected", "one", text="Type vs interface?")
+        self.send("answer_delta", "one", text=(
+            "Both describe object shapes.\n\n"
             "| Aspect | type | interface |\n| --- | --- | --- |\n"
-            "| Union | Supported | Not a union alias |\n")
+            "| Union | Supported | Not a union alias |\n"))
+        self.send("answer_completed", "one")
         pump(200)
-        buffer = self.panel.answer.get_buffer()
-        rendered = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), True)
-        self.assertIn("│", rendered)
+        # The table is a native grid of inert text views, never a raw pipe row.
+        grids = feed_widgets(self.panel.conversation, Gtk.Grid)
+        self.assertTrue(grids, "a Markdown table must become a native grid")
+        grid = grids[0]
+        self.assertIsNotNone(grid.get_child_at(0, 0))
+        self.assertIsNotNone(grid.get_child_at(2, 1))
+        rendered = feed_text(self.panel.conversation)
+        self.assertIn("Aspect", rendered)
         self.assertIn("Union", rendered)
+        self.assertIn("Supported", rendered)
         self.assertNotIn("| --- |", rendered)
-        for name in ("table_header", "table_row"):
-            self.assertEqual(buffer.get_tag_table().lookup(name).get_property("wrap-mode"),
-                             Gtk.WrapMode.NONE)
+        # Wide tables get their own horizontal pane instead of clipping. A
+        # ScrolledWindow auto-inserts a Viewport around a non-scrollable child,
+        # so the pane is the nearest ScrolledWindow ancestor.
+        pane = ancestor_of(grid, Gtk.ScrolledWindow)
+        self.assertIsInstance(pane, Gtk.ScrolledWindow)
+        self.assertEqual(pane.get_policy()[0], Gtk.PolicyType.AUTOMATIC)
         self.assertEqual(self.panel.token_usage_label.get_text(), "Cache usage not reported")
         self.send("token_usage", "one", text="Tokens · input 1500 · cached 1024 · output 80")
         pump()
@@ -527,17 +585,26 @@ class WorkspaceChecks(unittest.TestCase):
         self.assertEqual(len([b for b in (self.app.start_button,) if b.get_label() == "Start"]), 1)
         self.assertFalse(hasattr(self.app, "listen_button"))
 
-    def test_start_consent_preflight_and_panel_visibility(self):
+    def test_direct_start_gate_preflight_and_panel_visibility(self):
+        """An explicit Start is the consent; no second confirmation dialog.
+
+        The empty-source gate blocks capture and preserves retained history,
+        and an explicit Start on a selected source runs the real preflight
+        without ever showing a confirmation prompt.
+        """
         from unittest.mock import patch
         import source_preflight
-        self.app.audio_check.set_active(True)
+        self.seed()
+        history = self.app.live_state.history()
+        self.app.audio_check.set_active(False)
         self.app.screen_check.set_active(False)
-        self.app.confirmation = lambda *_: False
         with patch.object(source_preflight, "check_sources") as check:
             self.app.start()
             check.assert_not_called()
             self.assertIsNone(self.app.proc)
-        self.app.confirmation = lambda *_: True
+        self.assertEqual(self.app.live_state.history(), history)
+        self.app.audio_check.set_active(True)
+        self.app.screen_check.set_active(False)
         self.panel.hide()
         with patch.object(source_preflight, "check_sources", return_value=([], ["fixture readiness only"])):
             self.app.start()
@@ -549,22 +616,28 @@ class WorkspaceChecks(unittest.TestCase):
             self.app.stop()
             self.assertTrue(wait_for(lambda: self.app.proc is None))
 
-    def test_panel_restart_after_stop_preserves_history_on_cancel_and_resets_on_start(self):
+    def test_panel_restart_after_stop_preserves_history_until_explicit_start(self):
+        """History survives stop and an inert Start; an explicit Start resets it."""
         from unittest.mock import patch
         import source_preflight
         self.seed()
         self.app.stop()
         history = self.app.live_state.history()
-        self.panel.audio_toggle.set_active(True)
+        # No source selected: the panel's Start is inert, so the retained feed
+        # survives and no capture or preflight is requested.
+        self.panel.audio_toggle.set_active(False)
         self.panel.screen_toggle.set_active(False)
-        self.assertTrue(self.app.audio_check.get_active())
-        self.assertTrue(self.panel.start_button.get_sensitive())
-        self.app.confirmation = lambda *_: False
+        self.assertFalse(self.panel.start_button.get_sensitive())
         with patch.object(source_preflight, "check_sources") as check:
             self.panel.start_button.clicked()
             check.assert_not_called()
         self.assertEqual(self.app.live_state.history(), history)
-        self.app.confirmation = lambda *_: True
+        # Selecting a source and pressing Start is the explicit consent: a
+        # fresh session begins and the previous feed is cleared.
+        self.panel.audio_toggle.set_active(True)
+        self.panel.screen_toggle.set_active(False)
+        self.assertTrue(self.app.audio_check.get_active())
+        self.assertTrue(self.panel.start_button.get_sensitive())
         with patch.object(source_preflight, "check_sources", return_value=([], ["fixture only"])):
             self.panel.start_button.clicked()
             self.assertTrue(wait_for(lambda: self.app.proc is not None))
@@ -677,7 +750,9 @@ while True:
             self.app.audio_source, self.app.audio_device, self.app.speaker_role = "system", "fixture.monitor", "unknown"
             self.app.audio_check.set_active(True)
             self.app.screen_check.set_active(False)
-            self.app.confirmation = lambda *_: True  # Synthetic fixtures only; never opens hardware.
+            # This loopback returns legacy Markdown, not structured batches, so
+            # the explicit grouping opt-in must be off for the legacy pipeline.
+            self.app.conversation_check.set_active(False)
             with patch.object(source_preflight, "check_sources", return_value=([], ["isolated native fixture"])):
                 self.panel.start_button.clicked()
                 self.assertTrue(wait_for(lambda: self.app.proc is not None and self.app.live_state.snapshot()["status"] == "observing", timeout=6000))
@@ -711,6 +786,289 @@ while True:
                 self.assertNotIn("Earlier completed turns", fresh)
                 self.assertNotIn(replies[0], fresh)
                 self.assertIn("merge sort", fresh)
+                self.panel.stop_button.clicked()
+                self.assertTrue(wait_for(lambda: self.app.proc is None, timeout=6000))
+        finally:
+            if self.app.proc is not None:
+                self.app.stop()
+                wait_for(lambda: self.app.proc is None, timeout=6000)
+            controller.ROOT, controller.CLI = original_root, original_cli
+            os.environ["PATH"] = original_path
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    @unittest.skipUnless(os.environ.get("SOCKET_STREAM_GTK_NATIVE_E2E") == "1", "opt-in real CLI/GTK structured conversation integration")
+    def test_real_cli_structured_multiquestion_timeline_accumulates_and_refines(self):
+        """One real CLI + GTK loopback drives the whole conversation chain.
+
+        The native CLI is launched through the real Gtk Start button (an
+        explicit Start is the consent; no second dialog). Moonshine and ffmpeg
+        are inert local fixtures; the only remote is a loopback HTTP server that
+        returns scripted *structured* conversation batches (never real AI).
+        Nothing here uses production config, real devices or a real capture.
+        """
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from unittest.mock import patch
+        import source_preflight
+
+        real_cli = self.old_cli
+        self.assertTrue(real_cli.is_file(), "stage the current native CLI before running this integration")
+        fixture = self.path / "native-conversation-fixture"
+        worker = fixture / "target/native-helpers/moonshine/socket_stream_moonshine/socket_stream_moonshine"
+        worker.parent.mkdir(parents=True)
+        commands = fixture / "speech.jsonl"
+        commands.write_text("")
+        # Inert synthetic speech source: prints ready once, then tails the file
+        # of scripted finals. No model, microphone or audio hardware is touched.
+        worker.write_text(f'''#!/usr/bin/python3
+import json,pathlib,time
+commands=pathlib.Path({str(commands)!r})
+print(json.dumps({{"type":"ready","text":""}}),flush=True)
+seen=0
+while True:
+    lines=commands.read_text().splitlines()
+    for line in lines[seen:]:print(line,flush=True)
+    seen=len(lines)
+    time.sleep(0.02)
+''')
+        worker.chmod(0o700)
+        fake_bin = fixture / "bin"
+        fake_bin.mkdir()
+        # A sleeping capture keeps the CLI's audio pipe open without recording.
+        ffmpeg = fake_bin / "ffmpeg"
+        ffmpeg.write_text("#!/usr/bin/python3\nimport time\ntime.sleep(120)\n")
+        ffmpeg.chmod(0o700)
+
+        memory = "Fixture memory: binary search needs sorted input."
+        batches = [
+            # 1. Incomplete/no questions, but memory is stored by the organizer.
+            {"version": 1, "kind": "incomplete", "keep_listening": True,
+             "memory": memory, "questions": []},
+            # 2. One complete batch with two questions: fenced code, a numbered
+            #    list and a Markdown table so the native renderer is exercised.
+            {"version": 1, "kind": "question", "keep_listening": False,
+             "memory": memory, "questions": [
+                 {"id": "new-1", "question": "What is binary search?",
+                  "answer": "Binary search halves a sorted interval.\n\n"
+                            "```python\ndef bsearch(a, x):\n    lo, hi = 0, len(a)\n"
+                            "    while lo < hi:\n        mid = (lo + hi) // 2\n"
+                            "        if a[mid] < x: lo = mid + 1\n        else: hi = mid\n"
+                            "    return lo\n```\nTime: O(log n) average."},
+                 {"id": "new-2", "question": "Why must the input be sorted?",
+                  "answer": "Sorted input lets each comparison eliminate half.\n\n"
+                            "1. Compare with the middle\n2. Discard one half\n3. Repeat\n\n"
+                            "| Step | Cost |\n| --- | --- |\n| Compare | O(1) |\n| Halve | O(log n) |"},
+             ]},
+            # 3. Interviewee chatter: empty questions must preserve both cards.
+            {"version": 1, "kind": "interviewee_response", "keep_listening": True,
+             "memory": memory, "questions": []},
+            # 4. Clarification reusing normalized conversation-1: refine its
+            #    answer in place, never add a third card.
+            {"version": 1, "kind": "clarification", "keep_listening": False,
+             "memory": memory, "questions": [
+                 {"id": "conversation-1", "question": "What is binary search?",
+                  "answer": "Refined: binary search repeatedly halves a sorted "
+                            "interval, including an empty-array guard.\n\n"
+                            "1. Check bounds\n2. Compare middle\n3. Narrow the range"},
+             ]},
+            # 5. After Stop + Start fresh: new organizer, normalized from scratch.
+            {"version": 1, "kind": "question", "keep_listening": False,
+             "memory": "Fresh session memory.", "questions": [
+                 {"id": "new-1", "question": "Explain merge sort for this new session.",
+                  "answer": "Fresh session fixture answer: merge sort divides, sorts and combines."},
+             ]},
+        ]
+        # Strict schema: the real backend rejects unknown/extra fields, so the
+        # scripted responses must carry exactly the protocol fields.
+        for batch in batches:
+            self.assertEqual(set(batch), {"version", "kind", "keep_listening", "memory", "questions"})
+            for question in batch["questions"]:
+                self.assertEqual(set(question), {"id", "question", "answer"})
+        utterances = [
+            "Start with binary search on sorted data.",
+            "What is binary search and why is sorted input needed?",
+            "Right, I would try the middle element first.",
+            "Also assume the array may be empty.",
+            "Explain merge sort for this new session.",
+        ]
+        self.assertEqual(len(batches), len(utterances))
+
+        posts = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def respond(self, value):
+                payload = json.dumps(value).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_GET(self):
+                self.respond({"data": [{"id": "fixture-model"}]})
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                posts.append(body)
+                index = len(posts) - 1
+                # One scripted structured batch per real request; no hidden
+                # replay or duplicate request can consume an answer silently.
+                content = json.dumps(batches[index]) if index < len(batches) else "{}"
+                self.respond({"choices": [{"message": {"content": content}}]})
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        original_root, original_cli, original_path = controller.ROOT, controller.CLI, os.environ.get("PATH", "")
+        reader = self.panel.conversation
+
+        def speak(text):
+            with commands.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps({"type": "final", "text": text}) + "\n")
+
+        def payload_at(index):
+            body = posts[index]
+            self.assertIs(body["stream"], False, "conversation requests must be buffered")
+            self.assertEqual(body["messages"][0]["role"], "system")
+            self.assertIn("conversation protocol v1", body["messages"][0]["content"])
+            self.assertEqual(body["messages"][1]["role"], "user")
+            self.assertIsNone(body.get("prompt_cache_key"))
+            return json.loads(body["messages"][1]["content"])
+
+        try:
+            controller.ROOT, controller.CLI = fixture, real_cli
+            os.environ["PATH"] = str(fake_bin) + os.pathsep + original_path
+            controller.save_provider_profile("Native Conversation E2E", "openai-compatible", {
+                "SOCKET_STREAM_BASE_URL": f"http://127.0.0.1:{server.server_port}/v1",
+                "SOCKET_STREAM_MODEL": "fixture-model", "SOCKET_STREAM_BUFFERED_ANSWERS": "1"})
+            self.app.provider_book = controller.load_provider_profiles()
+            self.app.refresh_profile_choices()
+            self.panel.profile_select.set_active_id("Native Conversation E2E")
+            # System playback fixture, solo-practice role, grouping opt-in on.
+            self.app.audio_source, self.app.audio_device, self.app.speaker_role = "system", "fixture.monitor", "practice"
+            self.app.audio_check.set_active(True)
+            self.app.screen_check.set_active(False)
+            self.app.conversation_check.set_active(True)
+            with patch.object(source_preflight, "check_sources", return_value=([], ["isolated conversation fixture"])) as check_sources, \
+                    patch.object(self.app, "confirmation", side_effect=AssertionError("unexpected confirmation dialog")):
+                self.panel.start_button.clicked()
+                check_sources.assert_called_once()
+                self.assertTrue(wait_for(lambda: self.app.proc is not None and self.app.live_state.snapshot()["status"] == "observing", timeout=6000))
+                # The real CLI reports its source as playback; the panel renders
+                # that origin as "System audio".
+                self.assertEqual(self.app.live_state.snapshot()["source"], "playback")
+                self.assertEqual(self.panel.source_label.get_text(), "System audio")
+                self.assertEqual(reader.card_count(), 0)
+
+                # Step 1: incomplete batch keeps the feed empty but stores memory.
+                speak(utterances[0])
+                self.assertTrue(wait_for(lambda: len(posts) == 1, timeout=12000))
+                pump(300)
+                first = payload_at(0)
+                self.assertEqual(first["new_utterance"], utterances[0])
+                self.assertEqual(first["source_role"], "practice")
+                self.assertIs(first["explicit_request"], False)
+                self.assertEqual(first["utterance"], 1)
+                self.assertEqual(first["conversation_memory"], "")
+                self.assertEqual(first["previous_questions"], [])
+                self.assertEqual(reader.card_count(), 0)
+                self.assertEqual(len(posts), 1, "exactly one request for the first utterance")
+
+                # Step 2: one batch builds two stable, fully rendered cards.
+                speak(utterances[1])
+                self.assertTrue(wait_for(lambda: len(posts) == 2, timeout=12000))
+                self.assertTrue(wait_for(lambda: reader.card_count() == 2, timeout=5000))
+                second = payload_at(1)
+                self.assertEqual(second["new_utterance"], utterances[1])
+                self.assertEqual(second["conversation_memory"], memory, "earlier memory must follow the conversation")
+                self.assertEqual(second["utterance"], 2)
+                self.assertEqual(set(feed_card_ids(reader)), {"conversation-1", "conversation-2"})
+                feed = feed_text(reader)
+                self.assertIn("Binary search halves a sorted interval.", feed)
+                self.assertIn("Sorted input lets each comparison eliminate half.", feed)
+                self.assertIn("Time: O(log n)", feed)
+                self.assertIn("Halve", feed)
+                labels = [label.get_text() for label in feed_widgets(reader, Gtk.Label)]
+                self.assertIn("What is binary search?", labels)
+                self.assertIn("Why must the input be sorted?", labels)
+                self.assertTrue(feed_widgets(reader, Gtk.Grid), "table must render as a native grid")
+                self.assertTrue(feed_widgets(reader, Gtk.FlowBox), "numbered list must render as pills")
+                code_views = [view for view in reader._text_views()
+                              if "ss-conversation-code" in view.get_style_context().list_classes()]
+                self.assertTrue(code_views, "fenced code must render as a native code view")
+                self.assertIn("def bsearch", text_of(code_views[0]))
+                self.assertEqual(len(posts), 2, "exactly one request for each of two utterances")
+
+                # Step 3: interviewee chatter returns no questions and must not
+                # drop or duplicate the two visible cards and their answers.
+                speak(utterances[2])
+                self.assertTrue(wait_for(lambda: len(posts) == 3, timeout=12000))
+                pump(300)
+                third = payload_at(2)
+                self.assertEqual(third["new_utterance"], utterances[2])
+                self.assertEqual(third["conversation_memory"], memory)
+                previous = third["previous_questions"]
+                self.assertEqual([q["id"] for q in previous], ["conversation-1", "conversation-2"])
+                self.assertIn("What is binary search?", [q["question"] for q in previous])
+                self.assertIn("Why must the input be sorted?", [q["question"] for q in previous])
+                self.assertIn("Binary search halves a sorted interval.", previous[0]["answer"])
+                self.assertEqual(third["utterance"], 3)
+                self.assertEqual(len(self.app.live_state.history()), 2)
+                self.assertEqual(reader.card_count(), 2)
+                self.assertIn("Binary search halves a sorted interval.", feed_text(reader))
+                self.assertIn("Sorted input lets each comparison eliminate half.", feed_text(reader))
+                self.assertEqual(len(posts), 3)
+
+                # Step 4: a clarification refines conversation-1 in place — no
+                # third card, stable id, replaced answer in the real feed.
+                speak(utterances[3])
+                self.assertTrue(wait_for(lambda: len(posts) == 4, timeout=12000))
+                self.assertTrue(wait_for(lambda: "Refined:" in feed_text(reader), timeout=5000))
+                fourth = payload_at(3)
+                self.assertEqual(fourth["new_utterance"], utterances[3])
+                self.assertEqual([q["id"] for q in fourth["previous_questions"]],
+                                 ["conversation-1", "conversation-2"])
+                self.assertEqual(set(feed_card_ids(reader)), {"conversation-1", "conversation-2"})
+                self.assertEqual(reader.card_count(), 2)
+                self.assertEqual(len(self.app.live_state.history()), 2)
+                refined_feed = feed_text(reader)
+                self.assertIn("Refined: binary search repeatedly halves", refined_feed)
+                self.assertNotIn("Binary search halves a sorted interval.", refined_feed)
+                self.assertIn("Sorted input lets each comparison eliminate half.", refined_feed)
+                self.assertEqual(len(posts), 4, "no hidden replay before the fresh session")
+
+                # Stop, then an explicit fresh Start: new organizer, empty feed.
+                self.panel.stop_button.clicked()
+                self.assertTrue(wait_for(lambda: self.app.proc is None, timeout=6000))
+                commands.write_text("")
+                self.panel.start_button.clicked()
+                self.assertTrue(wait_for(lambda: self.app.proc is not None and self.app.live_state.snapshot()["status"] == "observing", timeout=6000))
+                self.assertEqual(self.app.live_state.snapshot()["source"], "playback")
+                self.assertEqual(self.panel.source_label.get_text(), "System audio")
+                self.assertEqual(reader.card_count(), 0)
+                self.assertEqual(self.app.live_state.history(), [])
+                speak(utterances[4])
+                self.assertTrue(wait_for(lambda: len(posts) == 5, timeout=12000))
+                self.assertTrue(wait_for(lambda: reader.card_count() == 1, timeout=5000))
+                fresh = payload_at(4)
+                self.assertEqual(fresh["new_utterance"], utterances[4])
+                self.assertEqual(fresh["utterance"], 1, "a fresh session restarts the organizer")
+                self.assertEqual(fresh["conversation_memory"], "", "fresh session must not replay memory")
+                self.assertEqual(fresh["previous_questions"], [], "fresh session must not replay questions")
+                self.assertEqual(feed_card_ids(reader), ["conversation-1"])
+                fresh_feed = feed_text(reader)
+                self.assertIn("Fresh session fixture answer", fresh_feed)
+                self.assertNotIn("Refined:", fresh_feed)
+                self.assertNotIn("What is binary search?", fresh_feed)
+                # Every request was one real buffered system-protocol call, in
+                # exact utterance order, with no hidden duplicate/replay.
+                self.assertEqual(len(posts), len(utterances))
+                self.assertEqual([json.loads(p["messages"][1]["content"])["new_utterance"] for p in posts], utterances)
+                self.assertTrue(all(p["stream"] is False for p in posts))
                 self.panel.stop_button.clicked()
                 self.assertTrue(wait_for(lambda: self.app.proc is None, timeout=6000))
         finally:
@@ -804,8 +1162,15 @@ while True:
         restarted.close()
 
     def test_start_with_unsaved_model_never_persists_or_requests_capture(self):
+        """An unapplied model blocks Start before any capture or preflight.
+
+        No confirmation dialog is involved: the panel refuses to start with a
+        draft model, keeps the retained history and the saved setting intact.
+        """
         from unittest.mock import patch
         import source_preflight
+        self.seed()
+        history = self.app.live_state.history()
         controller.save_provider_profile("Cloud", "openai-compatible", {"SOCKET_STREAM_MODEL": "saved-model"})
         self.app.provider_book = controller.load_provider_profiles()
         self.app.refresh_profile_choices()
@@ -813,16 +1178,14 @@ while True:
         before = controller.load_provider_settings()
         self.panel.audio_toggle.set_active(True)
         self.panel.model_entry.set_text("draft-model")
-        confirmations = []
-        self.app.confirmation = lambda *_: confirmations.append(True) or False
         with patch.object(source_preflight, "check_sources") as preflight:
             self.panel.start_button.clicked()
             preflight.assert_not_called()
-        self.assertEqual(confirmations, [])
         self.assertEqual(controller.load_provider_settings(), before)
         self.assertEqual(self.app.env["SOCKET_STREAM_MODEL"], "saved-model")
         self.assertIn("Use model", self.panel.notice.get_text())
         self.assertIsNone(self.app.proc)
+        self.assertEqual(self.app.live_state.history(), history)
 
     def test_dark_light_themes_update_existing_settings_and_persist(self):
         self.app.reduced_motion.set_active(True)
@@ -1303,20 +1666,388 @@ while True:
     def test_long_stream_preserves_reader_scroll_and_code_horizontal_access(self):
         self.seed("A long explanation. " * 600)
         adjustment = self.panel.answer_scroll.get_vadjustment()
+        pump()
         adjustment.set_value(200)
         pump()
-        self.panel.append_answer(" More explanation." * 200)
+        # A new turn must not reset the reader to the top or the bottom.
+        self.send("question_detected", "two", text="Another question")
+        self.send("answer_delta", "two", text="More explanation. " * 200)
+        self.send("answer_completed", "two")
         pump()
         self.assertAlmostEqual(adjustment.get_value(), 200, delta=2)
+        # While the reader is at the bottom, a new turn keeps it pinned there.
         adjustment.set_value(adjustment.get_upper() - adjustment.get_page_size())
-        self.panel.append_answer("\n\nOne more paragraph. " * 20)
         pump()
-        self.assertAlmostEqual(adjustment.get_value(), adjustment.get_upper() - adjustment.get_page_size(), delta=2)
-        self.panel.set_answer("```python\nlong_variable = " + repr("x" * 150) + "\n```")
+        self.send("question_detected", "three", text="Third question")
+        self.send("answer_delta", "three", text="One more paragraph. " * 20)
+        self.send("answer_completed", "three")
         pump()
-        horizontal = self.panel.answer_scroll.get_hadjustment()
+        self.assertAlmostEqual(adjustment.get_value(),
+                               adjustment.get_upper() - adjustment.get_page_size(), delta=2)
+        # A wide code block gets its own horizontal pane instead of clipping.
+        self.send("question_detected", "four", text="Show code")
+        self.send("answer_delta", "four", text="```python\nlong_variable = " + repr("x" * 150) + "\n```")
+        self.send("answer_completed", "four")
+        pump()
+        code_views = [view for view in self.panel.conversation._text_views()
+                      if "ss-conversation-code" in view.get_style_context().list_classes()]
+        self.assertTrue(code_views, "a fenced block must render as a code view")
+        pane = ancestor_of(code_views[-1], Gtk.ScrolledWindow)
+        self.assertIsInstance(pane, Gtk.ScrolledWindow)
+        horizontal = pane.get_hadjustment()
         self.assertGreater(horizontal.get_upper(), horizontal.get_page_size())
-        self.assertIn("x" * 150, text_of(self.panel.answer))
+        self.assertIn("x" * 150, feed_text(self.panel.conversation))
+
+    def test_conversation_feed_shows_every_retained_pair(self):
+        """The timeline keeps all pairs: answers left, questions right."""
+        self.send("session_started")
+        pairs = [("First question?", "First answer"), ("Second question?", "Second answer"),
+                 ("Third question?", "Third answer")]
+        for index, (question, answer) in enumerate(pairs, 1):
+            rid = f"q{index}"
+            self.send("question_detected", rid, text=question)
+            self.send("answer_delta", rid, text=answer)
+            self.send("answer_completed", rid)
+        pump()
+        reader = self.panel.conversation
+        self.assertEqual(reader.card_count(), 3)
+        feed = feed_text(reader)
+        labels = [label.get_text() for label in feed_widgets(reader, Gtk.Label)]
+        for question, answer in pairs:
+            self.assertIn(answer, feed)
+            self.assertIn(question, labels)
+        # Every row places the answer card first (left) and the question last
+        # (right); the feed is a real two-sided conversation, not a log.
+        for card in reader.cards.values():
+            children = card["row"].get_children()
+            self.assertIn("ss-answer-card", children[0].get_style_context().list_classes())
+            self.assertIn("ss-question-card", children[-1].get_style_context().list_classes())
+
+    def test_conversation_feed_renders_numbered_pills(self):
+        self.send("session_started")
+        self.send("question_detected", "one", text="How do you solve it?")
+        self.send("answer_delta", "one", text=(
+            "Steps to solve:\n1. Read the input\n2. Compute the complement\n3. Return the indices\n"))
+        self.send("answer_completed", "one")
+        pump()
+        reader = self.panel.conversation
+        self.assertTrue(feed_widgets(reader, Gtk.FlowBox), "a numbered list must render as pills")
+        labels = [label.get_text() for label in feed_widgets(reader, Gtk.Label)]
+        for number in ("1", "2", "3"):
+            self.assertIn(number, labels)
+        feed = feed_text(reader)
+        for step in ("Read the input", "Compute the complement", "Return the indices"):
+            self.assertIn(step, feed)
+
+    def test_conversation_feed_code_copy_button_and_horizontal_pane(self):
+        self.send("session_started")
+        self.send("question_detected", "one", text="Show the function")
+        self.send("answer_delta", "one", text="```python\ndef f(x):\n    return x + 1\n```\n")
+        self.send("answer_completed", "one")
+        pump()
+        reader = self.panel.conversation
+        code_views = [view for view in reader._text_views()
+                      if "ss-conversation-code" in view.get_style_context().list_classes()]
+        self.assertTrue(code_views)
+        self.assertIn("return x + 1", text_of(code_views[0]))
+        copy_buttons = [button for button in feed_widgets(reader, Gtk.Button)
+                        if button.get_label() == "Copy code"]
+        self.assertTrue(copy_buttons, "a code card must offer a Copy code button")
+        copied = []
+        reader.copy = copied.append
+        copy_buttons[0].clicked()
+        self.assertEqual(copied, ["def f(x):\n    return x + 1\n"])
+
+    def test_pinned_header_jumps_to_its_answer_and_respects_reduced_motion(self):
+        self.send("session_started")
+        for index in range(1, 5):
+            rid = f"q{index}"
+            self.send("question_detected", rid, text=f"Question {index}")
+            self.send("answer_delta", rid, text=f"Answer {index}. " * 90)
+            self.send("answer_completed", rid)
+        pump()
+        reader = self.panel.conversation
+        adjustment = self.panel.answer_scroll.get_vadjustment()
+        self.panel.pin_question("q2")
+        pump()
+        self.assertTrue(self.panel.pinned_header.get_visible())
+        self.assertIn("Question 2", self.panel.pinned_header_label.get_text())
+        self.assertTrue(self.panel.pinned_header.get_accessible().get_name(),
+                        "the pinned header must expose an accessible name")
+        card = reader.cards["q2"]
+        coords = card["widget"].translate_coordinates(reader.content, 0, 0)
+        expected = min(max(0, coords[1]),
+                       max(0, adjustment.get_upper() - adjustment.get_page_size()))
+        adjustment.set_value(adjustment.get_upper() - adjustment.get_page_size())
+        pump()
+        # Reduced motion: the click jumps immediately.
+        self.panel._motion_enabled = False
+        self.panel.pinned_header.clicked()
+        pump()
+        self.assertAlmostEqual(adjustment.get_value(), expected, delta=2)
+        # Motion on: the click animates and settles on the same target.
+        adjustment.set_value(adjustment.get_upper() - adjustment.get_page_size())
+        pump()
+        self.panel._motion_enabled = True
+        self.panel.pinned_header.clicked()
+        self.assertTrue(wait_for(lambda: abs(adjustment.get_value() - expected) <= 2, timeout=2000))
+
+    def test_freeze_batch_continue_and_retained_answers(self):
+        self.send("session_started")
+        self.send("question_detected", "one", text="First question")
+        self.send("answer_delta", "one", text="First answer")
+        self.send("answer_completed", "one")
+        pump()
+        reader = self.panel.conversation
+        self.assertIn("First answer", feed_text(reader))
+        # Pause freezes the whole presentation while the engine keeps working.
+        self.panel.answer_pause_button.clicked()
+        self.assertEqual(self.panel.answer_pause_button.get_label(), "Continue answer")
+        self.send("question_detected", "two", text="Second question")
+        self.send("answer_delta", "two", text="Second answer")
+        self.send("answer_completed", "two")
+        pump()
+        self.assertEqual(reader.card_count(), 1)
+        self.assertNotIn("Second answer", feed_text(reader))
+        # Continue catches up to everything produced while paused.
+        self.panel.answer_pause_button.clicked()
+        pump()
+        self.assertEqual(reader.card_count(), 2)
+        self.assertIn("Second answer", feed_text(reader))
+
+    def test_retained_answers_survive_structured_processing_and_failed_batch(self):
+        self.send("session_started")
+        self.send("question_detected", "one", text="First question")
+        self.send("answer_delta", "one", text="First answer")
+        self.send("answer_completed", "one")
+        pump()
+        reader = self.panel.conversation
+        # A grouping batch in flight keeps the earlier answer visible.
+        self.send("conversation_processing", "conversation-1", text="")
+        pump()
+        self.assertIn("First answer", feed_text(reader))
+        # A malformed batch is refused and never replays a stale answer.
+        self.send("conversation_batch", "conversation-1", text="{not json")
+        pump()
+        self.assertIn("First answer", feed_text(reader))
+        self.assertIn("earlier answers retained", self.panel.notice.get_text())
+        # An empty batch keeps the retained answer and returns to listening.
+        good = {"version": 1, "kind": "incomplete", "keep_listening": True, "memory": "",
+                "questions": []}
+        self.send("conversation_batch", "conversation-1", text=json.dumps(good))
+        pump()
+        self.assertIn("First answer", feed_text(reader))
+        self.assertEqual(reader.card_count(), 1)
+
+    def test_structured_conversation_batch_builds_timeline(self):
+        self.send("session_started")
+        self.send("conversation_processing", "conversation-1", text="")
+        pump()
+        batch = {
+            "version": 1, "kind": "question", "keep_listening": True, "memory": "",
+            "questions": [
+                {"id": "conversation-10", "question": "What is a hash map?",
+                 "answer": "A **hash map** maps keys to values.\n\n1. Hash the key\n2. Store the value\n"},
+                {"id": "conversation-11", "question": "Why is it fast?",
+                 "answer": "Average **O(1)** lookups.\n\n| Cost | Average | Worst |\n| --- | --- | --- |\n| Lookup | O(1) | O(n) |\n"},
+            ],
+        }
+        self.send("conversation_batch", "conversation-1", text=json.dumps(batch))
+        pump()
+        reader = self.panel.conversation
+        self.assertEqual(reader.card_count(), 2)
+        feed = feed_text(reader)
+        self.assertIn("A hash map maps keys to values.", feed)
+        self.assertIn("Average O(1) lookups.", feed)
+        self.assertIn("Lookup", feed)
+        labels = [label.get_text() for label in feed_widgets(reader, Gtk.Label)]
+        self.assertIn("What is a hash map?", labels)
+        self.assertIn("Why is it fast?", labels)
+        self.assertTrue(feed_widgets(reader, Gtk.FlowBox), "numbered list must render as pills")
+        self.assertTrue(feed_widgets(reader, Gtk.Grid), "table must render as a grid")
+        self.assertNotIn("No question detected.", feed)
+
+    def test_new_session_resets_feed_and_scroll(self):
+        self.seed()
+        reader = self.panel.conversation
+        self.assertEqual(reader.card_count(), 1)
+        self.assertIn("two_sum", feed_text(reader))
+        adjustment = self.panel.answer_scroll.get_vadjustment()
+        adjustment.set_value(adjustment.get_upper() - adjustment.get_page_size())
+        pump()
+        # A genuinely new session replaces the feed and returns the reader to top.
+        self.assertTrue(self.app.run_cli(["observe-live"]))
+        self.assertTrue(wait_for(lambda: self.app.live_state.snapshot()["status"] == "ready"))
+        pump()
+        self.assertEqual(reader.card_count(), 1)
+        self.assertNotIn("two_sum", feed_text(reader))
+        self.assertIn("First synthetic answer", feed_text(reader))
+        self.assertEqual(adjustment.get_value(), 0)
+
+    def test_reader_text_views_relax_focus_for_selection(self):
+        """A click on feed text relaxes the nonactivating overlay for copy."""
+        self.seed()
+        pump()
+        reader = self.panel.conversation
+        views = reader._text_views()
+        self.assertTrue(views, "the feed must contain selectable text views")
+        self.panel.window.set_accept_focus(False)
+        self.assertFalse(self.panel.window.get_accept_focus())
+        event = Gdk.Event.new(Gdk.EventType.BUTTON_PRESS)
+        event.time = 4242
+        views[0].emit("button-press-event", event)
+        self.assertTrue(self.panel.window.get_accept_focus(),
+                        "selecting feed text must permit keyboard focus")
+
+    def test_set_answer_without_history_renders_a_local_preview_and_copy(self):
+        """The public set_answer/set_question API still renders without a session."""
+        panel = self.panel
+        panel.set_question("How do you reverse a list?")
+        panel.set_answer("Use **slicing**: `items[::-1]`.")
+        pump()
+        reader = panel.conversation
+        self.assertEqual(reader.card_count(), 1)
+        self.assertIn("items[::-1]", feed_text(reader))
+        labels = [label.get_text() for label in feed_widgets(reader, Gtk.Label)]
+        self.assertIn("How do you reverse a list?", labels)
+        # Copy uses the raw answer, exactly as the demo and STEALTH-OVERLAY expect.
+        copied = []
+        panel._on_copy = copied.append
+        panel.copy_answer()
+        self.assertEqual(copied, ["Use **slicing**: `items[::-1]`."])
+        # append_answer keeps growing the same single preview.
+        panel.append_answer("\n\nWorks for tuples too.")
+        pump()
+        self.assertEqual(reader.card_count(), 1)
+        self.assertIn("Works for tuples too.", feed_text(reader))
+        # set_answer("") clears the preview back to the empty state.
+        panel.set_answer("")
+        pump()
+        self.assertEqual(reader.card_count(), 0)
+        self.assertEqual(panel.answer_stack.get_visible_child_name(), "empty")
+
+    def test_empty_table_header_renders_without_literal_asterisks(self):
+        self.send("session_started")
+        self.send("question_detected", "one", text="Compare")
+        self.send("answer_delta", "one", text=(
+            "|  | type | interface |\n| --- | --- | --- |\n| Union | yes | no |\n"))
+        self.send("answer_completed", "one")
+        pump()
+        reader = self.panel.conversation
+        rendered = feed_text(reader)
+        self.assertNotIn("****", rendered)
+        self.assertIn("Union", rendered)
+        grids = feed_widgets(reader, Gtk.Grid)
+        self.assertTrue(grids, "a Markdown table must become a native grid")
+        grid = grids[0]
+        header = grid.get_child_at(0, 0)
+        self.assertIsNotNone(header)
+        # The empty header cell is a real native bold cell, not a literal ``****``.
+        self.assertEqual(text_of(header), "")
+        tag = header.get_buffer().get_tag_table().lookup("strong")
+        self.assertIsNotNone(tag)
+        self.assertEqual(tag.props.weight, Pango.Weight.BOLD)
+        # Distinct, positional accessible names instead of "Answer text".
+        self.assertEqual(header.get_accessible().get_name(), "Header, column 1: empty")
+        self.assertEqual(grid.get_child_at(1, 0).get_accessible().get_name(),
+                         "Header, column 2: type")
+        self.assertEqual(grid.get_child_at(0, 1).get_accessible().get_name(),
+                         "Row 1, column 1: Union")
+
+    def test_streaming_preserves_selection_and_code_horizontal_scroll(self):
+        self.send("session_started")
+        self.send("question_detected", "one", text="Explain")
+        self.send("answer_delta", "one", text="First paragraph with a selectable sentence. ")
+        pump()
+        reader = self.panel.conversation
+        card = reader.cards["one"]
+        prose_entry = next(entry for entry in card["answer_blocks"] if entry["kind"] == "prose")
+        view = prose_entry["widget"]
+        buffer = view.get_buffer()
+        buffer.select_range(buffer.get_start_iter(), buffer.get_iter_at_offset(5))
+        self.assertTrue(buffer.get_has_selection())
+        self.send("answer_delta", "one", text="More text arrives while streaming. ")
+        pump()
+        # The same prose widget grows in place; the selection is not destroyed.
+        self.assertIs(reader.cards["one"]["answer_blocks"][0]["widget"], view)
+        self.assertTrue(buffer.get_has_selection(),
+                        "a stream flush destroyed the user's selection")
+        self.assertIn("More text arrives", text_of(view))
+
+    def test_code_horizontal_scroll_survives_streaming_append(self):
+        self.send("session_started")
+        self.send("question_detected", "one", text="Show code")
+        self.send("answer_delta", "one", text="```python\nvalue = " + repr("x" * 120) + "\n")
+        pump()
+        reader = self.panel.conversation
+        entry = next(e for e in reader.cards["one"]["answer_blocks"] if e["kind"] == "code")
+        pane = ancestor_of(entry["text_view"], Gtk.ScrolledWindow)
+        self.assertIsInstance(pane, Gtk.ScrolledWindow)
+        horizontal = pane.get_hadjustment()
+        self.assertGreater(horizontal.get_upper(), horizontal.get_page_size())
+        horizontal.set_value(max(0.0, horizontal.get_upper() - horizontal.get_page_size()))
+        before = horizontal.get_value()
+        self.assertGreater(before, 0)
+        self.send("answer_delta", "one", text="+ 'more'\n```")
+        pump()
+        entry2 = next(e for e in reader.cards["one"]["answer_blocks"] if e["kind"] == "code")
+        # Same code view and same pane: the horizontal scroll position survives.
+        self.assertIs(entry2["text_view"], entry["text_view"])
+        self.assertIs(ancestor_of(entry2["text_view"], Gtk.ScrolledWindow), pane)
+        self.assertIn("more", text_of(entry2["text_view"]))
+        self.assertAlmostEqual(horizontal.get_value(), before, delta=2)
+
+    def test_unchanged_cards_keep_widget_identity_when_a_new_pair_arrives(self):
+        self.send("session_started")
+        self.send("question_detected", "one", text="First")
+        self.send("answer_delta", "one", text="First answer")
+        self.send("answer_completed", "one")
+        pump()
+        reader = self.panel.conversation
+        first_widget = reader.cards["one"]["widget"]
+        first_blocks = list(reader.cards["one"]["answer_blocks"])
+        self.send("question_detected", "two", text="Second")
+        self.send("answer_delta", "two", text="Second answer")
+        self.send("answer_completed", "two")
+        pump()
+        # An unchanged card is neither rebuilt nor re-shown.
+        self.assertIs(reader.cards["one"]["widget"], first_widget)
+        self.assertEqual(reader.cards["one"]["answer_blocks"], first_blocks)
+
+    def test_pause_freezes_history_list_and_count(self):
+        self.send("session_started")
+        self.send("question_detected", "one", text="First")
+        self.send("answer_delta", "one", text="First answer")
+        self.send("answer_completed", "one")
+        pump()
+        self.assertEqual(self.panel.history_button.get_label(), "Questions  1")
+        self.panel.answer_pause_button.clicked()
+        self.send("question_detected", "two", text="Second")
+        self.send("answer_delta", "two", text="Second answer")
+        self.send("answer_completed", "two")
+        pump()
+        # The whole presentation, including the Questions list, stays frozen.
+        self.assertEqual(self.panel.history_button.get_label(), "Questions  1")
+        self.assertEqual(len(self.panel.history_list.get_children()), 1)
+        # Continue catches the retained history up.
+        self.panel.answer_pause_button.clicked()
+        pump()
+        self.assertEqual(self.panel.history_button.get_label(), "Questions  2")
+
+    def test_pathological_table_falls_back_to_plain_text_without_dropping_content(self):
+        self.send("session_started")
+        self.send("question_detected", "one", text="Big table")
+        header = "| " + " | ".join(f"H{i}" for i in range(8)) + " |"
+        separator = "| " + " | ".join("---" for _ in range(8)) + " |"
+        rows = ["| " + " | ".join(f"r{r}c{c}" for c in range(8)) + " |" for r in range(40)]
+        self.send("answer_delta", "one", text="\n".join([header, separator] + rows) + "\n")
+        self.send("answer_completed", "one")
+        pump()
+        reader = self.panel.conversation
+        # 40 rows x 8 columns exceeds the rich budget, so no rich grid is built.
+        self.assertFalse(feed_widgets(reader, Gtk.Grid))
+        rendered = feed_text(reader)
+        self.assertIn("r39c7", rendered, "the fallback must not drop content")
 
     def test_shortcut_recording_conflicts_save_reset_and_dispatch(self):
         self.seed()

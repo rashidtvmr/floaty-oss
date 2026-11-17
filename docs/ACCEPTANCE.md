@@ -129,3 +129,54 @@ The corrected helper also passed real Chrome fixture -> native Rust CLI -> mock
 answer completion on Ubuntu. Final gates: 664 Python tests (6 skipped), 41 source
 acceptance tests (7 skipped), 200 Rust tests, fmt and Clippy. These are local
 extraction/mock-provider results, not proof of remote-provider availability.
+
+Conversation timeline update (2026-11-17): the floating panel now renders every
+retained question/answer pair in one scrollable feed (answers left, questions
+right) with native Markdown, a compact pinned header that jumps to its answer,
+freeze/Continue, and answers retained during processing/empty/failed batches.
+Counts are labeled by platform and snapshot because other agents add tests
+concurrently. Ubuntu 26.04.1 x86_64 / GTK 3.24.52 under Xvfb:
+`tests/gtk_workspace_checks.py` **49 tests OK (3 skipped)** — the 3 skips are
+physical pointer/key checks that need a real desktop session. Ubuntu acceptance:
+`tests/acceptance/test_conversation_e2e.py` **13 tests OK** against the real Rust
+CLI; the full source acceptance suite **54 tests OK (6 skipped)** against a
+freshly built debug CLI. macOS (at that time): Python unit suite **819 tests OK
+(6 skipped)**. Rust `fmt` and `clippy --workspace --all-targets -- -D warnings`
+are clean; `cargo test --workspace` passed **70 CLI + 141 core** on the Linux
+runner while the macOS snapshot reports **70 + 142** — the one-test core
+difference is configuration-specific and was independently verified by the parent,
+not attributed to a specific commit. `git diff --check` is clean.
+`tests/gtk_global_shortcut_checks.py` is **not passing**: 13 tests, 2 failed, 1
+skipped, now assigned to the shortcut owner. The two failures are a peer-owned
+status-text mismatch — an injected backend reports registrations as
+`ok=True, reason="registered"`, but `global_shortcuts.py::_compose_status()` only
+special-cases `x11-grab`/`wayland-portal` and otherwise returns
+`"Global shortcuts unavailable: this session type is not supported. …"`. The skip
+needs a real window manager (`_NET_ACTIVE_WINDOW`), which Xvfb lacks. Retention is
+bounded at **96 grouped conversation pairs / 24 legacy**, with a bounded summary
+rather than unlimited history; **Solo / Interviewer** pairs group on a 2-second
+window and **Unknown / Interviewee** turns are auto-suppressed. The legacy path is
+screen-only and the macOS SwiftUI surface is unchanged. Native Wayland,
+out-of-focus global shortcuts and long-session reliability remain unverified. No
+synthetic UI artifacts were retained (`SOCKET_STREAM_GTK_ARTIFACT_DIR` unset); the
+checks draw only synthetic test windows and never capture the real desktop.
+
+Independent UI review fix pass (2026-11-17): `set_answer(raw)` now renders a
+bounded local preview card when no pair is retained (set_question/answer_parts
+only, no engine/context/network/capture mutation; append grows it, empty clears
+it, new session resets it, Copy returns the raw answer). Empty Markdown table
+header cells use a native bold tag rather than `**`, so they no longer render as a
+literal `****`. Streaming grows only the final prose/code block in place, so
+selection and code horizontal scroll survive each 80 ms flush; unchanged complete
+blocks keep widget identity and a bounded `RICH_WIDGET_BUDGET` falls back to an
+inert, selectable plain view that preserves every character. Freeze/Continue now
+freezes the timeline, history list and "Questions N" count while status stays
+live; table cells carry positional accessible names and the question label falls
+back to the raw question. Seven new headless GTK regressions cover these fixes.
+macOS pure suites pass: `tests/test_answer_format.py` 15 tests OK,
+`tests/test_panel_prompt_focus.py` 38 tests OK. The post-fix GTK suite is **not
+yet confirmed**: the Linux GTK runner (Nomad job
+`socket_stream_linux-test-runner`, allocation `3f65f4ce…`) was found
+`dead`/`complete`, so the 49 OK (3 skipped) figure above is the last recorded
+pre-fix baseline; `tests/gtk_workspace_checks.py` now has 56 test methods and must
+be re-run on a live runner before sign-off. `git diff --check` is clean.
