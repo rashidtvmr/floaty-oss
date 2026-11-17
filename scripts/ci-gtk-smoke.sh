@@ -15,7 +15,10 @@
 # The display is Xvfb, so no global shortcut is ever registered on a user's
 # desktop, and no screen, audio, portal or credential is touched. The session is
 # forced to X11 with the Wayland display cleared so the GTK backend and the
-# shortcut tests take the X11 path deterministically.
+# shortcut tests take the X11 path deterministically. All GTK subprocesses also
+# run with a private config tree and runtime dir (default provider: mock) created
+# after the build and removed on exit, so the invoking user's profiles, API keys
+# and single-instance lock are never read or written -- HOME stays untouched.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
@@ -59,6 +62,44 @@ unset XDG_CURRENT_DESKTOP
 # real /dev/uinput device and inject events into the physical desktop. The checks
 # must use only XTest against Xvfb.
 unset SOCKET_STREAM_GTK_UINPUT_FD
+
+# Isolate configuration, saved provider settings and the single-instance runtime
+# lock from the invoking user. A dedicated CI account usually has none of these,
+# but this helper can also run from an interactive shell or a persistent
+# self-hosted user: a real provider profile, API key or a stale runtime lock must
+# never be read by (or written through) the GTK shell. This happens AFTER the
+# cargo build above so the Rust toolchain keeps the real HOME and credentials.
+PRIVATE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/socketstream-ci-gtk.XXXXXX")
+cleanup_private_dir() {
+  if [ -n "${PRIVATE_DIR:-}" ] && [ -d "$PRIVATE_DIR" ]; then
+    rm -rf -- "$PRIVATE_DIR"
+  fi
+}
+trap cleanup_private_dir EXIT
+trap 'exit 1' HUP INT TERM
+
+CONFIG_HOME="$PRIVATE_DIR/config"
+RUNTIME_DIR="$PRIVATE_DIR/runtime"
+CONFIG_DIR="$CONFIG_HOME/socket_stream"
+mkdir -p "$CONFIG_DIR" "$RUNTIME_DIR"
+chmod 0700 "$CONFIG_HOME" "$CONFIG_DIR" "$RUNTIME_DIR"
+
+# Minimal, credential-free config and provider book: the mock provider needs no
+# API key, base URL or network, so nothing here can carry a user credential.
+# provider-settings.json is written 0600 and the directory 0700 to satisfy the
+# same-mode checks the app applies to its real settings files.
+CONFIG_FILE="$CONFIG_DIR/config.json"
+PROVIDER_FILE="$CONFIG_DIR/provider-settings.json"
+printf '%s\n' '{}' >"$CONFIG_FILE"
+printf '%s\n' '{"version":2,"SOCKET_STREAM_PROVIDER":"mock"}' >"$PROVIDER_FILE"
+chmod 0600 "$CONFIG_FILE" "$PROVIDER_FILE"
+
+# Export before the first GTK subprocess (the startup smoke) so every one of
+# them -- startup, feature checks and shortcut checks -- reads this private tree
+# instead of the user's profile or runtime lock. HOME is deliberately untouched.
+export XDG_CONFIG_HOME="$CONFIG_HOME"
+export SOCKET_STREAM_CONFIG="$CONFIG_FILE"
+export XDG_RUNTIME_DIR="$RUNTIME_DIR"
 
 run_xvfb() {
   xvfb-run -a -s "-screen 0 1920x1080x24" "$@"

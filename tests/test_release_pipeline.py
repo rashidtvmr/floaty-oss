@@ -855,6 +855,75 @@ class GtkFeatureCheckContractTests(unittest.TestCase):
             self.assertIn(package, text)
 
 
+class GtkConfigIsolationTests(unittest.TestCase):
+    """The GTK smoke must never read or write the invoking user's config.
+
+    These are static contract checks on the helper script. On macOS (and any
+    dev box) there is no Xvfb, so the tests deliberately do not launch GTK.
+    """
+
+    def text(self) -> str:
+        return read(SCRIPTS / "ci-gtk-smoke.sh")
+
+    def test_gtk_script_isolates_config_runtime_and_uses_mock_provider(self):
+        text = self.text()
+        self.assertIn("mktemp -d", text)
+        self.assertIn('export XDG_CONFIG_HOME="$CONFIG_HOME"', text)
+        self.assertIn('export SOCKET_STREAM_CONFIG="$CONFIG_FILE"', text)
+        self.assertIn('export XDG_RUNTIME_DIR="$RUNTIME_DIR"', text)
+        self.assertIn("chmod 0700", text)
+        self.assertIn("chmod 0600", text)
+        self.assertIn('"SOCKET_STREAM_PROVIDER":"mock"', text)
+
+    def test_gtk_script_does_not_override_home_or_write_a_user_credential(self):
+        text = self.text()
+        self.assertIsNone(re.search(r"(?m)^\s*export\s+HOME=", text))
+        # The only provider value written is the credential-free mock one; no
+        # API key is ever placed in the private config.
+        self.assertNotIn('"SOCKET_STREAM_API_KEY"', text)
+
+    def test_private_isolation_is_created_after_build_before_startup(self):
+        text = self.text()
+        build = text.index("cargo build")
+        private = text.index("mktemp -d")
+        config = text.index('export XDG_CONFIG_HOME="$CONFIG_HOME"')
+        runtime = text.index('export XDG_RUNTIME_DIR="$RUNTIME_DIR"')
+        startup = text.index('timeout "${TIMEOUT}s"')
+        self.assertLess(build, private, "private config must be created after cargo build")
+        self.assertLess(private, config)
+        self.assertLess(config, startup, "config export must precede the startup smoke")
+        self.assertLess(runtime, startup, "runtime export must precede the startup smoke")
+
+    def test_isolation_exports_cover_all_gtk_subprocesses(self):
+        # A single top-level export is inherited by every later GTK process.
+        text = self.text()
+        runtime = text.index('export XDG_RUNTIME_DIR="$RUNTIME_DIR"')
+        for check in (
+            'run_xvfb "$PYTHON" "$WORKSPACE_CHECKS"',
+            'run_xvfb "$PYTHON" "$SHORTCUT_CHECKS"',
+        ):
+            self.assertLess(runtime, text.index(check), f"{check} must inherit the isolated env")
+
+    def test_cleanup_removes_only_the_created_private_dir(self):
+        text = self.text()
+        self.assertIn("trap cleanup_private_dir EXIT", text)
+        # Signals exit, which in turn fires the EXIT trap and cleans the dir.
+        self.assertIn("trap 'exit 1' HUP INT TERM", text)
+        rm_lines = [line for line in text.splitlines() if "rm -rf" in line]
+        self.assertTrue(rm_lines, "a cleanup removal is required")
+        for line in rm_lines:
+            self.assertIn("PRIVATE_DIR", line, f"unsafe cleanup target: {line}")
+            self.assertNotIn("$HOME", line)
+            self.assertNotIn("~", line)
+
+    def test_startup_log_artifact_and_preflight_are_preserved(self):
+        text = self.text()
+        self.assertIn('>"$LOG" 2>&1', text)
+        self.assertIn("SOCKET_STREAM_GTK_LOG", text)
+        self.assertIn('command -v "$tool"', text)
+        self.assertIn("124", text)
+
+
 class PythonSyntaxDiscoveryTests(unittest.TestCase):
     def test_syntax_gate_discovers_all_shipped_modules(self):
         text = read(SCRIPTS / "ci-run-python-tests.sh")
