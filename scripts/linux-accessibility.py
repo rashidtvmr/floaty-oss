@@ -15,6 +15,7 @@ import json
 import os
 import signal
 import sys
+import time
 
 # Legacy text-mode bounds (kept byte-for-byte compatible).
 MAX_NODES = 250
@@ -42,7 +43,18 @@ AX_ACTIVATION_ATTEMPTS = 3
 # A browser's page text sits deep behind a very wide toolbar/tree, so the
 # node budget is collected breadth-first. The pending queue is capped so a
 # wide fanout cannot force unbounded child IPC before the budget is reached.
-BFS_QUEUE_LIMIT = 4096
+BFS_WORK_LIMIT = 4096
+
+# Lazy Chromium exposes browser controls, then a web document, then its page
+# text. Live evidence showed a document present at ~133 ms but a marker still
+# missing until a further ~400 ms. Settle only cold reads; warm reads never
+# sleep. Total settle stays inside the helper's four-second deadline.
+HYDRATION_ATTEMPTS = 8
+HYDRATION_DELAY = 0.055
+HYDRATION_MIN_ATTEMPTS = 7
+HYDRATION_SCAN_NODES = 96
+HYDRATION_SCAN_DEPTH = 16
+HYDRATION_TEXT_LIMIT = 512
 
 
 class OwnWindowError(RuntimeError):
@@ -214,10 +226,13 @@ def safe_pid(node):
 def is_own_window(app, window):
     """Identify the capture GUI without reading any descendant content."""
     gui_pid = os.environ.get("SOCKET_STREAM_GUI_PID", "")
+    # PID identity settles the question before any label read.
+    if gui_pid.isdecimal() and safe_pid(app) == int(gui_pid):
+        return True
     app_name = safe_name(app).lower()
-    return ((gui_pid.isdecimal() and safe_pid(app) == int(gui_pid))
-            or "socket_stream" in app_name or "socketstream" in app_name
-            or safe_name(window).lower().startswith(("socketstream", "socket_stream")))
+    if "socket_stream" in app_name or "socketstream" in app_name:
+        return True
+    return safe_name(window).lower().startswith(("socketstream", "socket_stream"))
 
 
 def select_foreground(desktop, atspi):
@@ -383,6 +398,97 @@ def activate_accessibility_tree(node, attempts=AX_ACTIVATION_ATTEMPTS):
     return calls
 
 
+def activation_allowed(node, atspi, max_nodes):
+    """Only a live, readable window with a budget may be woken."""
+    if max_nodes <= 0:
+        return False
+    if (has_state(node, "PROTECTED", atspi)
+            or has_state(node, "DEFUNCT", atspi)
+            or safe_role(node, fallback=None) is None):
+        return False
+    return True
+
+
+def document_readiness(node, atspi):
+    """Return ``none``, ``busy`` or ``ready`` for the web-document branch.
+
+    Browser controls and an early, still-empty document are not readiness.
+    Nothing outside the verified window is read.
+    """
+    state = {"truncated": False}
+    seen = set()
+    queue = [(node, 0)]
+    cursor = 0
+    found = False
+    while cursor < len(queue) and len(seen) < HYDRATION_SCAN_NODES:
+        current, depth = queue[cursor]
+        cursor += 1
+        if current is None or depth > HYDRATION_SCAN_DEPTH:
+            continue
+        identity = window_identity(current)
+        key = ("atspi", identity) if identity is not None else ("python", id(current))
+        if key in seen:
+            continue
+        seen.add(key)
+        role = safe_role(current, fallback=None)
+        if role is None:
+            continue
+        if (role_is_protected(role, has_state(current, "PROTECTED", atspi))
+                or has_state(current, "DEFUNCT", atspi)):
+            continue
+        if "document" in role:
+            found = True
+            try:
+                populated = current.get_child_count() > 0
+            except Exception:
+                populated = False
+            if populated or bool(safe_text(current, atspi, HYDRATION_TEXT_LIMIT).strip()):
+                return "busy" if has_state(current, "BUSY", atspi) else "ready"
+        for child in tree_children(current, state):
+            queue.append((child, depth + 1))
+    return "busy" if found else "none"
+
+
+def wait_for_renderer(node, atspi, attempts=HYDRATION_ATTEMPTS,
+                      delay=HYDRATION_DELAY, minimum=HYDRATION_MIN_ATTEMPTS,
+                      sleep=None):
+    """Settle a cold selected Chromium window before the real traversal.
+
+    A document can appear before its page text is complete, so even an early
+    ``ready`` look gets the bounded minimum settle. Warm reads never call this
+    function; total delay stays inside the four-second helper deadline.
+    """
+    if sleep is None:
+        sleep = time.sleep
+    settled = False
+    for attempt in range(max(1, attempts)):
+        sleep(delay)
+        if attempt + 1 >= max(1, minimum):
+            if document_readiness(node, atspi) == "ready":
+                settled = True
+                break
+    return settled
+
+
+def hydrate_selected_window(node, atspi, max_nodes, sleep=None):
+    """Wake the verified window; classify cold Chromium reads.
+
+    Returns ``(cold, browser, settled)``. Only a window with a web document
+    gets breadth-first collection; native trees keep their original DFS
+    budget selection. An unsettleable browser must be reported as truncated.
+    """
+    if not activation_allowed(node, atspi, max_nodes):
+        return (False, False, False)
+    try:
+        cold = node.get_child_count() == 0
+    except Exception:
+        cold = True
+    activate_accessibility_tree(node)
+    settled = wait_for_renderer(node, atspi, sleep=sleep) if cold else False
+    browser = document_readiness(node, atspi) != "none"
+    return (cold, browser, settled)
+
+
 def remember_node(node, visited):
     """Deduplicate native objects; retain fallback wrappers to prevent id reuse."""
     identity = window_identity(node)
@@ -470,88 +576,39 @@ def tree_children(node, state):
             yield child
 
 
-def build_tree(selected, atspi, max_nodes, max_depth, max_chars):
+def build_tree(selected, atspi, max_nodes, max_depth, max_chars, breadth_first=True):
     """Build the schema-1 tree payload for one application node.
 
-    Collection is breadth-first: a browser's page content sits deep behind a
-    very wide toolbar/tree, so a depth-first budget is spent on chrome before
-    the document is reached. Emission is restored to source pre-order over
-    the retained nodes, so parent/sibling order and the downstream
-    "last focused node is the focus target" convention stay valid.
+    Browsers collect breadth-first so deep page text survives a wide toolbar;
+    native/non-browser trees keep the original depth-first budget selection.
+    Emission is always source pre-order over retained nodes, keeping parent
+    pointers and the downstream "last focused node is the focus target"
+    convention valid.
     """
     state = {"truncated": False, "chars": 0}
     visited = {}
-    roles = {}
-    names = {}
-    child_lists = {}
-    collected = []  # raw entries in BFS discovery order
-    queue = [(selected, None, 0)]
-    cursor = 0
+    collected = []  # raw entries in discovery order
 
-    def role_of(node):
-        marker = id(node)
-        if marker not in roles:
-            roles[marker] = safe_role(node, fallback=None)
-        return roles[marker]
-
-    def name_of(node):
-        # A failed label read is observed once and never "recovers" later in
-        # the same snapshot; its descendants are not read.
-        marker = id(node)
-        if marker not in names:
-            names[marker] = safe_name(node, fallback=None)
-        return names[marker]
-
-    def children_of(node):
-        """Read a node's bounded children once; record truncation once."""
-        marker = id(node)
-        if marker in child_lists:
-            return child_lists[marker]
-        result = []
-        try:
-            count = max(0, int(node.get_child_count()))
-        except Exception:
-            state["truncated"] = True
-            child_lists[marker] = result
-            return result
-        if count > MAX_CHILDREN:
-            state["truncated"] = True
-        for index in range(min(count, MAX_CHILDREN)):
-            try:
-                child = node.get_child_at_index(index)
-            except Exception:
-                state["truncated"] = True
-                continue
-            if child is not None:
-                result.append(child)
-        child_lists[marker] = result
-        return result
-
-    while cursor < len(queue) and len(collected) < max_nodes:
-        node, parent_index, depth = queue[cursor]
-        cursor += 1
+    def collect(node, parent_index, depth):
         if node is None:
-            continue
-        if depth > max_depth:
+            return None
+        if depth > max_depth or len(collected) >= max_nodes:
             state["truncated"] = True
-            continue
+            return None
         if not remember_node(node, visited) or has_state(node, "DEFUNCT", atspi):
-            continue
-        role = role_of(node)
+            return None
+        role = safe_role(node, fallback=None)
         if role is None:
-            # Native AT-SPI has no PROTECTED state flag: the role is the
-            # essential password gate. Never read a node of unknown role.
+            # Native AT-SPI has no PROTECTED state flag: role is the gate.
             state["truncated"] = True
-            continue
+            return None
         protected = role_is_protected(role, has_state(node, "PROTECTED", atspi))
-        # A protected root is an opaque redacted leaf: no label, text,
-        # extents or descendant read is issued.
-        name = "" if protected else name_of(node)
+        name = "" if protected else safe_name(node, fallback=None)
         if name is None:
             # Do not turn a transient lookup failure into an authoritative
             # empty label; omit the subtree until a later read recovers.
             state["truncated"] = True
-            continue
+            return None
         index = len(collected)
         collected.append({
             "node": node,
@@ -560,45 +617,64 @@ def build_tree(selected, atspi, max_nodes, max_depth, max_chars):
             "name": name,
             "protected": protected,
             "focused": has_state(node, "FOCUSED", atspi),
-            "bounds": normalize_bounds(safe_extents(node, atspi)),
+            # A protected node is an opaque leaf: no Component call.
+            "bounds": None if protected else normalize_bounds(safe_extents(node, atspi)),
             "image": role_is_image(role),
             "stable_id": window_identity(node),
         })
-        if protected:
-            continue
-        if len(queue) + MAX_CHILDREN > BFS_QUEUE_LIMIT:
-            # Stop expanding before a wide fanout forces more child IPC.
+        return (index, not protected)
+
+    if breadth_first:
+        queue = [(selected, None, 0)]
+        cursor = 0
+        enqueued = 0
+        while cursor < len(queue) and len(collected) < max_nodes:
+            node, parent_index, depth = queue[cursor]
+            cursor += 1
+            outcome = collect(node, parent_index, depth)
+            if outcome is None:
+                continue
+            index, expandable = outcome
+            if not expandable:
+                continue
+            if len(collected) >= max_nodes:
+                state["truncated"] = True
+                break
+            # Truly bounded work: a wide fanout cannot force more child IPC
+            # than the cap, regardless of how many queue entries are pending.
+            if enqueued + MAX_CHILDREN > BFS_WORK_LIMIT:
+                state["truncated"] = True
+                continue
+            for child in tree_children(node, state):
+                enqueued += 1
+                queue.append((child, index, depth + 1))
+        if cursor < len(queue):
             state["truncated"] = True
-            continue
-        for child in children_of(node):
-            queue.append((child, index, depth + 1))
+    else:
+        def walk(node, parent_index, depth):
+            outcome = collect(node, parent_index, depth)
+            if outcome is None:
+                return
+            index, expandable = outcome
+            if not expandable or len(collected) >= max_nodes:
+                return
+            for child in tree_children(node, state):
+                walk(child, index, depth + 1)
 
-    if cursor < len(queue):
-        # The node budget stopped with work still pending: partial payload.
-        state["truncated"] = True
+        walk(selected, None, 0)
 
-    # BFS discovery keeps sibling order inside each parent. Walking retained
+    # Discovery keeps sibling order inside each parent. Walking retained
     # children in discovery order reconstructs the original source pre-order.
     children_by_parent = {}
     for index, entry in enumerate(collected):
         children_by_parent.setdefault(entry["parent_index"], []).append(index)
 
     ordered = []
-    seen = set()
-
-    def append_subtree(roots):
-        stack = list(reversed(roots))
-        while stack:
-            index = stack.pop()
-            if index in seen:
-                continue
-            seen.add(index)
-            ordered.append(index)
-            stack.extend(reversed(children_by_parent.get(index, ())))
-
-    append_subtree(children_by_parent.get(None, ()))
-    # Defensive: nodes whose parent was omitted still appear in discovery order.
-    append_subtree([index for index in range(len(collected)) if index not in seen])
+    stack = list(reversed(children_by_parent.get(None, ())))
+    while stack:
+        index = stack.pop()
+        ordered.append(index)
+        stack.extend(reversed(children_by_parent.get(index, ())))
 
     final_id = {}
     nodes = []
@@ -665,10 +741,15 @@ def extract_tree(desktop, atspi, args):
     selected = select_foreground(desktop, atspi)
     if selected is None:
         return empty_tree()
-    # Only the verified window is woken. Its value is ignored; no other
-    # window, relation target or attribute is read.
-    activate_accessibility_tree(selected)
-    return build_tree(selected, atspi, args.max_nodes, args.max_depth, args.max_chars)
+    # Only the verified window is woken, and only a cold first read settles.
+    # Signal values are ignored; no other window is read.
+    cold, browser, settled = hydrate_selected_window(selected, atspi, args.max_nodes)
+    tree = build_tree(selected, atspi, args.max_nodes, args.max_depth, args.max_chars,
+                      breadth_first=browser)
+    if cold and browser and not settled:
+        # A browser bridge that never settled cannot claim a complete tree.
+        tree["truncated"] = True
+    return tree
 
 
 def extract(desktop, atspi):
@@ -676,9 +757,9 @@ def extract(desktop, atspi):
     selected = select_foreground(desktop, atspi)
     if selected is None:
         return ""
-    # Legacy text mode keeps its ordering and bounds; only the lazy AX wake
-    # is shared with tree mode so a selected browser exposes its children.
-    activate_accessibility_tree(selected)
+    # Legacy text mode keeps its ordering and bounds; only the scoped wake
+    # and cold settle are shared with tree mode.
+    hydrate_selected_window(selected, atspi, MAX_NODES)
 
     chunks = []
     emitted = set()

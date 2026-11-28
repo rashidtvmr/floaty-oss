@@ -44,6 +44,11 @@ class FakeAtspi:
         SCREEN = 0
 
 
+class BusyAtspi(FakeAtspi):
+    class StateType(FakeAtspi.StateType):
+        BUSY = "BUSY"
+
+
 class FakeStateSet:
     def __init__(self, states):
         self.states = set(states)
@@ -1062,6 +1067,11 @@ class RuntimeInitializationTests(unittest.TestCase):
 
 
 class LazyAccessibilityActivationTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(helper.time, "sleep")
+        self.sleep_mock = patcher.start()
+        self.addCleanup(patcher.stop)
+
     @staticmethod
     def desktop_with_selected(frame, *other_apps):
         return FakeNode("desktop", children=[FakeNode("application", children=[frame]), *other_apps])
@@ -1129,6 +1139,51 @@ class LazyAccessibilityActivationTests(unittest.TestCase):
         self.assertIn("two sum", text)
         self.assertEqual(frame.activation_calls, ["get_relation_set"])
 
+    def test_cold_settle_runs_even_when_document_already_looks_ready(self):
+        doc = FakeNode("document web", children=[FakeNode("paragraph", text="question")])
+        frame = LazyActivationNode("frame", states=("ACTIVE",), lazy_children=[doc])
+        helper.extract_tree(self.desktop_with_selected(frame), FakeAtspi, helper.parse_args([]))
+        self.assertEqual(self.sleep_mock.call_count, helper.HYDRATION_MIN_ATTEMPTS)
+
+    def test_busy_document_settles_to_the_bounded_maximum(self):
+        doc = FakeNode("document web", states=("BUSY",),
+                       children=[FakeNode("paragraph", text="question")])
+        frame = LazyActivationNode("frame", states=("ACTIVE",), lazy_children=[doc])
+        tree = helper.extract_tree(self.desktop_with_selected(frame), BusyAtspi,
+                                   helper.parse_args([]))
+        self.assertEqual(self.sleep_mock.call_count, helper.HYDRATION_ATTEMPTS)
+        self.assertTrue(tree["truncated"])
+
+    def test_warm_read_never_sleeps(self):
+        doc = FakeNode("document web", children=[FakeNode("paragraph", text="question")])
+        frame = LazyActivationNode("frame", states=("ACTIVE",), children=[doc])
+        cold, browser, settled = helper.hydrate_selected_window(frame, FakeAtspi, 800)
+        self.assertFalse(cold)
+        self.assertTrue(browser)
+        self.assertFalse(settled)
+        self.sleep_mock.assert_not_called()
+
+    def test_no_activation_on_invalid_roots_or_zero_budget(self):
+        for role, states in (("frame", ("PROTECTED",)), ("frame", ("DEFUNCT",)), (None, ())):
+            with self.subTest(role=role, states=states):
+                frame = LazyActivationNode(role, states=states)
+                self.assertEqual(helper.hydrate_selected_window(frame, FakeAtspi, 800),
+                                 (False, False, False))
+                self.assertEqual(frame.activation_calls, [])
+        frame = LazyActivationNode("frame", states=("ACTIVE",))
+        self.assertEqual(helper.hydrate_selected_window(frame, FakeAtspi, 0),
+                         (False, False, False))
+        self.assertEqual(frame.activation_calls, [])
+        self.sleep_mock.assert_not_called()
+
+    def test_invalid_root_activation_reads_no_name_or_extents(self):
+        frame = LazyActivationNode("frame", states=("PROTECTED",))
+        frame.get_name = mock.Mock(side_effect=AssertionError("name read"))
+        frame.get_extents = mock.Mock(side_effect=AssertionError("extents read"))
+        helper.hydrate_selected_window(frame, FakeAtspi, 800)
+        frame.get_name.assert_not_called()
+        frame.get_extents.assert_not_called()
+
     def test_node_without_native_accessors_is_a_noop(self):
         frame = FakeNode("frame", states=("ACTIVE",))
         self.assertEqual(helper.activate_accessibility_tree(frame), 0)
@@ -1136,6 +1191,11 @@ class LazyAccessibilityActivationTests(unittest.TestCase):
 
 
 class BrowserTreeBudgetTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(helper.time, "sleep")
+        self.sleep_mock = patcher.start()
+        self.addCleanup(patcher.stop)
+
     @staticmethod
     def tree_for(frame, argv=None):
         desktop = FakeNode("desktop", children=[FakeNode("application", children=[frame])])
@@ -1213,11 +1273,46 @@ class BrowserTreeBudgetTests(unittest.TestCase):
         self.assertTrue(protected["protected"])
         self.assertEqual((protected["name"], protected["text"]), ("", ""))
 
-    def test_bfs_queue_is_bounded_and_truthfully_partial(self):
+    def test_protected_node_issues_no_component_call(self):
+        secret = FakeNode("password text", name="SECRET_NAME", text="SECRET_TEXT")
+        secret.get_extents = mock.Mock(side_effect=AssertionError("component read"))
+        frame = FakeNode("frame", states=("ACTIVE",), children=[secret])
+        tree = self.tree_for(frame)
+        self.assertIsNone(tree["nodes"][1]["bounds"])
+        secret.get_extents.assert_not_called()
+
+    @staticmethod
+    def deep_branch_with_tail():
+        root = FakeNode("panel")
+        cursor = root
+        for _ in range(900):
+            branch = FakeNode("filler")
+            cursor.children.append(branch)
+            cursor = branch
+        cursor.children.append(FakeNode("paragraph", text="DEEP_TARGET"))
+        return root
+
+    def test_nonbrowser_keeps_depth_first_budget_selection(self):
+        frame = FakeNode("frame", states=("ACTIVE",), children=[
+            self.deep_branch_with_tail(), FakeNode("paragraph", text="LATE_TARGET")])
+        dfs = helper.build_tree(frame, FakeAtspi, 5, 20, 1000, breadth_first=False)
+        self.assertNotIn("LATE_TARGET", json.dumps(dfs))
+        bfs = helper.build_tree(frame, FakeAtspi, 5, 20, 1000, breadth_first=True)
+        self.assertIn("LATE_TARGET", json.dumps(bfs))
+
+    def test_extract_tree_infers_nonbrowser_without_a_document_branch(self):
+        frame = FakeNode("frame", states=("ACTIVE",), children=[
+            self.deep_branch_with_tail(), FakeNode("paragraph", text="LATE_TARGET")])
+        tree = self.tree_for(frame, ["--max-nodes", "5"])
+        self.assertNotIn("LATE_TARGET", json.dumps(tree))
+        self.assertTrue(tree["truncated"])
+
+    def test_work_cap_is_bounded_and_truthfully_partial(self):
         node = FakeNode("paragraph", text="leaf")
-        for _ in range(helper.BFS_QUEUE_LIMIT):
+        for _ in range(helper.BFS_WORK_LIMIT):
             node = FakeNode("filler", children=[node])
-        frame = FakeNode("frame", states=("ACTIVE",), children=[node])
+        doc = FakeNode("document web", children=[FakeNode("paragraph", text="question")])
+        frame = FakeNode("frame", states=("ACTIVE",), children=[node, doc])
         tree = self.tree_for(frame)
         self.assertGreaterEqual(tree["node_count"], 1)
         self.assertTrue(tree["truncated"])
