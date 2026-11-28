@@ -41,6 +41,14 @@ class SourcePreflightTests(unittest.TestCase):
         self.assertTrue(any("not a permission grant" in note for note in notes))
         self.assertTrue(all(args[0] == "pactl" for args in self.calls))
 
+    def test_missing_pactl_does_not_block_default_audio(self):
+        errors, notes = check_sources(True, False, "system", "default", self.root,
+                                     run=self.probe,
+                                     which=lambda name: "/fixture" if name == "ffmpeg" else None)
+        self.assertEqual(errors, [])
+        self.assertTrue(any("pulseaudio-utils" in note for note in notes))
+        self.assertEqual(self.calls, [])
+
     def test_unselected_audio_dependencies_do_not_block_screen(self):
         errors, _ = check_sources(False, True, "microphone", "default", self.root,
                                   run=self.probe, which=lambda _: None)

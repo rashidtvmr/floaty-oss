@@ -104,6 +104,12 @@ class LinuxDependencyScripts(unittest.TestCase):
         self.assertNotIn("SYNTHETIC_PRIVATE_IMPORT_DETAIL", result.stdout + result.stderr)
         self.assertEqual(result.stderr, "")
 
+    def test_checker_treats_pactl_as_optional(self):
+        (self.bin / "pactl").unlink()
+        result = self.run_script("linux-check-dependencies.sh")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("[OPTIONAL] pactl", result.stdout)
+
     def test_installer_without_explicit_yes_never_calls_apt(self):
         result = self.run_script("linux-install-deps-debian.sh")
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
