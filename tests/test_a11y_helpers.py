@@ -106,6 +106,31 @@ class FakeBounds:
         self.height = height
 
 
+class LazyActivationNode(FakeNode):
+    """Chromium-like node: children appear only after a native accessor call."""
+
+    def __init__(self, *args, lazy_children=(), relation_targets=(), **kwargs):
+        super().__init__(*args, **kwargs)
+        self._pending = list(lazy_children)
+        self.relation_targets = list(relation_targets)
+        self.activation_calls = []
+
+    def _publish(self):
+        if self._pending:
+            self.children = list(self._pending)
+            self._pending = []
+
+    def get_relation_set(self):
+        self.activation_calls.append("get_relation_set")
+        self._publish()
+        # Relation targets are deliberately unrelated objects. The helper
+        # must discard them rather than widen the authorized read scope.
+        return [("labelled", self.relation_targets)] if self.relation_targets else []
+
+    def get_child_count(self):
+        return len(self.children)
+
+
 def sample_desktop():
     paragraph = FakeNode("paragraph", text="Find two numbers that sum to a target")
     entry = FakeNode("entry", name="Answer", text="", states=("FOCUSED",))
@@ -1034,6 +1059,168 @@ class RuntimeInitializationTests(unittest.TestCase):
         code, output, _, _, _ = self.run_helper(["--mode", "windows"], desktop)
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(output)[0]["id"], helper.window_identity(frame))
+
+
+class LazyAccessibilityActivationTests(unittest.TestCase):
+    @staticmethod
+    def desktop_with_selected(frame, *other_apps):
+        return FakeNode("desktop", children=[FakeNode("application", children=[frame]), *other_apps])
+
+    def test_selected_chrome_window_is_woken_and_document_text_exposed(self):
+        question = FakeNode("paragraph", text="Two Sum nums = [2,7,11,15] target = 9")
+        doc = FakeNode("document web", name="Two Sum", children=[question])
+        frame = LazyActivationNode("frame", name="Chrome", states=("ACTIVE",),
+                                   lazy_children=[doc])
+        tree = helper.extract_tree(self.desktop_with_selected(frame), FakeAtspi,
+                                   helper.parse_args([]))
+        self.assertIn("Two Sum nums = [2,7,11,15] target = 9", json.dumps(tree))
+        self.assertEqual(frame.activation_calls, ["get_relation_set"])
+        self.assertFalse(tree["truncated"])
+
+    def test_activation_targets_only_the_verified_window(self):
+        selected = LazyActivationNode(
+            "frame", name="Chrome", states=("ACTIVE",),
+            lazy_children=[FakeNode("document web", children=[
+                FakeNode("paragraph", text="SELECTED_QUESTION")])])
+        background = LazyActivationNode(
+            "frame", name="Background",
+            lazy_children=[FakeNode("paragraph", text="BACKGROUND_PRIVATE")])
+        desktop = FakeNode("desktop", children=[
+            FakeNode("application", children=[selected]),
+            FakeNode("application", children=[background]),
+        ])
+        payload = json.dumps(helper.extract_tree(desktop, FakeAtspi, helper.parse_args([])))
+        self.assertIn("SELECTED_QUESTION", payload)
+        self.assertNotIn("BACKGROUND_PRIVATE", payload)
+        self.assertEqual(selected.activation_calls, ["get_relation_set"])
+        self.assertEqual(background.activation_calls, [])
+
+    def test_relation_targets_are_discarded(self):
+        unrelated = FakeNode("paragraph", text="RELATION_TARGET_PRIVATE")
+        doc = FakeNode("document web", children=[FakeNode("paragraph", text="question")])
+        frame = LazyActivationNode("frame", states=("ACTIVE",), lazy_children=[doc],
+                                   relation_targets=[unrelated])
+        payload = json.dumps(helper.extract_tree(self.desktop_with_selected(frame), FakeAtspi,
+                                                 helper.parse_args([])))
+        self.assertNotIn("RELATION_TARGET_PRIVATE", payload)
+
+    def test_activation_retries_are_bounded_when_tree_stays_empty(self):
+        frame = FakeNode("frame", name="Chrome", states=("ACTIVE",))
+        frame.get_relation_set = mock.Mock(return_value=[])
+        frame.get_attributes = mock.Mock(return_value={})
+        helper.extract_tree(self.desktop_with_selected(frame), FakeAtspi, helper.parse_args([]))
+        self.assertEqual(frame.get_relation_set.call_count, helper.AX_ACTIVATION_ATTEMPTS)
+        self.assertEqual(frame.get_attributes.call_count, helper.AX_ACTIVATION_ATTEMPTS)
+
+    def test_one_failed_signal_does_not_abort_the_read(self):
+        doc = FakeNode("document web", children=[FakeNode("paragraph", text="still readable")])
+        frame = LazyActivationNode("frame", states=("ACTIVE",), lazy_children=[doc])
+        frame.get_relation_set = mock.Mock(side_effect=RuntimeError("defunct proxy"))
+        frame.get_attributes = frame._publish
+        tree = helper.extract_tree(self.desktop_with_selected(frame), FakeAtspi,
+                                   helper.parse_args([]))
+        self.assertIn("still readable", json.dumps(tree))
+        self.assertEqual(frame.get_relation_set.call_count, 1)
+
+    def test_text_mode_also_wakes_the_selected_window(self):
+        doc = FakeNode("document web", children=[FakeNode("paragraph", text="two sum")])
+        frame = LazyActivationNode("frame", states=("ACTIVE",), lazy_children=[doc])
+        text = helper.extract(self.desktop_with_selected(frame), FakeAtspi)
+        self.assertIn("two sum", text)
+        self.assertEqual(frame.activation_calls, ["get_relation_set"])
+
+    def test_node_without_native_accessors_is_a_noop(self):
+        frame = FakeNode("frame", states=("ACTIVE",))
+        self.assertEqual(helper.activate_accessibility_tree(frame), 0)
+        self.assertEqual(frame.children, [])
+
+
+class BrowserTreeBudgetTests(unittest.TestCase):
+    @staticmethod
+    def tree_for(frame, argv=None):
+        desktop = FakeNode("desktop", children=[FakeNode("application", children=[frame])])
+        return helper.extract_tree(desktop, FakeAtspi, helper.parse_args(argv or []))
+
+    @staticmethod
+    def deep_chrome(count):
+        node = FakeNode("panel")
+        for _ in range(count):
+            node = FakeNode("filler", children=[node])
+        return node
+
+    def test_document_text_survives_a_budget_spent_by_depth_first(self):
+        doc = FakeNode("document web", name="Practice page", children=[
+            FakeNode("paragraph", text="THE_QUESTION_TEXT")])
+        frame = FakeNode("frame", name="Browser", states=("ACTIVE",),
+                         children=[self.deep_chrome(900), doc])
+        tree = self.tree_for(frame, ["--max-nodes", "5"])
+        self.assertIn("THE_QUESTION_TEXT", json.dumps(tree))
+        self.assertTrue(tree["truncated"])
+        self.assertEqual(tree["node_count"], 5)
+
+    def test_all_public_markers_survive_the_default_budget(self):
+        markers = ("Two Sum", "nums = [2,7,11,15]", "target = 9", "indices",
+                   "You may not use the same element twice")
+        page = FakeNode("document web", name=markers[0])
+        parent = page
+        for marker in markers[1:]:
+            child = FakeNode("paragraph", text=marker)
+            parent.children.append(child)
+            parent = child
+        frame = FakeNode("frame", states=("ACTIVE",),
+                         children=[self.deep_chrome(900), page])
+        tree = self.tree_for(frame)
+        payload = json.dumps(tree)
+        for marker in markers:
+            self.assertIn(marker, payload)
+        self.assertTrue(tree["truncated"])
+
+    def test_bfs_collection_keeps_source_reading_order(self):
+        first = FakeNode("push button", name="first")
+        doc = FakeNode("document web", children=[FakeNode("paragraph", text="question")])
+        last = FakeNode("push button", name="last")
+        frame = FakeNode("frame", states=("ACTIVE",), children=[first, doc, last])
+        nodes = self.tree_for(frame)["nodes"]
+        # Emission follows the source tree, not the breadth-first discovery.
+        self.assertEqual([node["role"] for node in nodes],
+                         ["frame", "push button", "document web", "paragraph", "push button"])
+        self.assertEqual([node["name"] for node in nodes if node["role"] == "push button"],
+                         ["first", "last"])
+        self.assertEqual(nodes[1]["parent"], nodes[0]["id"])
+        self.assertEqual(nodes[2]["parent"], nodes[0]["id"])
+        self.assertEqual(nodes[3]["parent"], nodes[2]["id"])
+        self.assertEqual(nodes[4]["parent"], nodes[0]["id"])
+
+    def test_deepest_focused_node_remains_last_in_emitted_order(self):
+        focus = FakeNode("entry", states=("FOCUSED",), text="answer")
+        doc = FakeNode("document web", children=[FakeNode("paragraph", text="question"), focus])
+        frame = FakeNode("frame", states=("ACTIVE",), children=[
+            FakeNode("panel", children=[FakeNode("push button", name="tool")]), doc])
+        nodes = self.tree_for(frame)["nodes"]
+        focused_ids = [node["id"] for node in nodes if node["focused"]]
+        self.assertEqual(focused_ids[-1], nodes[-1]["id"])
+        self.assertEqual(nodes[-1]["role"], "entry")
+
+    def test_browser_collection_does_not_relax_password_filtering(self):
+        secret = FakeNode("password text", name="SECRET_NAME", text="SECRET_TEXT",
+                          children=[FakeNode("paragraph", text="SECRET_CHILD")])
+        doc = FakeNode("document web", children=[
+            FakeNode("paragraph", text="question"), secret])
+        frame = FakeNode("frame", states=("ACTIVE",), children=[doc])
+        tree = self.tree_for(frame)
+        self.assertNotIn("SECRET", json.dumps(tree))
+        protected = next(node for node in tree["nodes"] if node["role"] == "password text")
+        self.assertTrue(protected["protected"])
+        self.assertEqual((protected["name"], protected["text"]), ("", ""))
+
+    def test_bfs_queue_is_bounded_and_truthfully_partial(self):
+        node = FakeNode("paragraph", text="leaf")
+        for _ in range(helper.BFS_QUEUE_LIMIT):
+            node = FakeNode("filler", children=[node])
+        frame = FakeNode("frame", states=("ACTIVE",), children=[node])
+        tree = self.tree_for(frame)
+        self.assertGreaterEqual(tree["node_count"], 1)
+        self.assertTrue(tree["truncated"])
 
 
 @unittest.skipUnless(MACOS_HELPER.is_file(), "macOS helper is not part of this package")

@@ -31,6 +31,19 @@ IMAGE_ROLE_TOKENS = ("image", "canvas", "graphic", "icon", "chart", "drawing", "
 STRUCTURAL_ROLES = ("panel", "filler", "separator", "scroll pane", "unknown")
 COMPOSITOR_APPLICATIONS = frozenset(("gnome-shell", "gnome shell", "mutter-x11-frames"))
 
+# Chromium exports its AT-SPI tree lazily: a native client must touch one of
+# these accessors on the object before its children appear on the bus. Call
+# them only on the already-verified selected window, for the side effect;
+# their return values are discarded so no relation target or attribute value
+# can widen the read scope. See ax_platform_node_auralinux.cc (Chrome 150).
+AX_ACTIVATION_METHODS = ("get_relation_set", "get_attributes")
+AX_ACTIVATION_ATTEMPTS = 3
+
+# A browser's page text sits deep behind a very wide toolbar/tree, so the
+# node budget is collected breadth-first. The pending queue is capped so a
+# wide fanout cannot force unbounded child IPC before the budget is reached.
+BFS_QUEUE_LIMIT = 4096
+
 
 class OwnWindowError(RuntimeError):
     """The user is focused on SocketStream, not the practice application."""
@@ -330,6 +343,46 @@ def window_identity(frame):
     return json.dumps([bus, path], separators=(",", ":"))
 
 
+def activate_accessibility_tree(node, attempts=AX_ACTIVATION_ATTEMPTS):
+    """Wake a lazily built Chromium AT-SPI tree on the verified window.
+
+    Chromium only publishes its accessibility children after a native client
+    calls an accessor such as ``get_relation_set`` or ``get_attributes`` on
+    the object. Those methods are invoked for their side effect only; their
+    return values are discarded, so a relation target or attribute value can
+    never expand the authorized read scope.
+
+    A bounded retry re-checks the child count after each signal, because the
+    first signal can arrive while the renderer bridge is still initializing.
+    Returns the number of activation calls issued (zero when the native
+    accessors are absent, e.g. on a duck-typed fixture).
+
+    The caller must pass the window already verified by ``select_foreground``;
+    this helper never discovers or reads another window.
+    """
+    methods = [method for method in (getattr(node, name, None)
+                                     for name in AX_ACTIVATION_METHODS)
+               if callable(method)]
+    if not methods:
+        return 0
+    calls = 0
+    for _attempt in range(max(1, attempts)):
+        for method in methods:
+            try:
+                method()
+                calls += 1
+            except Exception:
+                pass
+            # Re-read on the same native wrapper: child count is fresh after
+            # each signal, and an empty relation/attribute result is fine.
+            try:
+                if node.get_child_count() > 0:
+                    return calls
+            except Exception:
+                return calls
+    return calls
+
+
 def remember_node(node, visited):
     """Deduplicate native objects; retain fallback wrappers to prevent id reuse."""
     identity = window_identity(node)
@@ -418,39 +471,144 @@ def tree_children(node, state):
 
 
 def build_tree(selected, atspi, max_nodes, max_depth, max_chars):
-    """Build the schema-1 tree payload for one application node."""
-    nodes = []
-    visited = {}
+    """Build the schema-1 tree payload for one application node.
+
+    Collection is breadth-first: a browser's page content sits deep behind a
+    very wide toolbar/tree, so a depth-first budget is spent on chrome before
+    the document is reached. Emission is restored to source pre-order over
+    the retained nodes, so parent/sibling order and the downstream
+    "last focused node is the focus target" convention stay valid.
+    """
     state = {"truncated": False, "chars": 0}
+    visited = {}
+    roles = {}
+    names = {}
+    child_lists = {}
+    collected = []  # raw entries in BFS discovery order
+    queue = [(selected, None, 0)]
+    cursor = 0
 
-    def walk(node, parent_id, depth):
-        if node is None:
-            return
-        if depth > max_depth or len(nodes) >= max_nodes:
+    def role_of(node):
+        marker = id(node)
+        if marker not in roles:
+            roles[marker] = safe_role(node, fallback=None)
+        return roles[marker]
+
+    def name_of(node):
+        # A failed label read is observed once and never "recovers" later in
+        # the same snapshot; its descendants are not read.
+        marker = id(node)
+        if marker not in names:
+            names[marker] = safe_name(node, fallback=None)
+        return names[marker]
+
+    def children_of(node):
+        """Read a node's bounded children once; record truncation once."""
+        marker = id(node)
+        if marker in child_lists:
+            return child_lists[marker]
+        result = []
+        try:
+            count = max(0, int(node.get_child_count()))
+        except Exception:
             state["truncated"] = True
-            return
-        if not remember_node(node, visited) or has_state(node, "DEFUNCT", atspi):
-            return
+            child_lists[marker] = result
+            return result
+        if count > MAX_CHILDREN:
+            state["truncated"] = True
+        for index in range(min(count, MAX_CHILDREN)):
+            try:
+                child = node.get_child_at_index(index)
+            except Exception:
+                state["truncated"] = True
+                continue
+            if child is not None:
+                result.append(child)
+        child_lists[marker] = result
+        return result
 
-        role = safe_role(node, fallback=None)
+    while cursor < len(queue) and len(collected) < max_nodes:
+        node, parent_index, depth = queue[cursor]
+        cursor += 1
+        if node is None:
+            continue
+        if depth > max_depth:
+            state["truncated"] = True
+            continue
+        if not remember_node(node, visited) or has_state(node, "DEFUNCT", atspi):
+            continue
+        role = role_of(node)
         if role is None:
             # Native AT-SPI has no PROTECTED state flag: the role is the
             # essential password gate. Never read a node of unknown role.
             state["truncated"] = True
-            return
+            continue
         protected = role_is_protected(role, has_state(node, "PROTECTED", atspi))
-        # Some toolkits mirror password content into accessible names or
-        # descendants; a protected root is an opaque redacted leaf.
-        name = "" if protected else safe_name(node, fallback=None)
+        # A protected root is an opaque redacted leaf: no label, text,
+        # extents or descendant read is issued.
+        name = "" if protected else name_of(node)
         if name is None:
             # Do not turn a transient lookup failure into an authoritative
-            # empty label. Omitting this subtree lets the partial patch
-            # retain the previous valid version until a later read recovers.
+            # empty label; omit the subtree until a later read recovers.
             state["truncated"] = True
-            return
-        text = "" if protected else safe_text(node, atspi, max(0, max_chars - state["chars"]), state)
-        # The character budget covers both accessible labels and text. Keep
-        # the pre-order allocation deterministic, with each node's name first.
+            continue
+        index = len(collected)
+        collected.append({
+            "node": node,
+            "parent_index": parent_index,
+            "role": role,
+            "name": name,
+            "protected": protected,
+            "focused": has_state(node, "FOCUSED", atspi),
+            "bounds": normalize_bounds(safe_extents(node, atspi)),
+            "image": role_is_image(role),
+            "stable_id": window_identity(node),
+        })
+        if protected:
+            continue
+        if len(queue) + MAX_CHILDREN > BFS_QUEUE_LIMIT:
+            # Stop expanding before a wide fanout forces more child IPC.
+            state["truncated"] = True
+            continue
+        for child in children_of(node):
+            queue.append((child, index, depth + 1))
+
+    if cursor < len(queue):
+        # The node budget stopped with work still pending: partial payload.
+        state["truncated"] = True
+
+    # BFS discovery keeps sibling order inside each parent. Walking retained
+    # children in discovery order reconstructs the original source pre-order.
+    children_by_parent = {}
+    for index, entry in enumerate(collected):
+        children_by_parent.setdefault(entry["parent_index"], []).append(index)
+
+    ordered = []
+    seen = set()
+
+    def append_subtree(roots):
+        stack = list(reversed(roots))
+        while stack:
+            index = stack.pop()
+            if index in seen:
+                continue
+            seen.add(index)
+            ordered.append(index)
+            stack.extend(reversed(children_by_parent.get(index, ())))
+
+    append_subtree(children_by_parent.get(None, ()))
+    # Defensive: nodes whose parent was omitted still appear in discovery order.
+    append_subtree([index for index in range(len(collected)) if index not in seen])
+
+    final_id = {}
+    nodes = []
+    for index in ordered:
+        entry = collected[index]
+        name = entry["name"]
+        text = ("" if entry["protected"] else
+                safe_text(entry["node"], atspi, max(0, max_chars - state["chars"]), state))
+        # The character budget covers labels and text in source pre-order,
+        # with each node's name first.
         remaining = max(0, max_chars - state["chars"])
         if len(name) > remaining:
             name = name[:remaining]
@@ -461,32 +619,22 @@ def build_tree(selected, atspi, max_nodes, max_depth, max_chars):
             text = text[:remaining]
             state["truncated"] = True
         state["chars"] += len(text)
-
         node_id = len(nodes) + 1
+        final_id[index] = node_id
         nodes.append({
             "id": node_id,
-            "stable_id": window_identity(node),
-            "parent": parent_id,
-            "role": role,
+            "stable_id": entry["stable_id"],
+            "parent": final_id.get(entry["parent_index"]),
+            "role": entry["role"],
             "name": name,
             "text": text,
-            "focused": has_state(node, "FOCUSED", atspi),
-            "bounds": normalize_bounds(safe_extents(node, atspi)),
-            "image": role_is_image(role),
-            "protected": protected,
+            "focused": entry["focused"],
+            "bounds": entry["bounds"],
+            "image": entry["image"],
+            "protected": entry["protected"],
         })
-        if protected:
-            return
-        for child in tree_children(node, state):
-            if len(nodes) >= max_nodes:
-                state["truncated"] = True
-                break
-            walk(child, node_id, depth + 1)
 
-    walk(selected, None, 0)
     mark_focused_ancestors(nodes)
-    # Reuse the metadata validated by walk. A second native read can fail or
-    # recover independently and must not reveal an omitted/protected root.
     app_name = nodes[0]["name"] if nodes else ""
     return {
         "schema": 1,
@@ -517,6 +665,9 @@ def extract_tree(desktop, atspi, args):
     selected = select_foreground(desktop, atspi)
     if selected is None:
         return empty_tree()
+    # Only the verified window is woken. Its value is ignored; no other
+    # window, relation target or attribute is read.
+    activate_accessibility_tree(selected)
     return build_tree(selected, atspi, args.max_nodes, args.max_depth, args.max_chars)
 
 
@@ -525,6 +676,9 @@ def extract(desktop, atspi):
     selected = select_foreground(desktop, atspi)
     if selected is None:
         return ""
+    # Legacy text mode keeps its ordering and bounds; only the lazy AX wake
+    # is shared with tree mode so a selected browser exposes its children.
+    activate_accessibility_tree(selected)
 
     chunks = []
     emitted = set()
