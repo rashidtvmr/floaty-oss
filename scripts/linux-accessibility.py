@@ -49,12 +49,21 @@ BFS_WORK_LIMIT = 4096
 # text. Live evidence showed a document present at ~133 ms but a marker still
 # missing until a further ~400 ms. Settle only cold reads; warm reads never
 # sleep. Total settle stays inside the helper's four-second deadline.
-HYDRATION_ATTEMPTS = 8
+HYDRATION_ATTEMPTS = 10
 HYDRATION_DELAY = 0.055
-HYDRATION_MIN_ATTEMPTS = 7
+HYDRATION_MIN_ATTEMPTS = 8
 HYDRATION_SCAN_NODES = 96
 HYDRATION_SCAN_DEPTH = 16
 HYDRATION_TEXT_LIMIT = 512
+HYDRATION_DOC_SCAN_NODES = 48
+HYDRATION_DOC_DEPTH = 8
+HYDRATION_MIN_TEXT_CHARS = 64
+HYDRATION_MIN_TEXT_NODES = 2
+
+# Application identity comes only from the already-selected window's own
+# AT-SPI application object. Window titles and other windows are never used.
+CHROMIUM_APPLICATIONS = frozenset(("chrome", "google chrome", "chromium",
+                                   "chromium-browser", "chrome browser"))
 
 
 class OwnWindowError(RuntimeError):
@@ -223,12 +232,18 @@ def safe_pid(node):
         return None
 
 
-def is_own_window(app, window):
+def is_own_window(app, window, atspi=None):
     """Identify the capture GUI without reading any descendant content."""
     gui_pid = os.environ.get("SOCKET_STREAM_GUI_PID", "")
     # PID identity settles the question before any label read.
     if gui_pid.isdecimal() and safe_pid(app) == int(gui_pid):
         return True
+    # No label probe on a protected/defunct/unreadable window.
+    if atspi is not None and (has_state(window, "PROTECTED", atspi)
+                              or has_state(window, "DEFUNCT", atspi)):
+        return False
+    if safe_role(window, fallback=None) is None:
+        return False
     app_name = safe_name(app).lower()
     if "socket_stream" in app_name or "socketstream" in app_name:
         return True
@@ -279,14 +294,14 @@ def select_foreground(desktop, atspi):
         # The GUI can be active while another application retains stale
         # ACTIVE/FOCUSED flags. Refuse before that focus can win a tie-break.
         # A user-pinned different window intentionally bypasses this guard.
-        own_active = (any(is_own_window(app, frame) for app, frame in active_frames)
-                      or any(is_own_window(app, app) for app in active_applications)
-                      or any(is_own_window(app, frame) for app, frame in frames
+        own_active = (any(is_own_window(app, frame, atspi) for app, frame in active_frames)
+                      or any(is_own_window(app, app, atspi) for app in active_applications)
+                      or any(is_own_window(app, frame, atspi) for app, frame in frames
                              if app in active_applications)
                       # Only application identity is safe to inspect when
                       # the child's role is unavailable. Preserve exit 4's
                       # no-OCR boundary without reading that child's name.
-                      or any(is_own_window(app, app) for app in unavailable_active_apps))
+                      or any(is_own_window(app, app, atspi) for app in unavailable_active_apps))
         if own_active:
             raise OwnWindowError("SocketStream is foreground")
         if unavailable_active_apps:
@@ -335,7 +350,7 @@ def select_foreground(desktop, atspi):
 
     # The GUI passes its own PID to the capture child; avoid recursively
     # interpreting the assistant's own output as a user question.
-    if is_own_window(app, selected):
+    if is_own_window(app, selected, atspi):
         raise OwnWindowError("SocketStream is foreground")
     return selected
 
@@ -409,11 +424,64 @@ def activation_allowed(node, atspi, max_nodes):
     return True
 
 
-def document_readiness(node, atspi):
+def selected_app_name(node):
+    """AT-SPI app label of the already-selected window, or ``None``.
+
+    The window title is never read for inference, and no other application is
+    inspected.
+    """
+    try:
+        app = node.app
+    except Exception:
+        return None
+    if app is None:
+        return None
+    return safe_name(app, fallback="").strip().lower() or None
+
+
+def chromium_selected(node, name=None):
+    if name is None:
+        name = selected_app_name(node)
+    if name is None:
+        return False
+    return name in CHROMIUM_APPLICATIONS or name.startswith(("chrome", "chromium"))
+
+
+def document_text_volume(document, atspi):
+    """Bounded text volume inside one web-document branch."""
+    seen = set()
+    queue = [(document, 0)]
+    cursor = 0
+    chars = 0
+    text_nodes = 0
+    while cursor < len(queue) and len(seen) < HYDRATION_DOC_SCAN_NODES:
+        current, depth = queue[cursor]
+        cursor += 1
+        if current is None or depth > HYDRATION_DOC_DEPTH:
+            continue
+        identity = window_identity(current)
+        key = ("atspi", identity) if identity is not None else ("python", id(current))
+        if key in seen:
+            continue
+        seen.add(key)
+        role = safe_role(current, fallback=None)
+        if role is None or role_is_protected(role, has_state(current, "PROTECTED", atspi)):
+            continue
+        value = safe_text(current, atspi, HYDRATION_TEXT_LIMIT).strip()
+        if value:
+            chars += len(value)
+            text_nodes += 1
+        for child in tree_children(current, {"truncated": False}):
+            queue.append((child, depth + 1))
+    return chars, text_nodes
+
+
+def document_readiness(node, atspi, require_text=False):
     """Return ``none``, ``busy`` or ``ready`` for the web-document branch.
 
-    Browser controls and an early, still-empty document are not readiness.
-    Nothing outside the verified window is read.
+    For Chromium a short or empty document branch is not readiness: real
+    renderer text must be present deeper than browser chrome. Other toolkits
+    keep the original shallow presence rule.
     """
     state = {"truncated": False}
     seen = set()
@@ -438,12 +506,19 @@ def document_readiness(node, atspi):
             continue
         if "document" in role:
             found = True
-            try:
-                populated = current.get_child_count() > 0
-            except Exception:
-                populated = False
-            if populated or bool(safe_text(current, atspi, HYDRATION_TEXT_LIMIT).strip()):
-                return "busy" if has_state(current, "BUSY", atspi) else "ready"
+            if not has_state(current, "BUSY", atspi):
+                if require_text:
+                    chars, text_nodes = document_text_volume(current, atspi)
+                    if (chars >= HYDRATION_MIN_TEXT_CHARS
+                            or text_nodes >= HYDRATION_MIN_TEXT_NODES):
+                        return "ready"
+                else:
+                    try:
+                        populated = current.get_child_count() > 0
+                    except Exception:
+                        populated = False
+                    if populated or bool(safe_text(current, atspi, HYDRATION_TEXT_LIMIT).strip()):
+                        return "ready"
         for child in tree_children(current, state):
             queue.append((child, depth + 1))
     return "busy" if found else "none"
@@ -451,8 +526,8 @@ def document_readiness(node, atspi):
 
 def wait_for_renderer(node, atspi, attempts=HYDRATION_ATTEMPTS,
                       delay=HYDRATION_DELAY, minimum=HYDRATION_MIN_ATTEMPTS,
-                      sleep=None):
-    """Settle a cold selected Chromium window before the real traversal.
+                      require_text=False, sleep=None):
+    """Settle a cold selected browser before the real traversal.
 
     A document can appear before its page text is complete, so even an early
     ``ready`` look gets the bounded minimum settle. Warm reads never call this
@@ -464,28 +539,42 @@ def wait_for_renderer(node, atspi, attempts=HYDRATION_ATTEMPTS,
     for attempt in range(max(1, attempts)):
         sleep(delay)
         if attempt + 1 >= max(1, minimum):
-            if document_readiness(node, atspi) == "ready":
+            if document_readiness(node, atspi, require_text=require_text) == "ready":
                 settled = True
                 break
     return settled
 
 
 def hydrate_selected_window(node, atspi, max_nodes, sleep=None):
-    """Wake the verified window; classify cold Chromium reads.
+    """Wake the verified window; classify cold browser reads.
 
-    Returns ``(cold, browser, settled)``. Only a window with a web document
-    gets breadth-first collection; native trees keep their original DFS
-    budget selection. An unsettleable browser must be reported as truncated.
+    Returns ``(cold, browser, settled)``. Browser identity comes only from the
+    selected window's own AT-SPI application object, so a window with some
+    native chrome children is still recognised as a cold renderer. Native
+    trees keep their original depth-first budget selection.
     """
     if not activation_allowed(node, atspi, max_nodes):
         return (False, False, False)
+    identity = selected_app_name(node)
+    chromium = chromium_selected(node, identity)
+    unknown = (identity is None and any(
+        callable(getattr(node, name, None)) for name in AX_ACTIVATION_METHODS))
     try:
-        cold = node.get_child_count() == 0
+        root_children = node.get_child_count()
     except Exception:
-        cold = True
+        root_children = 0
     activate_accessibility_tree(node)
-    settled = wait_for_renderer(node, atspi, sleep=sleep) if cold else False
-    browser = document_readiness(node, atspi) != "none"
+    readiness = document_readiness(node, atspi, require_text=chromium)
+    if chromium:
+        # Native chrome children do not prove the renderer is live.
+        cold = readiness != "ready"
+    elif unknown:
+        cold = root_children == 0 or readiness == "none"
+    else:
+        cold = root_children == 0
+    settled = (wait_for_renderer(node, atspi, require_text=chromium, sleep=sleep)
+               if cold else False)
+    browser = chromium or readiness != "none"
     return (cold, browser, settled)
 
 
@@ -589,7 +678,7 @@ def build_tree(selected, atspi, max_nodes, max_depth, max_chars, breadth_first=T
     visited = {}
     collected = []  # raw entries in discovery order
 
-    def collect(node, parent_index, depth):
+    def collect(node, parent_index, depth, sibling_order=0):
         if node is None:
             return None
         if depth > max_depth or len(collected) >= max_nodes:
@@ -613,6 +702,7 @@ def build_tree(selected, atspi, max_nodes, max_depth, max_chars, breadth_first=T
         collected.append({
             "node": node,
             "parent_index": parent_index,
+            "sibling_order": sibling_order,
             "role": role,
             "name": name,
             "protected": protected,
@@ -625,13 +715,13 @@ def build_tree(selected, atspi, max_nodes, max_depth, max_chars, breadth_first=T
         return (index, not protected)
 
     if breadth_first:
-        queue = [(selected, None, 0)]
+        queue = [(selected, None, 0, 0)]
         cursor = 0
         enqueued = 0
         while cursor < len(queue) and len(collected) < max_nodes:
-            node, parent_index, depth = queue[cursor]
+            node, parent_index, depth, order = queue[cursor]
             cursor += 1
-            outcome = collect(node, parent_index, depth)
+            outcome = collect(node, parent_index, depth, sibling_order=order)
             if outcome is None:
                 continue
             index, expandable = outcome
@@ -645,26 +735,30 @@ def build_tree(selected, atspi, max_nodes, max_depth, max_chars, breadth_first=T
             if enqueued + MAX_CHILDREN > BFS_WORK_LIMIT:
                 state["truncated"] = True
                 continue
-            for child in tree_children(node, state):
+            for sibling_order, child in enumerate(tree_children(node, state)):
+                queue.append((child, index, depth + 1, sibling_order))
                 enqueued += 1
-                queue.append((child, index, depth + 1))
         if cursor < len(queue):
             state["truncated"] = True
     else:
-        def walk(node, parent_index, depth):
-            outcome = collect(node, parent_index, depth)
+        def walk(node, parent_index, depth, order=0):
+            outcome = collect(node, parent_index, depth, sibling_order=order)
             if outcome is None:
                 return
             index, expandable = outcome
-            if not expandable or len(collected) >= max_nodes:
+            if not expandable:
                 return
-            for child in tree_children(node, state):
-                walk(child, index, depth + 1)
+            if len(collected) >= max_nodes:
+                # Exactly at the cap: pending descendants make the tree partial.
+                state["truncated"] = True
+                return
+            for sibling_order, child in enumerate(tree_children(node, state)):
+                walk(child, index, depth + 1, sibling_order)
 
         walk(selected, None, 0)
 
-    # Discovery keeps sibling order inside each parent. Walking retained
-    # children in discovery order reconstructs the original source pre-order.
+    # Discovery order is already source sibling order; emit retained nodes in
+    # that pre-order so parent pointers and the focused-node convention hold.
     children_by_parent = {}
     for index, entry in enumerate(collected):
         children_by_parent.setdefault(entry["parent_index"], []).append(index)
@@ -746,8 +840,9 @@ def extract_tree(desktop, atspi, args):
     cold, browser, settled = hydrate_selected_window(selected, atspi, args.max_nodes)
     tree = build_tree(selected, atspi, args.max_nodes, args.max_depth, args.max_chars,
                       breadth_first=browser)
-    if cold and browser and not settled:
-        # A browser bridge that never settled cannot claim a complete tree.
+    if cold and not settled:
+        # A cold window that never published readable content cannot claim
+        # a complete tree (including the no-publication one-node case).
         tree["truncated"] = True
     return tree
 

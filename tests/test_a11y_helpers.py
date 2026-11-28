@@ -1184,6 +1184,19 @@ class LazyAccessibilityActivationTests(unittest.TestCase):
         frame.get_name.assert_not_called()
         frame.get_extents.assert_not_called()
 
+    def test_cold_no_publication_is_reported_partial(self):
+        frame = LazyActivationNode("frame", states=("ACTIVE",))
+        tree = helper.extract_tree(self.desktop_with_selected(frame), FakeAtspi,
+                                   helper.parse_args([]))
+        self.assertEqual(tree["node_count"], 1)
+        self.assertTrue(tree["truncated"])
+
+    def test_protected_window_is_own_window_without_label_probe(self):
+        window = FakeNode("frame", states=("PROTECTED",))
+        window.get_name = mock.Mock(side_effect=AssertionError("label read"))
+        self.assertFalse(helper.is_own_window(FakeNode("application"), window, FakeAtspi))
+        window.get_name.assert_not_called()
+
     def test_node_without_native_accessors_is_a_noop(self):
         frame = FakeNode("frame", states=("ACTIVE",))
         self.assertEqual(helper.activate_accessibility_tree(frame), 0)
@@ -1272,6 +1285,12 @@ class BrowserTreeBudgetTests(unittest.TestCase):
         protected = next(node for node in tree["nodes"] if node["role"] == "password text")
         self.assertTrue(protected["protected"])
         self.assertEqual((protected["name"], protected["text"]), ("", ""))
+
+    def test_dfs_exact_cap_is_truncated(self):
+        frame = FakeNode("frame", states=("ACTIVE",), children=[self.deep_branch_with_tail()])
+        tree = helper.build_tree(frame, FakeAtspi, 5, 20, 1000, breadth_first=False)
+        self.assertEqual(tree["node_count"], 5)
+        self.assertTrue(tree["truncated"])
 
     def test_protected_node_issues_no_component_call(self):
         secret = FakeNode("password text", name="SECRET_NAME", text="SECRET_TEXT")
