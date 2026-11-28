@@ -1196,6 +1196,20 @@ class LazyAccessibilityActivationTests(unittest.TestCase):
         self.assertFalse(helper.is_own_window(FakeNode("application"), window, FakeAtspi))
         window.get_name.assert_not_called()
 
+    def test_empty_chromium_document_beside_chrome_is_partial(self):
+        doc = FakeNode("document web", children=[])
+        toolbar = [FakeNode("push button", name=f"tool {index}") for index in range(5)]
+        frame = LazyActivationNode("frame", states=("ACTIVE",), children=[*toolbar, doc])
+        frame.app = FakeNode("application", name="chrome")
+        tree = helper.extract_tree(self.desktop_with_selected(frame), FakeAtspi,
+                                   helper.parse_args([]))
+        self.assertEqual(tree["node_count"], 7)
+        self.assertTrue(tree["truncated"])
+
+    def test_chromium_readiness_ignores_control_labels(self):
+        doc = FakeNode("document web", children=[FakeNode("button", name="Toolbar action")])
+        self.assertEqual(helper.document_readiness(doc, FakeAtspi, require_text=True), "busy")
+
     def test_readiness_scan_miss_keeps_a_complete_document_tree_complete(self):
         doc = FakeNode("document web", children=[FakeNode("paragraph", text="question")])
         frame = LazyActivationNode("frame", states=("ACTIVE",), children=[doc])

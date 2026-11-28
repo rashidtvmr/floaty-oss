@@ -59,6 +59,9 @@ HYDRATION_DOC_SCAN_NODES = 48
 HYDRATION_DOC_DEPTH = 8
 HYDRATION_MIN_TEXT_CHARS = 64
 HYDRATION_MIN_TEXT_NODES = 1
+DOCUMENT_TEXT_ROLES = ("paragraph", "static", "text", "label", "heading",
+                       "article", "caption", "list item", "blockquote",
+                       "content", "description")
 
 # Application identity comes only from the already-selected window's own
 # AT-SPI application object. Window titles and other windows are never used.
@@ -469,10 +472,11 @@ def document_text_volume(document, atspi):
         role = safe_role(current, fallback=None)
         if role is None or role_is_protected(role, has_state(current, "PROTECTED", atspi)):
             continue
-        value = safe_text(current, atspi, HYDRATION_TEXT_LIMIT).strip()
-        if value:
-            chars += len(value)
-            text_nodes += 1
+        if any(token in role for token in DOCUMENT_TEXT_ROLES):
+            value = safe_text(current, atspi, HYDRATION_TEXT_LIMIT).strip()
+            if value:
+                chars += len(value)
+                text_nodes += 1
         for child in tree_children(current, {"truncated": False}):
             queue.append((child, depth + 1))
     return chars, text_nodes
@@ -833,6 +837,29 @@ def empty_tree():
     }
 
 
+def has_rendered_page_text(nodes):
+    """True when emitted nodes carry text inside a web-document branch.
+
+    A document role alone is not proof of hydration: Chromium can expose an
+    empty document beside its toolbar before the renderer publishes content.
+    """
+    by_id = {node["id"]: node for node in nodes}
+    for node in nodes:
+        if not node["text"].strip():
+            continue
+        if "document" in node["role"]:
+            return True
+        parent = node["parent"]
+        while parent is not None:
+            ancestor = by_id.get(parent)
+            if ancestor is None:
+                break
+            if "document" in ancestor["role"]:
+                return True
+            parent = ancestor["parent"]
+    return False
+
+
 def extract_tree(desktop, atspi, args):
     selected = select_foreground(desktop, atspi)
     if selected is None:
@@ -842,12 +869,11 @@ def extract_tree(desktop, atspi, args):
     cold, browser, settled = hydrate_selected_window(selected, atspi, args.max_nodes)
     tree = build_tree(selected, atspi, args.max_nodes, args.max_depth, args.max_chars,
                       breadth_first=browser)
-    if cold and not settled:
-        # Amiss: the readiness scan can miss a deep document even when the
-        # real traversal found one. Only a tree without a document (or the
-        # one-node no-publication case) is honestly partial.
-        has_document = any("document" in node["role"] for node in tree["nodes"])
-        if not has_document or len(tree["nodes"]) <= 1:
+    if cold and not settled and (browser or len(tree["nodes"]) <= 1):
+        # An empty document branch beside browser chrome is not a complete
+        # page. Require emitted text inside that branch before claiming
+        # completeness; an unreadiness scan miss with real text stays complete.
+        if not has_rendered_page_text(tree["nodes"]):
             tree["truncated"] = True
     return tree
 
