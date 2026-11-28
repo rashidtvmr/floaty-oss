@@ -58,7 +58,7 @@ HYDRATION_TEXT_LIMIT = 512
 HYDRATION_DOC_SCAN_NODES = 48
 HYDRATION_DOC_DEPTH = 8
 HYDRATION_MIN_TEXT_CHARS = 64
-HYDRATION_MIN_TEXT_NODES = 2
+HYDRATION_MIN_TEXT_NODES = 1
 
 # Application identity comes only from the already-selected window's own
 # AT-SPI application object. Window titles and other windows are never used.
@@ -238,15 +238,17 @@ def is_own_window(app, window, atspi=None):
     # PID identity settles the question before any label read.
     if gui_pid.isdecimal() and safe_pid(app) == int(gui_pid):
         return True
-    # No label probe on a protected/defunct/unreadable window.
+    # App identity is enough to recognise the capture GUI even when its own
+    # window is protected; no window title is read for that decision.
+    app_name = safe_name(app).lower()
+    if "socket_stream" in app_name or "socketstream" in app_name:
+        return True
+    # No window-label probe on a protected/defunct/unreadable window.
     if atspi is not None and (has_state(window, "PROTECTED", atspi)
                               or has_state(window, "DEFUNCT", atspi)):
         return False
     if safe_role(window, fallback=None) is None:
         return False
-    app_name = safe_name(app).lower()
-    if "socket_stream" in app_name or "socketstream" in app_name:
-        return True
     return safe_name(window).lower().startswith(("socketstream", "socket_stream"))
 
 

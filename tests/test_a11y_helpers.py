@@ -1197,6 +1197,23 @@ class LazyAccessibilityActivationTests(unittest.TestCase):
         self.assertFalse(helper.is_own_window(FakeNode("application"), window, FakeAtspi))
         window.get_name.assert_not_called()
 
+    def test_short_chromium_document_is_ready_without_a_settle(self):
+        doc = FakeNode("document web", children=[FakeNode("paragraph", text="Hi")])
+        frame = LazyActivationNode("frame", states=("ACTIVE",), children=[doc])
+        frame.app = FakeNode("application", name="chrome")
+        tree = helper.extract_tree(self.desktop_with_selected(frame), FakeAtspi,
+                                   helper.parse_args([]))
+        self.assertIn("Hi", json.dumps(tree))
+        self.assertFalse(tree["truncated"])
+        self.sleep_mock.assert_not_called()
+
+    def test_protected_own_window_recognised_by_app_identity(self):
+        app = FakeNode("application", name="SocketStream")
+        window = FakeNode("frame", states=("PROTECTED",))
+        window.get_name = mock.Mock(side_effect=AssertionError("title read"))
+        self.assertTrue(helper.is_own_window(app, window, FakeAtspi))
+        window.get_name.assert_not_called()
+
     def test_node_without_native_accessors_is_a_noop(self):
         frame = FakeNode("frame", states=("ACTIVE",))
         self.assertEqual(helper.activate_accessibility_tree(frame), 0)
