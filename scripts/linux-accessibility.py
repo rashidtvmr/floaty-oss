@@ -52,8 +52,8 @@ BFS_WORK_LIMIT = 4096
 HYDRATION_ATTEMPTS = 10
 HYDRATION_DELAY = 0.055
 HYDRATION_MIN_ATTEMPTS = 8
-HYDRATION_SCAN_NODES = 96
-HYDRATION_SCAN_DEPTH = 16
+HYDRATION_SCAN_NODES = 160
+HYDRATION_SCAN_DEPTH = 24
 HYDRATION_TEXT_LIMIT = 512
 HYDRATION_DOC_SCAN_NODES = 48
 HYDRATION_DOC_DEPTH = 8
@@ -843,9 +843,12 @@ def extract_tree(desktop, atspi, args):
     tree = build_tree(selected, atspi, args.max_nodes, args.max_depth, args.max_chars,
                       breadth_first=browser)
     if cold and not settled:
-        # A cold window that never published readable content cannot claim
-        # a complete tree (including the no-publication one-node case).
-        tree["truncated"] = True
+        # Amiss: the readiness scan can miss a deep document even when the
+        # real traversal found one. Only a tree without a document (or the
+        # one-node no-publication case) is honestly partial.
+        has_document = any("document" in node["role"] for node in tree["nodes"])
+        if not has_document or len(tree["nodes"]) <= 1:
+            tree["truncated"] = True
     return tree
 
 

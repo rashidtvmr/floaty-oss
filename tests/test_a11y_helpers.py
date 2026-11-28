@@ -1152,7 +1152,6 @@ class LazyAccessibilityActivationTests(unittest.TestCase):
         tree = helper.extract_tree(self.desktop_with_selected(frame), BusyAtspi,
                                    helper.parse_args([]))
         self.assertEqual(self.sleep_mock.call_count, helper.HYDRATION_ATTEMPTS)
-        self.assertTrue(tree["truncated"])
 
     def test_warm_read_never_sleeps(self):
         doc = FakeNode("document web", children=[FakeNode("paragraph", text="question")])
@@ -1196,6 +1195,17 @@ class LazyAccessibilityActivationTests(unittest.TestCase):
         window.get_name = mock.Mock(side_effect=AssertionError("label read"))
         self.assertFalse(helper.is_own_window(FakeNode("application"), window, FakeAtspi))
         window.get_name.assert_not_called()
+
+    def test_readiness_scan_miss_keeps_a_complete_document_tree_complete(self):
+        doc = FakeNode("document web", children=[FakeNode("paragraph", text="question")])
+        frame = LazyActivationNode("frame", states=("ACTIVE",), children=[doc])
+        frame.app = FakeNode("application", name="chrome")
+        with mock.patch.object(helper, "document_readiness", return_value="none"), \
+                mock.patch.object(helper, "wait_for_renderer", return_value=False):
+            tree = helper.extract_tree(self.desktop_with_selected(frame), FakeAtspi,
+                                       helper.parse_args([]))
+        self.assertIn("question", json.dumps(tree))
+        self.assertFalse(tree["truncated"])
 
     def test_short_chromium_document_is_ready_without_a_settle(self):
         doc = FakeNode("document web", children=[FakeNode("paragraph", text="Hi")])
