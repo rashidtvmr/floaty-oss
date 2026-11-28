@@ -324,6 +324,297 @@ fn ordered_nodes(tree: &A11yTree) -> Result<Vec<(&A11yNode, usize)>, ScreenDiffE
     Ok(output)
 }
 
+struct MaterializedSnapshot {
+    snapshot: StoredSnapshot,
+    all_emitted: bool,
+    labels_intact: bool,
+}
+
+fn projection_rank(node: &A11yNode) -> u8 {
+    let role = node
+        .role
+        .trim()
+        .to_ascii_lowercase()
+        .replace([' ', '-', '_'], "");
+    let labelled = !node.name.is_empty() || !node.text.is_empty();
+    let interactive = matches!(
+        role.as_str(),
+        "button"
+            | "link"
+            | "entry"
+            | "password"
+            | "checkbox"
+            | "radiobutton"
+            | "menuitem"
+            | "tab"
+            | "combobox"
+            | "listbox"
+            | "scrollbar"
+            | "slider"
+            | "spinbutton"
+            | "treeitem"
+    );
+    if labelled && !interactive {
+        0
+    } else if node.focused || node.image {
+        1
+    } else if labelled {
+        2
+    } else {
+        3
+    }
+}
+
+fn materialize_snapshot(
+    base: &StoredSnapshot,
+    nodes: &[&A11yNode],
+    previous_for_ids: Option<&StoredSnapshot>,
+    keyed: bool,
+    max_bytes: usize,
+    max_nodes: usize,
+    compact_bounds: bool,
+) -> MaterializedSnapshot {
+    let mut stored = base.clone();
+    stored.nodes.clear();
+    stored.native_ids.clear();
+    let mut envelope = stored.snapshot(SnapshotReason::Checkpoint);
+    if let ScreenUpdate::Snapshot { complete, .. } = &mut envelope {
+        *complete = false;
+    }
+    let envelope_bytes = envelope.to_json().len();
+    let mut available = max_bytes.saturating_sub(envelope_bytes);
+    let mut parents = HashMap::new();
+    let mut sibling_positions: HashMap<Option<u64>, usize> = HashMap::new();
+    let mut all_emitted = true;
+    let mut labels_intact = true;
+
+    for node in nodes {
+        if stored.nodes.len() >= max_nodes {
+            all_emitted = false;
+            break;
+        }
+        let identity = valid_identity(node.stable_id.as_deref());
+        let old_id = identity
+            .and_then(|key| previous_for_ids.and_then(|old| old.native_ids.get(key)))
+            .copied();
+        let id = old_id.unwrap_or_else(|| {
+            let next = stored.next_id;
+            stored.next_id = stored.next_id.saturating_add(1);
+            next
+        });
+        let parent = node.parent.and_then(|id| parents.get(&id).copied());
+        let position = sibling_positions.entry(parent).or_default();
+        let bounds = if compact_bounds && !node.focused && !node.image {
+            None
+        } else {
+            node.bounds
+        };
+        if bounds != node.bounds {
+            stored.complete = false;
+        }
+        let mut value = ScreenNode {
+            id,
+            parent,
+            position: *position,
+            role: bounded_string(&node.role, 128),
+            name: bounded_string(&node.name, max_bytes),
+            text: bounded_string(&node.text, max_bytes),
+            focused: node.focused,
+            bounds,
+            image: node.image,
+        };
+        if value.role != node.role || value.name != node.name || value.text != node.text {
+            labels_intact = false;
+            stored.complete = false;
+        }
+        let comma = usize::from(!stored.nodes.is_empty());
+        let node_budget = available.saturating_sub(comma);
+        let mut fitted = false;
+        loop {
+            let length = serde_json::to_string(&value)
+                .expect("screen node is serializable")
+                .len();
+            if length <= node_budget {
+                available -= length + comma;
+                fitted = true;
+                break;
+            }
+            stored.complete = false;
+            if !value.name.is_empty() {
+                value.name = bounded_string(
+                    &value.name,
+                    value.name.len().saturating_sub(length - node_budget),
+                );
+                labels_intact = false;
+            } else if !value.text.is_empty() {
+                value.text = bounded_string(
+                    &value.text,
+                    value.text.len().saturating_sub(length - node_budget),
+                );
+                labels_intact = false;
+            } else {
+                break;
+            }
+        }
+        if !fitted {
+            all_emitted = false;
+            break;
+        }
+        *position += 1;
+        parents.insert(node.id, id);
+        if keyed && let Some(key) = identity {
+            stored.native_ids.insert(key.to_owned(), id);
+        }
+        stored.nodes.push(value);
+    }
+    all_emitted &= stored.nodes.len() == nodes.len();
+    if !all_emitted {
+        stored.complete = false;
+    }
+    MaterializedSnapshot {
+        snapshot: stored,
+        all_emitted,
+        labels_intact,
+    }
+}
+
+/// Select useful content without rematerializing the admitted set per
+/// candidate. Each possible wire node is serialized once; ancestor-closure
+/// selection then uses those exact lengths. Bounds are omitted only in this
+/// incomplete projection, except for focused/image nodes.
+fn prioritized_projection(
+    base: &StoredSnapshot,
+    eligible: &[&A11yNode],
+    previous_for_ids: Option<&StoredSnapshot>,
+    keyed: bool,
+    max_bytes: usize,
+    max_nodes: usize,
+) -> Option<StoredSnapshot> {
+    struct BudgetNode {
+        value: ScreenNode,
+        wire_len: usize,
+    }
+
+    let mut envelope = base.snapshot(SnapshotReason::Checkpoint);
+    if let ScreenUpdate::Snapshot { complete, .. } = &mut envelope {
+        *complete = false;
+    }
+    let available = max_bytes.saturating_sub(envelope.to_json().len());
+    let mut next_id = base.next_id;
+    let mut parents = HashMap::new();
+    let mut sibling_positions: HashMap<Option<u64>, usize> = HashMap::new();
+    let mut projected = Vec::with_capacity(eligible.len());
+    let mut by_id = HashMap::with_capacity(eligible.len());
+    for (index, node) in eligible.iter().enumerate() {
+        let identity = valid_identity(node.stable_id.as_deref());
+        let old_id = identity
+            .and_then(|key| previous_for_ids.and_then(|old| old.native_ids.get(key)))
+            .copied();
+        let id = old_id.unwrap_or_else(|| {
+            let next = next_id;
+            next_id = next_id.saturating_add(1);
+            next
+        });
+        let parent = node.parent.and_then(|id| parents.get(&id).copied());
+        let position = sibling_positions.entry(parent).or_default();
+        let bounds = if node.focused || node.image {
+            node.bounds
+        } else {
+            None
+        };
+        let value = ScreenNode {
+            id,
+            parent,
+            position: *position,
+            role: bounded_string(&node.role, 128),
+            name: bounded_string(&node.name, max_bytes),
+            text: bounded_string(&node.text, max_bytes),
+            focused: node.focused,
+            bounds,
+            image: node.image,
+        };
+        let wire_len = serde_json::to_string(&value)
+            .expect("screen node is serializable")
+            .len();
+        projected.push(BudgetNode { value, wire_len });
+        by_id.insert(node.id, index);
+        *position += 1;
+        parents.insert(node.id, id);
+    }
+
+    let mut candidates = eligible
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| projection_rank(node) < 3)
+        .collect::<Vec<_>>();
+    candidates.sort_by_key(|(index, node)| (projection_rank(node), *index));
+    let mut selected = vec![false; eligible.len()];
+    let mut selected_count = 0usize;
+    let mut selected_bytes = 0usize;
+    for (index, _) in candidates {
+        if selected[index] {
+            continue;
+        }
+        let mut additions = Vec::new();
+        let mut current = Some(index);
+        while let Some(position) = current {
+            if !selected[position] {
+                additions.push(position);
+            }
+            current = eligible[position]
+                .parent
+                .and_then(|id| by_id.get(&id).copied());
+        }
+        let new_count = selected_count + additions.len();
+        if new_count > max_nodes {
+            continue;
+        }
+        let added_bytes = additions
+            .iter()
+            .map(|&index| projected[index].wire_len)
+            .sum::<usize>()
+            + new_count.saturating_sub(1)
+            - selected_count.saturating_sub(1);
+        if selected_bytes + added_bytes > available {
+            continue;
+        }
+        for index in additions {
+            selected[index] = true;
+        }
+        selected_count = new_count;
+        selected_bytes += added_bytes;
+    }
+    if selected_count == 0 {
+        return None;
+    }
+
+    let mut snapshot = base.clone();
+    snapshot.nodes.clear();
+    snapshot.native_ids.clear();
+    snapshot.next_id = next_id;
+    snapshot.complete = false;
+    for (index, node) in eligible
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| selected[*index])
+    {
+        snapshot.nodes.push(projected[index].value.clone());
+        if keyed && let Some(key) = valid_identity(node.stable_id.as_deref()) {
+            snapshot
+                .native_ids
+                .insert(key.to_owned(), projected[index].value.id);
+        }
+    }
+    debug_assert!(
+        snapshot
+            .snapshot(SnapshotReason::Checkpoint)
+            .to_json()
+            .len()
+            <= max_bytes
+    );
+    Some(snapshot)
+}
+
 fn canonical_snapshot(
     tree: &A11yTree,
     budget: TokenBudget,
@@ -376,7 +667,7 @@ fn canonical_snapshot(
         eligible.push(node);
     }
     let previous_for_ids = previous.filter(|old| old.key == key && old.keyed && keyed);
-    let mut stored = StoredSnapshot {
+    let stored = StoredSnapshot {
         key,
         window,
         keyed,
@@ -395,69 +686,35 @@ fn canonical_snapshot(
     if envelope_bytes > max_bytes {
         return Err(ScreenDiffError::BudgetTooSmall);
     }
-    let mut available = max_bytes - envelope_bytes;
-    let mut parents = HashMap::new();
-    let mut sibling_positions: HashMap<Option<u64>, usize> = HashMap::new();
-    for node in eligible {
-        if stored.nodes.len() >= budget.max_nodes.min(MAX_NODES) {
-            stored.complete = false;
-            break;
-        }
-        let identity = valid_identity(node.stable_id.as_deref());
-        let old_id = identity
-            .and_then(|key| previous_for_ids.and_then(|old| old.native_ids.get(key)))
-            .copied();
-        let id = old_id.unwrap_or_else(|| {
-            let next = stored.next_id;
-            stored.next_id = stored.next_id.saturating_add(1);
-            next
-        });
-        let parent = node.parent.and_then(|id| parents.get(&id).copied());
-        let position = sibling_positions.entry(parent).or_default();
-        let mut value = ScreenNode {
-            id,
-            parent,
-            position: *position,
-            role: bounded_string(&node.role, 128),
-            name: bounded_string(&node.name, max_bytes),
-            text: bounded_string(&node.text, max_bytes),
-            focused: node.focused,
-            bounds: node.bounds,
-            image: node.image,
-        };
-        if value.role != node.role || value.name != node.name || value.text != node.text {
-            stored.complete = false;
-        }
-        let comma = usize::from(!stored.nodes.is_empty());
-        let node_budget = available.saturating_sub(comma);
-        loop {
-            let length = serde_json::to_string(&value)
-                .expect("screen node is serializable")
-                .len();
-            if length <= node_budget {
-                available -= length + comma;
-                break;
-            }
-            stored.complete = false;
-            // Preserve text ahead of a duplicate accessible label. Truncate
-            // only whole Unicode characters; JSON itself is never sliced.
-            let label = if !value.name.is_empty() {
-                &mut value.name
-            } else if !value.text.is_empty() {
-                &mut value.text
-            } else {
-                return Ok(stored);
-            };
-            *label = bounded_string(label, label.len().saturating_sub(length - node_budget));
-        }
-        *position += 1;
-        parents.insert(node.id, id);
-        if keyed && let Some(key) = identity {
-            stored.native_ids.insert(key.to_owned(), id);
-        }
-        stored.nodes.push(value);
+    let node_limit = budget.max_nodes.min(MAX_NODES);
+    let full = materialize_snapshot(
+        &stored,
+        &eligible,
+        previous_for_ids,
+        keyed,
+        max_bytes,
+        node_limit,
+        false,
+    );
+    if full.all_emitted && full.labels_intact {
+        // The ordinary projection fits unchanged, including native bounds.
+        return Ok(full.snapshot);
     }
-    Ok(stored)
+
+    if let Some(mut snapshot) = prioritized_projection(
+        &stored,
+        &eligible,
+        previous_for_ids,
+        keyed,
+        max_bytes,
+        node_limit,
+    ) {
+        snapshot.complete = false;
+        return Ok(snapshot);
+    }
+
+    // No meaningful candidate fits: preserve the historical bounded prefix.
+    Ok(full.snapshot)
 }
 
 fn diff(previous: &StoredSnapshot, next: &StoredSnapshot) -> ScreenUpdate {
@@ -516,6 +773,13 @@ mod tests {
             image: false,
             protected: false,
         }
+    }
+
+    fn shaped_node(id: u64, parent: Option<u64>, key: &str, role: &str, text: &str) -> A11yNode {
+        let mut value = node(id, parent, key, text);
+        value.role = role.into();
+        value.text = text.into();
+        value
     }
 
     fn sample() -> A11yTree {
@@ -1100,6 +1364,255 @@ mod tests {
             })
         ));
         assert!(update.to_json().unwrap().len() <= cap);
+    }
+
+    #[test]
+    fn budgeted_snapshot_keeps_late_content_ahead_of_empty_browser_prefix() {
+        let mut root = shaped_node(1, None, "window", "frame", "");
+        root.bounds = Some([0, 0, 1200, 1000]);
+        let mut nodes = vec![root];
+        for index in 0..240 {
+            let mut section = shaped_node(
+                index + 2,
+                Some(1),
+                &format!("section/{index}"),
+                "section",
+                "",
+            );
+            section.bounds = Some([0, (index * 20) as i64, 1200, 18]);
+            nodes.push(section);
+        }
+        let document_id = 242;
+        let mut document = shaped_node(document_id, Some(1), "document", "document web", "");
+        document.name = "Two Sum".into();
+        document.bounds = Some([0, 0, 1200, 900]);
+        nodes.push(document);
+        let fragments = [
+            ("paragraph", "nums = [2,"),
+            ("static", "7,11,15], target = "),
+            ("static", "9; return "),
+            ("paragraph", "indices"),
+            ("static", "You may not use the same "),
+            ("static", "element twice."),
+        ];
+        for (offset, (role, text)) in fragments.into_iter().enumerate() {
+            let mut question = shaped_node(
+                document_id + offset as u64 + 1,
+                Some(document_id),
+                &format!("question/{offset}"),
+                role,
+                text,
+            );
+            question.bounds = Some([0, 100 + offset as i64 * 20, 1000, 18]);
+            nodes.push(question);
+        }
+        let tree = A11yTree {
+            schema: 1,
+            source: "atspi".into(),
+            window_id: Some(":1.42/window".into()),
+            app: "Chrome".into(),
+            pid: Some(42),
+            truncated: false,
+            nodes,
+        };
+        let budget = TokenBudget::default();
+        let prepared = ScreenTreeSession::default().prepare(&tree, budget).unwrap();
+        assert!(!prepared.is_complete());
+        assert!(prepared.snapshot_json().len() <= payload_budget(budget));
+        let nodes = checkpoint(&prepared);
+        let text = nodes
+            .iter()
+            .flat_map(|node| [node.name.as_str(), node.text.as_str()])
+            .collect::<Vec<_>>()
+            .join("\n");
+        let compact = text
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .flat_map(char::to_lowercase)
+            .collect::<String>();
+        for marker in [
+            "twosum",
+            "nums=[2,7,11,15]",
+            "target=9",
+            "indices",
+            "youmaynotusethesameelementtwice",
+        ] {
+            assert!(
+                compact.contains(marker),
+                "missing projected marker {marker}"
+            );
+        }
+        assert_eq!(nodes[0].role, "frame");
+        assert_eq!(nodes[1].role, "document web");
+        assert!(nodes.iter().all(|node| node.role != "section"));
+        assert!(nodes.iter().all(|node| node.bounds.is_none()));
+        let mut seen = HashSet::new();
+        for node in &nodes {
+            if let Some(parent) = node.parent {
+                assert!(seen.contains(&parent), "parent must precede child");
+            }
+            seen.insert(node.id);
+        }
+    }
+
+    #[test]
+    fn node_budget_prefers_page_text_over_toolbar_controls() {
+        let mut tree = sample();
+        let mut button = shaped_node(2, Some(1), "toolbar-button", "button", "");
+        button.name = "Toolbar action".into();
+        button.bounds = Some([0, 0, 80, 30]);
+        tree.nodes = vec![
+            shaped_node(1, None, "root", "frame", ""),
+            button,
+            node(3, Some(1), "question", "Late page question"),
+        ];
+        let budget = TokenBudget {
+            max_nodes: 2,
+            ..TokenBudget::default()
+        };
+        let prepared = ScreenTreeSession::default().prepare(&tree, budget).unwrap();
+        assert!(!prepared.is_complete());
+        let nodes = checkpoint(&prepared);
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].role, "frame");
+        assert_eq!(nodes[1].role, "paragraph");
+        assert_eq!(nodes[1].text, "Late page question");
+    }
+
+    #[test]
+    fn partial_projection_preserves_privacy_and_compacts_only_plain_bounds() {
+        let tree = A11yTree {
+            schema: 1,
+            source: "atspi".into(),
+            window_id: Some(":1.42/window".into()),
+            app: "Chrome".into(),
+            pid: Some(42),
+            truncated: false,
+            nodes: vec![
+                A11yNode {
+                    bounds: Some([0, 0, 1200, 1000]),
+                    ..shaped_node(1, None, "window", "frame", "")
+                },
+                A11yNode {
+                    bounds: Some([0, 0, 1200, 20]),
+                    ..shaped_node(2, Some(1), "layout", "section", "")
+                },
+                A11yNode {
+                    name: "SECRET_NAME".into(),
+                    bounds: Some([0, 0, 100, 20]),
+                    ..shaped_node(3, Some(1), "password", "password text", "SECRET_TEXT")
+                },
+                node(4, Some(3), "secret-child", "SECRET_CHILD"),
+                A11yNode {
+                    bounds: Some([0, 40, 1000, 20]),
+                    ..shaped_node(5, Some(1), "question", "paragraph", "Public question")
+                },
+                A11yNode {
+                    name: "Diagram".into(),
+                    bounds: Some([0, 60, 100, 100]),
+                    image: true,
+                    ..shaped_node(6, Some(1), "image", "image", "")
+                },
+            ],
+        };
+        let budget = TokenBudget {
+            max_nodes: 3,
+            ..TokenBudget::default()
+        };
+        let prepared = ScreenTreeSession::default().prepare(&tree, budget).unwrap();
+        assert!(!prepared.is_complete());
+        let json = prepared.snapshot_json();
+        assert!(json.len() <= payload_budget(budget));
+        assert!(!json.contains("SECRET"));
+        assert!(!json.contains(":1.42/password"));
+        assert!(!json.contains(":1.42/secret-child"));
+        let nodes = checkpoint(&prepared);
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(nodes[0].role, "frame");
+        assert_eq!(nodes[1].role, "paragraph");
+        assert_eq!(nodes[1].text, "Public question");
+        assert_eq!(nodes[1].bounds, None);
+        assert_eq!(nodes[2].role, "image");
+        assert_eq!(nodes[2].bounds, Some([0, 60, 100, 100]));
+    }
+
+    #[test]
+    fn prioritized_partial_ids_survive_complete_rebase_and_patch() {
+        let mut root = shaped_node(1, None, "window", "frame", "");
+        root.bounds = Some([0, 0, 1200, 1000]);
+        let mut nodes = vec![root];
+        for index in 0..20 {
+            nodes.push(shaped_node(
+                index + 2,
+                Some(1),
+                &format!("layout/{index}"),
+                "section",
+                "",
+            ));
+        }
+        let mut document = shaped_node(22, Some(1), "document", "document web", "");
+        document.name = "Two Sum".into();
+        nodes.push(document);
+        nodes.push(node(23, Some(22), "question", "Question"));
+        let tree = A11yTree {
+            schema: 1,
+            source: "atspi".into(),
+            window_id: Some(":1.42/window".into()),
+            app: "Chrome".into(),
+            pid: Some(42),
+            truncated: false,
+            nodes,
+        };
+        let budget = TokenBudget {
+            max_nodes: 3,
+            ..TokenBudget::default()
+        };
+        let mut session = ScreenTreeSession::default();
+        let partial = session.prepare(&tree, budget).unwrap();
+        assert!(!partial.is_complete());
+        let partial_nodes = checkpoint(&partial);
+        assert_eq!(
+            partial_nodes.iter().map(|node| node.id).collect::<Vec<_>>(),
+            [1, 22, 23]
+        );
+        assert!(session.commit(partial));
+
+        let mut complete = tree.clone();
+        complete.nodes.retain(|node| [1, 22, 23].contains(&node.id));
+        let rebased = session.prepare(&complete, budget).unwrap();
+        assert!(rebased.is_complete());
+        assert_eq!(
+            checkpoint(&rebased)
+                .iter()
+                .map(|node| node.id)
+                .collect::<Vec<_>>(),
+            [1, 22, 23]
+        );
+        assert!(session.commit(rebased));
+        complete.nodes[2].text = "Changed question".into();
+        let changed = session.prepare(&complete, budget).unwrap();
+        let ScreenUpdate::Patch { updated, .. } = changed.payload().unwrap() else {
+            panic!("expected patch");
+        };
+        assert_eq!(updated.iter().map(|node| node.id).collect::<Vec<_>>(), [23]);
+    }
+
+    #[test]
+    fn complete_snapshot_keeps_full_prefix_and_bounds() {
+        let mut tree = sample();
+        tree.nodes.insert(
+            1,
+            A11yNode {
+                bounds: Some([0, 0, 300, 20]),
+                ..shaped_node(4, Some(1), "layout", "section", "")
+            },
+        );
+        let prepared = prepare(&ScreenTreeSession::default(), &tree);
+        assert!(prepared.is_complete());
+        let nodes = checkpoint(&prepared);
+        assert_eq!(nodes.len(), tree.nodes.len());
+        assert_eq!(nodes[1].role, "section");
+        assert_eq!(nodes[1].bounds, Some([0, 0, 300, 20]));
     }
 
     #[test]
