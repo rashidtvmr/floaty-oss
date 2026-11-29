@@ -48,7 +48,7 @@ class LiveState:
         self._ai_input = ""
         self._screen_notice = ""
 
-    def flow_text(self):
+    def flow_text(self, include_content=True):
         """Single-line, in-memory preview; never a diagnostic log."""
         def line(value, limit):
             value = " ".join(value.split())
@@ -60,6 +60,8 @@ class LiveState:
             state += " · " + self._screen_notice
         if self._view["stage"] in ("listening", "reading", "complete"):
             state += " · " + self._speech_status
+        if not include_content:
+            return state
         return f"{state}  ·  Heard: {heard}  →  AI input: {sent}"
 
     def snapshot(self):
@@ -308,8 +310,19 @@ class LiveState:
 
         if kind == "screen_read":
             self._view["screen"] = clean(event.get("text"), 12000)
-            self._screen_notice = ("Screen unavailable: " + " ".join(self._view["screen"].split())[:180]
-                                   if event.get("status") == "unavailable" else "")
+            self._screen_notice = ""
+            if event.get("status") == "unavailable":
+                reason = " ".join(self._view["screen"].split())
+                lowered = reason.casefold()
+                if "multiple accessible windows" in lowered or "multiple application windows" in lowered:
+                    reason = "Multiple windows report focus. Stop and select the intended source explicitly."
+                elif "selected question window is unavailable" in lowered:
+                    reason = "The selected window is unavailable. Stop and select the source again."
+                elif "timed out" in lowered or "timeout" in lowered:
+                    reason = "The desktop accessibility service timed out. Check the selected source and retry."
+                elif "at-spi unavailable" in lowered:
+                    reason = "AT-SPI is unavailable. Check desktop accessibility and runtime dependencies."
+                self._screen_notice = "Screen unavailable: " + reason[:180]
             return True
 
         rid = event.get("request_id")

@@ -30,7 +30,7 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 from live_state import LiveState  # noqa: E402  (path set above)
-from answer_format import answer_parts, markdown_runs, question_title  # noqa: E402
+from answer_format import answer_parts, conversation_turn_runs  # noqa: E402
 from ui_theme import install_theme, style  # noqa: E402
 from capture_rules import PANEL_APP_ID, PANEL_WM_CLASS  # noqa: E402  (path set above)
 from overlay_guard import (  # noqa: E402  (path set above)
@@ -380,7 +380,13 @@ class FloatingOverlay:
         self._raw_answer = ""
         self._rendered_runs = []
         self._display_request = ""
-        self._history_signature = None
+        self._conversation_cache = {}
+        self._pin_buttons = {}
+        self._pin_anchors = {}
+        self._render_session = None
+        self._scroll_to_request = None
+        self._new_turn = None
+        self.pin_button = None
         self._syncing_pin = False
         self._provider = ""
         # Focus policy, deliberately separate from cursor blending: the panel
@@ -548,46 +554,10 @@ class FloatingOverlay:
         meta = Gtk.Box(spacing=8)
         self.source_label = style(Gtk.Label(label="Ready"), "ss-chip")
         meta.pack_start(self.source_label, False, False, 0)
-        self.pin_button = style(Gtk.ToggleButton(label="Pin question"), "ss-pin")
-        self.pin_button.set_tooltip_text("Keep this question and its answer on screen as new questions arrive")
-        self.pin_button.connect("toggled", self._on_pin)
-        meta.pack_end(self.pin_button, False, False, 0)
         body.pack_start(meta, False, False, 0)
-        self.question = style(Gtk.Label(label="Ready for your next question"), "ss-question")
-        self.question.set_xalign(1)
-        self.question.set_justify(Gtk.Justification.RIGHT)
-        self.question.set_line_wrap(True)
-        self.question.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        self.question.set_lines(3)
-        self.question.set_ellipsize(Pango.EllipsizeMode.END)
-        self.question.set_width_chars(1)
-        self.question.set_hexpand(True)
-        self.question_button = style(Gtk.Button(), "ss-question-bubble")
-        self.question_button.set_margin_start(36)
-        self.question_button.add(self.question)
-        self.question_button.set_tooltip_text("Show the full recognized question")
-        self.question_button.connect("clicked", lambda *_: self.question_revealer.set_reveal_child(
-            not self.question_revealer.get_reveal_child()))
-        body.pack_start(self.question_button, False, False, 0)
-        self.question_revealer = Gtk.Revealer()
-        self.question_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_DOWN)
-        question_scroll = Gtk.ScrolledWindow()
-        question_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        question_scroll.set_min_content_height(100)
-        self.full_question = style(Gtk.Label(), "ss-muted")
-        self.full_question.set_xalign(0)
-        self.full_question.set_line_wrap(True)
-        self.full_question.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        self.full_question.set_selectable(True)
-        self.full_question.set_max_width_chars(60)
-        self.full_question.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
-        self.full_question.connect("button-press-event", self._on_selectable_press)
-        question_scroll.add(self.full_question)
-        self.question_revealer.add(question_scroll)
-        body.pack_start(self.question_revealer, False, False, 0)
 
         answer_meta = Gtk.Box(spacing=8)
-        self.answer_label = style(Gtk.Label(label="ANSWER"), "ss-eyebrow")
+        self.answer_label = style(Gtk.Label(label="CONVERSATION"), "ss-eyebrow")
         self.answer_label.set_ellipsize(Pango.EllipsizeMode.END)
         self.answer_label.set_max_width_chars(28)
         answer_meta.pack_start(self.answer_label, False, False, 0)
@@ -624,6 +594,7 @@ class FloatingOverlay:
         self.answer_scroll.set_vexpand(True)
         self.answer = style(Gtk.TextView(), "ss-answer")
         self.answer.set_editable(False)
+        self.answer.get_accessible().set_name("Question and answer conversation")
         self.answer.set_cursor_visible(False)
         self.answer.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
         self.answer.set_pixels_below_lines(5)
@@ -636,7 +607,7 @@ class FloatingOverlay:
         empty = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         empty.set_valign(Gtk.Align.CENTER)
         self.empty_title = Gtk.Label(label="A little space to think.")
-        self.empty_detail = style(Gtk.Label(label="Start reading your screen or listening to audio.\nYour answer will appear here."), "ss-muted")
+        self.empty_detail = style(Gtk.Label(label="Ask a practice question.\nYour conversation will appear here."), "ss-muted")
         self.empty_detail.set_line_wrap(True)
         self.empty_detail.set_max_width_chars(50)
         self.empty_detail.set_justify(Gtk.Justification.CENTER)
@@ -662,14 +633,6 @@ class FloatingOverlay:
         self.history_stack.set_vhomogeneous(True)
         history_switcher = Gtk.StackSwitcher(stack=self.history_stack)
         history_body.pack_start(history_switcher, False, False, 0)
-        history_scroll = Gtk.ScrolledWindow()
-        history_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        history_scroll.set_min_content_height(130)
-        self.history_list = Gtk.ListBox()
-        self.history_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
-        self.history_list.connect("row-activated", lambda _list, row: self.pin_question(row.request_id))
-        history_scroll.add(self.history_list)
-        self.history_stack.add_titled(history_scroll, "questions", "Questions")
         transcript_scroll = Gtk.ScrolledWindow()
         transcript_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         transcript_scroll.set_min_content_height(130)
@@ -690,7 +653,7 @@ class FloatingOverlay:
         screen_scroll.add(self.screen_view)
         self.history_stack.add_titled(screen_scroll, "screen", "Screen")
         history_body.pack_start(self.history_stack, True, True, 0)
-        history_hint = style(Gtk.Label(label="Select to pin · Recent 24 questions · This session only"), "ss-muted")
+        history_hint = style(Gtk.Label(label="Source previews · This session only"), "ss-muted")
         history_hint.set_ellipsize(Pango.EllipsizeMode.END)
         history_body.pack_start(history_hint, False, False, 0)
         self.history_revealer.add(history_body)
@@ -729,7 +692,7 @@ class FloatingOverlay:
 
         self.controls = style(Gtk.Box(spacing=6), "ss-footer")
         layout.pack_start(self.controls, False, False, 0)
-        self.history_button = style(Gtk.ToggleButton(label="Questions  0"), "ss-quiet")
+        self.history_button = style(Gtk.ToggleButton(label="Sources"), "ss-quiet")
         self.history_button.connect("toggled", lambda button: self.history_revealer.set_reveal_child(button.get_active()))
         self.controls.pack_start(self.history_button, False, False, 0)
         self.latest_button = style(Gtk.Button(label="Follow latest"), "ss-quiet")
@@ -781,7 +744,6 @@ class FloatingOverlay:
         # whenever geometry or reveal state changes.
         self.window.connect("map", lambda *_: self._schedule_input_shape())
         self.window.connect("size-allocate", lambda *_: self._schedule_input_shape())
-        self.question_button.connect("size-allocate", lambda *_: self._schedule_input_shape())
         self.history_revealer.connect("notify::reveal-child", lambda *_: self._schedule_input_shape())
 
         # GTK3 on Wayland derives ``xdg_toplevel.app_id`` from
@@ -806,10 +768,11 @@ class FloatingOverlay:
 
     def _show_progress(self):
         paused = self._frozen_display is not None
-        self.answer_label.set_text("Display paused" if paused else self._model.state.progress_text())
+        self.answer_label.set_text("Conversation")
         self.answer_label.set_tooltip_text(self._model.state.diagnostic_text())
         flow = self._model.state.flow_text()
-        self.flow_label.set_text(("Display paused · provider may continue · " if paused else "") + flow)
+        self.flow_label.set_text(("Display paused · provider may continue · " if paused else "")
+                                 + self._model.state.flow_text(include_content=False))
         self.flow_label.set_tooltip_text(flow)
 
     def _show_activity(self, *_args):
@@ -1057,17 +1020,15 @@ class FloatingOverlay:
     def _input_widget_list(self):
         """Widgets that must keep accepting input during pass-through.
 
-        The toolbar holds the session controls, but Close lives in the command
-        row beside it, and Pin and the resize grip sit outside both, so each is
-        listed explicitly. The revealed history panel is included as a whole.
+        The existing reading surface includes every conversation pin. Close and
+        the resize grip retain their own controls. The revealed source panel
+        is included as a whole.
         """
         widgets = [
             getattr(self, "toolbar", None),
-            getattr(self, "question_button", None),
             getattr(self, "prompt_row", None),
             getattr(self, "controls", None),
             getattr(self, "hide_button", None),
-            getattr(self, "pin_button", None),
             getattr(self, "resize_handle", None),
             getattr(self, "activity_button", None),
             # The answer is a reading surface, never a pass-through background.
@@ -1169,6 +1130,7 @@ class FloatingOverlay:
             + ("#socket-stream-answer-panel button { background: #e6edf7; color: #202735; border-color: #b7c3d3; }\n"
                "#socket-stream-answer-panel button label { color: #202735; }\n"
                "#socket-stream-answer-panel button.ss-question-bubble { background: #e2ecfc; }\n"
+               "#socket-stream-answer-panel button.ss-pin:checked { background: #d2e3fc; border-color: #376fc1; }\n"
                "#socket-stream-answer-panel button.ss-primary { background: #376fc1; }\n"
                "#socket-stream-answer-panel button.ss-primary label { color: #ffffff; }\n" if light else "")
             + f"#socket-stream-answer-panel button:disabled, #socket-stream-answer-panel button.ss-primary:disabled {{ background-image: none; background-color: {'#eef1f6' if light else '#20252c'}; border-color: {'#d5deea' if light else '#303740'}; }}\n"
@@ -1198,7 +1160,7 @@ class FloatingOverlay:
             context.add_class("ss-reduced-motion")
             self._cancel_fade()
             self.spinner.stop()
-        for widget in (self.question_revealer, self.history_revealer, self.answer_stack, self.history_stack):
+        for widget in (self.history_revealer, self.answer_stack, self.history_stack):
             widget.set_transition_duration(duration)
         self._motion_enabled = duration > 0
         self._update_code_size()
@@ -1206,6 +1168,8 @@ class FloatingOverlay:
     def _create_answer_tags(self):
         buffer = self.answer.get_buffer()
         buffer.create_tag("body")
+        buffer.create_tag("turn_question", weight=self._Pango.Weight.BOLD, scale=1.04,
+                          pixels_above_lines=7, pixels_below_lines=9)
         buffer.create_tag("strong", weight=self._Pango.Weight.BOLD, foreground="#f5f7fa")
         buffer.create_tag("emphasis", style=self._Pango.Style.ITALIC)
         buffer.create_tag("heading", weight=self._Pango.Weight.BOLD, scale=1.08,
@@ -1618,11 +1582,6 @@ class FloatingOverlay:
 
     # ---- content --------------------------------------------------------
 
-    def set_question(self, text):
-        text = (text or "").strip()[:12000]
-        self.question.set_text(question_title(text) or "Ready for your next question")
-        self.full_question.set_text(text)
-
     def set_answer(self, text):
         text = (text or "")[:ANSWER_LIMIT]
         if self._raw_answer == text:
@@ -1639,39 +1598,109 @@ class FloatingOverlay:
         return answer_parts(self._raw_answer)[1]
 
     def _schedule_render(self):
-        # Coalesce fast token streams; only the changed run tail touches GTK.
+        # Coalesce fast token streams; only the changed conversation tail touches GTK.
         if self._render_timeout is None:
             self._render_timeout = self._GLib.timeout_add(80, self._flush_answer)
 
+    def _conversation_runs(self):
+        history = self._model.state.history()
+        selected = self._display_request[1] if self._display_request else ""
+        retained = {item["request_id"] for item in history}
+        for rid in set(self._conversation_cache) - retained:
+            del self._conversation_cache[rid]
+        runs = []
+        for item in history:
+            rid = item["request_id"]
+            raw = self._raw_answer if rid == selected else item["answer"]
+            key = (item["question_display"], item["question"], item["status"], raw)
+            cached = self._conversation_cache.get(rid)
+            if cached is None or cached[0] != key:
+                cached = (key, conversation_turn_runs(item, raw))
+                self._conversation_cache[rid] = cached
+            runs.extend(cached[1])
+        return runs
+
+    def _turn_pin(self, button, request_id):
+        if self._syncing_pin:
+            return
+        view = self._model.state.display_snapshot()
+        if button.get_active():
+            self.pin_question(request_id)
+        elif view["pinned"] and view["request_id"] == request_id:
+            self.follow_latest()
+
+    def _insert_turn_pin(self, buffer, request_id):
+        anchor = buffer.create_child_anchor(buffer.get_end_iter())
+        button = style(self._Gtk.ToggleButton(label="📌"), "ss-pin")
+        button.set_relief(self._Gtk.ReliefStyle.NONE)
+        button.get_accessible().set_name("Pin question for review")
+        button.set_tooltip_text("Pin this question for review")
+        button.connect("toggled", self._turn_pin, request_id)
+        self.answer.add_child_at_anchor(button, anchor)
+        self._pin_buttons[request_id] = button
+        self._pin_anchors[request_id] = anchor
+        button.show_all()
+
+    def _sync_turn_pins(self):
+        view = self._model.state.display_snapshot()
+        selected = view["request_id"]
+        self._syncing_pin = True
+        try:
+            for rid, button in self._pin_buttons.items():
+                pinned = view["pinned"] and rid == selected
+                button.set_active(pinned)
+                description = "Unpin question" if pinned else "Pin question for review"
+                button.set_tooltip_text(description)
+                button.get_accessible().set_name(description)
+            # Compatibility for callers which refer to the selected pin.
+            self.pin_button = self._pin_buttons.get(selected)
+        finally:
+            self._syncing_pin = False
+
     def _flush_answer(self):
         self._render_timeout = None
-        content = self.answer_text()
-        runs = markdown_runs(content)
+        if getattr(self, "_destroyed", False):
+            return False
+        runs = self._conversation_runs()
         adjustment = self.answer_scroll.get_vadjustment()
         scroll_value = adjustment.get_value()
-        at_bottom = adjustment.get_value() + adjustment.get_page_size() >= adjustment.get_upper() - 36
+        at_bottom = scroll_value + adjustment.get_page_size() >= adjustment.get_upper() - 36
         previous = self._rendered_runs
         common = 0
         while common < min(len(previous), len(runs)) and previous[common] == runs[common]:
             common += 1
         if common < len(previous) or common < len(runs):
             buffer = self.answer.get_buffer()
-            offset = sum(len(text) for text, _tag in previous[:common])
+            # A GtkTextChildAnchor occupies exactly one buffer character.
+            offset = sum(1 if tag == "pin" else len(text) for text, tag in previous[:common])
+            for rid, tag in previous[common:]:
+                if tag == "pin":
+                    self._pin_buttons.pop(rid, None)
+                    self._pin_anchors.pop(rid, None)
             buffer.delete(buffer.get_iter_at_offset(offset), buffer.get_end_iter())
             for text, tag in runs[common:]:
-                buffer.insert_with_tags_by_name(buffer.get_end_iter(), text, tag)
+                if tag == "pin":
+                    self._insert_turn_pin(buffer, text)
+                else:
+                    buffer.insert_with_tags_by_name(buffer.get_end_iter(), text, tag)
             self._rendered_runs = runs
-        self.answer_stack.set_visible_child_name("answer" if content.strip() else "empty")
-        self.copy_button.set_sensitive(bool(content.strip()))
+        self.answer_stack.set_visible_child_name("answer" if runs else "empty")
+        self._sync_turn_pins()
+        self.copy_button.set_sensitive(bool(self.answer_text().strip()))
         key = self._display_request
-        top = getattr(self, "_scroll_top", False)
-        self._scroll_top = False
+        jump = self._scroll_to_request
+        self._scroll_to_request = None
+        if jump is None and at_bottom and not self._model.state.display_snapshot()["pinned"]:
+            jump = self._new_turn
+        self._new_turn = None
 
         def restore_scroll():
             if not getattr(self, "_destroyed", False) and self._display_request == key:
-                if top:
-                    adjustment.set_value(0)
-                elif at_bottom:
+                anchor = self._pin_anchors.get(jump)
+                if anchor is not None and not anchor.get_deleted():
+                    iterator = self.answer.get_buffer().get_iter_at_child_anchor(anchor)
+                    self.answer.scroll_to_iter(iterator, 0.03, True, 0, 0)
+                elif at_bottom and not self._model.state.display_snapshot()["pinned"]:
                     adjustment.set_value(max(0, adjustment.get_upper() - adjustment.get_page_size()))
                 else:
                     adjustment.set_value(min(scroll_value, max(0, adjustment.get_upper() - adjustment.get_page_size())))
@@ -1687,7 +1716,7 @@ class FloatingOverlay:
         self.render_state()
 
     def render_state(self, provider=None):
-        """Render a selected pair, keeping session activity and transcript separate."""
+        """Render the bounded conversation; selection only changes review/copy."""
         if provider is not None:
             self._provider = provider
         live = self._model.state.display_snapshot()
@@ -1702,18 +1731,24 @@ class FloatingOverlay:
             engine["status"] == "thinking" and engine["request_id"] != self._skip_request_id
             and (self._on_next_question is not None or self._child is not None)))
         key = (state["session_id"], state["request_id"])
+        if state["session_id"] != self._render_session:
+            self._render_session = state["session_id"]
+            self._conversation_cache.clear()
+            self._scroll_to_request = None
+            self._new_turn = None
+            self.answer.get_buffer().set_text("")
+            self._rendered_runs = []
+            self._pin_buttons.clear()
+            self._pin_anchors.clear()
+            self.pin_button = None
         if key != self._display_request:
             self._display_request = key
-            self._scroll_top = True
-            self.question_revealer.set_reveal_child(False)
-            self._raw_answer = ""
-            self._rendered_runs = []
-            self.answer.get_buffer().set_text("")
-            self.answer_stack.set_visible_child_name("empty")
-        question = state["question_display"] or state["question"]
-        self.set_question(question)
-        self.question.set_text(question_title(question, state["answer"]) or "Ready for your next question")
-        self.set_answer(state["answer"])
+            if not state["pinned"] and state["request_id"]:
+                self._new_turn = state["request_id"]
+        self._raw_answer = state["answer"]
+        # Source/history changes may occur without any change to the selected
+        # answer, especially while an older question is pinned.
+        self._schedule_render()
         sources = {"screen": "Screen", "accessibility": "Accessibility", "ocr": "Local OCR",
                    "microphone": "Microphone", "playback": "System audio", "file": "Imported",
                    "manual": "Typed question"}
@@ -1735,13 +1770,8 @@ class FloatingOverlay:
             self.spinner.start()
         else:
             self.spinner.stop()
-        self.answer_label.set_text("PINNED ANSWER" if state["pinned"] else "ANSWER")
         self._show_progress()
-        self._syncing_pin = True
-        self.pin_button.set_active(state["pinned"])
-        self.pin_button.set_label("Pinned" if state["pinned"] else "Pin question")
-        self.pin_button.set_sensitive(bool(state["request_id"]))
-        self._syncing_pin = False
+        self._sync_turn_pins()
         self.latest_button.set_visible(state["pinned"])
         count = state["newer_count"]
         self.latest_button.set_label(f"{count} new · Latest" if count else "Follow latest")
@@ -1749,7 +1779,7 @@ class FloatingOverlay:
         if not notice and state["live_error"]:
             notice = "Live session: " + state["live_error"]
         if not notice and state["status"] == "interrupted":
-            notice = "This answer was interrupted. Newer answers are in Questions."
+            notice = "This answer was interrupted. Newer answers are below in the conversation."
         self.notice.set_text(notice)
         self.notice.set_visible(bool(notice))
         if state["error"]:
@@ -1758,11 +1788,11 @@ class FloatingOverlay:
         elif state["request_id"]:
             title = "Thinking through your question…" if state["status"] == "thinking" else "No answer text yet."
             self.empty_title.set_text(title)
-            self.empty_detail.set_text("You can pin this question while its answer arrives." if busy
+            self.empty_detail.set_text("The conversation updates as the answer arrives." if busy
                                        else "Start or resume a session to continue.")
         else:
             self.empty_title.set_text("A little space to think.")
-            self.empty_detail.set_text("Start reading your screen or listening to audio.\nYour answer will appear here.")
+            self.empty_detail.set_text("Ask a practice question.\nYour conversation will appear here.")
         transcript = self._model.snapshot()["transcript"]
         if transcript != getattr(self, "_transcript_text", None):
             self._transcript_text = transcript
@@ -1772,40 +1802,11 @@ class FloatingOverlay:
             self._screen_text = screen
             self.screen_view.get_buffer().set_text(
                 screen or "What the app reads from your screen appears here.")
-        self._render_history(state)
         self.copy_button.set_sensitive(bool(self.answer_text().strip()))
 
-    def _render_history(self, view):
-        history = self._model.state.history()
-        signature = (view["request_id"], view["pinned"], tuple(
-            (item["request_id"], item["question_display"], item["status"]) for item in history))
-        self.history_button.set_label(f"Questions  {len(history)}")
-        if signature == self._history_signature:
-            return
-        self._history_signature = signature
-        for row in self.history_list.get_children():
-            self.history_list.remove(row)
-            row.destroy()
-        for item in reversed(history):
-            row = self._Gtk.ListBoxRow()
-            row.request_id = item["request_id"]
-            content = self._Gtk.Box(spacing=10)
-            title = self._Gtk.Label(label=question_title(item["question_display"], limit=120))
-            title.set_xalign(0)
-            title.set_ellipsize(self._Pango.EllipsizeMode.END)
-            title.set_max_width_chars(62)
-            content.pack_start(title, True, True, 0)
-            label = "Pinned" if view["pinned"] and row.request_id == view["request_id"] else {
-                "thinking": "Answering", "ready": "Answered", "interrupted": "Partial",
-                "paused": "Paused", "error": "Error"}.get(item["status"], "")
-            content.pack_end(style(self._Gtk.Label(label=label), "ss-muted"), False, False, 0)
-            row.add(content)
-            self.history_list.add(row)
-            if row.request_id == view["request_id"]:
-                self.history_list.select_row(row)
-        self.history_list.show_all()
-
     def _selection_changed(self):
+        self._frozen_display = None
+        self._scroll_to_request = self._model.state.display_snapshot()["request_id"]
         self.render_state()
         if self._on_selection_changed is not None:
             self._on_selection_changed()
@@ -1825,10 +1826,6 @@ class FloatingOverlay:
     def step_question(self, direction):
         if self._model.state.step_question(direction):
             self._selection_changed()
-
-    def _on_pin(self, _button):
-        if not self._syncing_pin:
-            self.toggle_pin()
 
     def set_status(self, text):
         self.status.set_text(text or "")
@@ -1911,7 +1908,6 @@ class FloatingOverlay:
         self.body.set_border_width(12 if self.compact else 18)
         if self.compact:
             self.history_button.set_active(False)
-            self.question_revealer.set_reveal_child(False)
         self.window.resize(*(COMPACT_PANEL_SIZE if self.compact else PANEL_SIZE))
 
     def _on_delete(self, *_args):

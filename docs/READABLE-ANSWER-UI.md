@@ -5,11 +5,18 @@
 The Linux control window is a light workspace with five pages: **Session**,
 **Capture sources**, **Appearance**, **Shortcuts**, and **Tools & diagnostics**.
 The floating window pairs a dark command capsule with a separate translucent
-answer card. The blue, right-aligned question stays above its answer.
+answer card. The reading area is a single chronological conversation. Each
+question appears once, directly above its formatted answer, with an accessible
+inline pin control. The former separate question disclosure and duplicate
+Questions list are removed from the panel. Source previews remain available
+under Sources.
 
-- **Pin question** holds that Q&A pair as newer speech/questions arrive. Incoming
-  tokens still belong to the active request. **N new · Latest** returns to the
-  current pair; history rows and previous/next shortcuts select retained pairs.
+- Click the pin beside any question to select that retained pair for review
+  and copying. New turns remain in the same conversation, and incoming tokens
+  still belong to the active request. Only one review selection is pinned at
+  a time. **N new · Latest** returns to the latest pair; previous/next review
+  actions continue to work. This is presentation state, not model context.
+  The compact activity line reports status without repeating prompt content.
 - Up to 24 pairs stay in memory, preserving a pinned pair during eviction.
   Restarting capture creates a fresh session/history. Stop retains the visible
   answer and its completion/partial status while stopping the live session.
@@ -178,3 +185,14 @@ from automated received-share-pixel evidence, which remains incomplete.
   Cursor-only saves intentionally preserve existing appearance values without
   numerically normalizing unrelated fields. Packaging and the bounded restoration
   of the temporary GDM auto-login setting received separate read-only review.
+
+
+## Visible conversation regression — 2026-11-29
+
+The HP's native GNOME Wayland session passed
+`tests/gtk_conversation_checks.py` with two generated-event tests. Capture,
+concealment and provider requests are disabled for this check. It verifies
+chronological rendering, a single question per turn, individual pin controls,
+stream updates, copy selection, history reset, and long-answer scroll
+retention. The generated widget image was visually reviewed. No real desktop
+screen contents were captured. The 24-pair history bound is unchanged.

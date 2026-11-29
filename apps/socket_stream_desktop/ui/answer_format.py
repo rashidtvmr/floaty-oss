@@ -173,7 +173,37 @@ def markdown_runs(text):
 
 
 def question_title(question, answer="", limit=220):
-    """A short heading; the full recognized question remains in the disclosure."""
+    """A bounded, readable heading, preferring the model question summary."""
     summarized, _ = answer_parts(answer)
     text = " ".join((summarized or question or "").split())
     return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+
+def conversation_turn_runs(item, answer_override=None):
+    """Render one immutable request as a question, inline pin anchor and answer.
+
+    The special "pin" run carries a request ID, not displayable answer text.
+    Keep the request identity independent of model-generated summaries.
+    """
+    request_id = item["request_id"]
+    raw = item["answer"] if answer_override is None else answer_override
+    _, content = answer_parts(raw)
+    question = item.get("question_display") or item.get("question") or ""
+    # Wait for the answer envelope to finish its question heading before
+    # replacing the original question; a partial summary is not a new turn.
+    title = question_title(question, raw if content.strip() else "", limit=12000)
+    runs = [(request_id, "pin"), ("  " + (title or "Question") + "\n", "turn_question")]
+    if content.strip():
+        runs.extend(markdown_runs(content))
+    else:
+        status = item.get("status")
+        message = {
+            "thinking": "Waiting for answer…",
+            "interrupted": "Answer interrupted.",
+            "paused": "Answer paused.",
+            "error": "Answer unavailable.",
+        }.get(status, "No answer text.")
+        runs.append((message, "muted"))
+    runs.append(("\n\n", "body"))
+    return runs

@@ -294,7 +294,7 @@ class SourceContract(unittest.TestCase):
             ("self.prompt_entry", "focus-out-event"),
             ("self.window", "notify::is-active"),
             ("self.answer", "button-press-event"),
-            ("self.full_question", "button-press-event"),
+            # Questions and answers now share the single selectable TextView.
         ):
             self.assertIn(expected, pairs)
 
