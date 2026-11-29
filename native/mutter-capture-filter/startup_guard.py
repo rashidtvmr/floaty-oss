@@ -688,7 +688,8 @@ def _alive(record: dict, root: Path, proc: Proc) -> bool:
     if proc.starttime(record["pid"]) != record["starttime"]:
         return False
     if record["phase"] == "ready":
-        return proc.executable(record["pid"]) == _file_identity(root / "gnome-shell")
+        expected = _file_identity(root / "gnome-shell")
+        return expected is not None and proc.executable(record["pid"]) == expected
     return True
 
 
@@ -782,14 +783,22 @@ def ready(state: Path, runtime: Path, mode: str, *, environ=None,
             raise GuardError(PROCESS_FOREIGN)
         if proc.starttime(main_pid) != current["starttime"]:
             raise GuardError(PROCESS_UNKNOWN)
-        if proc.executable(main_pid) != _file_identity(root / "gnome-shell"):
+        executable = _file_identity(root / "gnome-shell")
+        if executable is None or proc.executable(main_pid) != executable:
             raise GuardError(NOT_CUSTOM_SHELL)
         exported = proc.environment(main_pid)
         if exported.get("SOCKET_STREAM_CAPTURE_EXCLUDE") != "1":
             raise GuardError(EXCLUSION_MISSING)
-        if exported.get("INVOCATION_ID", invocation) != invocation:
+        if exported.get("INVOCATION_ID") != invocation:
             raise GuardError(INVOCATION_MISMATCH)
         _mapped_libraries(root, main_pid, proc)
+        if proc.boot() != current["boot_id"]:
+            raise GuardError(BOOT_CHANGED)
+        if proc.starttime(main_pid) != current["starttime"]:
+            raise GuardError(PROCESS_UNKNOWN)
+        if (proc.executable(main_pid) != executable
+                or _file_identity(root / "gnome-shell") != executable):
+            raise GuardError(NOT_CUSTOM_SHELL)
         record = _base(
             root, mode, "ready", invocation_id=invocation, boot_id=current["boot_id"],
             pid=main_pid, starttime=current["starttime"])

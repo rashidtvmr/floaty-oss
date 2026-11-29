@@ -99,6 +99,98 @@ class ExclusionPlan:
         }
 
 
+@dataclass(frozen=True)
+class CaptureProtection:
+    """Fresh mechanism evidence and recovery, separate from received-video proof."""
+
+    state: str
+    label: str
+    recovery_action: str
+    mechanism_active: bool = False
+    verified: bool = False
+
+    def as_dict(self) -> dict:
+        return {
+            "state": self.state, "label": self.label,
+            "recovery_action": self.recovery_action,
+            "mechanism_active": self.mechanism_active, "verified": self.verified,
+        }
+
+
+def panel_identity_matches(*, wm_class=None, wayland_app_id=None) -> Optional[bool]:
+    """Compare observed window identity, never an intended GTK hint.
+
+    Mutter matches the class component of X11's (instance, class) pair.
+    Missing, malformed, or contradictory observations remain unknown.
+    """
+    observations = []
+    if wm_class is not None:
+        if (not isinstance(wm_class, (tuple, list)) or len(wm_class) != 2
+                or any(not isinstance(value, str) for value in wm_class)):
+            return None
+        observations.append(wm_class[1] == "socket_stream_overlay")
+    if wayland_app_id is not None:
+        if not isinstance(wayland_app_id, str):
+            return None
+        observations.append(wayland_app_id == "socket_stream_overlay")
+    if not observations or len(set(observations)) != 1:
+        return None
+    return observations[0]
+
+
+def capture_protection(status, *, checking=False, stale=False,
+                       identity_matches=None) -> CaptureProtection:
+    """Classify a backend observation; callers must expire cached observations."""
+    def value(name, default=None):
+        return status.get(name, default) if isinstance(status, Mapping) else getattr(status, name, default)
+
+    if checking or status is None:
+        return CaptureProtection("checking", "Checking capture protection…", "wait")
+    if stale:
+        return CaptureProtection("stale", "Capture protection needs a fresh check", "check")
+    backend = value("backend", "unknown")
+    supported = value("supported", False) is True
+    configured = value("configured", False) is True
+    if backend == "gnome" and value("runtime_state") == "unsupported":
+        return CaptureProtection("unavailable", "Whole-screen capture exclusion is unavailable", "share-window")
+    if backend == "gnome" and value("packages_compatible") is False:
+        return CaptureProtection("package_mismatch", "Capture runtime does not match installed packages", "rebuild-runtime")
+    current = (supported and value("runtime_active", False) is True if backend == "gnome"
+               else supported and configured and value("config_validated", False) is True)
+    if current:
+        if identity_matches is False:
+            return CaptureProtection("identity_mismatch", "Panel identity does not match capture exclusion", "restart-app")
+        if identity_matches is not True:
+            return CaptureProtection("identity_unknown", "Capture filter available · panel identity unconfirmed", "check-panel-identity")
+        verified = value("verified", False) is True
+        if backend == "gnome":
+            return CaptureProtection(
+                "active", "Capture filter active · share verified" if verified else "Capture filter active · received video unverified",
+                "setup" if value("fallback_latched", False) else "verify-share", True, verified)
+        return CaptureProtection(
+            "rule_configured", "Capture rule configured · share verified" if verified else "Capture rule configured · received video unverified",
+            "verify-share", True, verified)
+    if backend == "gnome":
+        if value("deployed", False) is not True:
+            if not value("runtime_state", ""):
+                return CaptureProtection("unknown", "Capture protection could not be checked", "check")
+            return CaptureProtection("runtime_missing", "Matching capture runtime is unavailable", "install-runtime")
+        if value("fallback_latched", False):
+            if value("startup_guard") == "pending" and not value("can_install", False):
+                return CaptureProtection("guard_pending", "Capture runtime readiness is unconfirmed", "check")
+            return CaptureProtection("rearm_required", "Capture startup protection needs to be rearmed", "setup")
+        if value("restart_required", False):
+            return CaptureProtection("login_required", "Capture runtime needs a new GNOME login", "login")
+        if supported and not configured:
+            return CaptureProtection("setup_required", "Capture exclusion is not set up", "setup")
+        return CaptureProtection("unknown", "Capture protection is unconfirmed", "check")
+    if supported and not configured:
+        return CaptureProtection("setup_required", "Capture exclusion is not set up", "setup")
+    if supported and configured:
+        return CaptureProtection("unknown", "Capture rule has not been validated", "check")
+    return CaptureProtection("unavailable", "Whole-screen capture exclusion is unavailable", "share-window")
+
+
 def _compositor(desktop: str, session_type: str) -> str:
     name = desktop.lower()
     for token, compositor in (
@@ -431,14 +523,15 @@ def capability_report(
     }
 
 
-def should_hide(plan: Optional[ExclusionPlan], share_active: bool, user_hidden: bool) -> bool:
-    """Return whether the user explicitly hid the panel.
-
-    ``plan`` and ``share_active`` remain in the signature for compatibility;
-    focus and screen-share state never alter panel visibility.
-    """
-    del plan, share_active
-    return bool(user_hidden)
+def should_hide(plan: Optional[ExclusionPlan], share_active: Optional[bool], user_hidden: bool,
+                *, hide_when_unprotected=False, protection_active=False, share_checked=True) -> bool:
+    """Preserve local visibility unless explicitly hidden or the fallback is enabled."""
+    del plan
+    if user_hidden:
+        return True
+    if not hide_when_unprotected or protection_active:
+        return False
+    return not (share_checked and share_active is False)
 
 
 def manual_drag_position(
@@ -494,23 +587,41 @@ def _pipewire_screencast_active() -> Optional[bool]:
         nodes = json.loads(result.stdout)
     except (ValueError, TypeError):
         return None
+    return _pipewire_share_state(nodes)
+
+
+def _pipewire_share_state(nodes) -> Optional[bool]:
+    """Inspect video-role metadata; ambiguous inventory cannot establish idle.
+
+    This is a heuristic inventory, not a universal detector for every recorder.
+    Generic camera capture names must not be confused with screen capture.
+    """
     if not isinstance(nodes, list):
         return None
+    ambiguous = False
     for node in nodes:
         if not isinstance(node, dict):
+            ambiguous = True
             continue
         info = node.get("info") if isinstance(node.get("info"), dict) else {}
         props = info.get("props") if isinstance(info.get("props"), dict) else {}
         media_class = str(props.get("media.class", ""))
-        if media_class != "Stream/Output/Video":
+        if (media_class not in ("Video/Source", "Stream/Output/Video", "Stream/Input/Video")
+                and str(props.get("media.type", "")).lower() != "video"):
             continue
+        role = str(props.get("media.role", "")).lower()
+        if role == "screen":
+            return True
         haystack = " ".join(
             str(props.get(key, "")).lower()
             for key in ("node.name", "node.description", "application.name", "media.name")
         )
-        if any(token in haystack for token in ("screencast", "screen-cast", "screen cast", "capture")):
+        if any(token in haystack for token in (
+                "screencast", "screen-cast", "screen cast", "screenshare", "screen share")):
             return True
-    return False
+        if role != "camera":
+            ambiguous = True
+    return None if ambiguous else False
 
 
 def default_probe() -> bool:
@@ -525,30 +636,34 @@ def default_probe() -> bool:
         return forced
     detected = _pipewire_screencast_active()
     if detected is None:
-        raise ProbeUnavailable("install PipeWire (pw-dump) to detect screen shares")
+        raise ProbeUnavailable("screen-share state could not be determined from PipeWire")
     return detected
 
 
 class ScreenShareWatcher:
     """Polls a probe and remembers the last result for the UI."""
 
-    def __init__(self, probe: Optional[Callable[[], bool]] = None, interval: float = 2.0):
+    def __init__(self, probe: Optional[Callable[[], Optional[bool]]] = None, interval: float = 2.0):
         self._probe = probe if probe is not None else default_probe
         self.interval = float(interval)
-        self._active = False
+        self._active = None
         self._checked = False
         self._detail = "not polled yet"
 
-    def poll(self) -> bool:
+    def poll(self) -> Optional[bool]:
         try:
-            self._active = bool(self._probe())
+            observed = self._probe()
+            if type(observed) is not bool:
+                raise ProbeUnavailable("screen-share state is unknown")
+            self._active = observed
             self._checked = True
             self._detail = "screencast detected" if self._active else "no screencast detected"
         except Exception as exc:  # noqa: BLE001 - a probe failure must never crash the UI
-            self._active = False
+            self._active = None
             self._checked = False
             self._detail = f"probe unavailable: {type(exc).__name__}"
         return self._active
 
     def status(self) -> dict:
-        return {"active": self._active, "checked": self._checked, "detail": self._detail}
+        return {"active": self._active, "checked": self._checked, "detail": self._detail,
+                "state": "unknown" if not self._checked else ("active" if self._active else "idle")}

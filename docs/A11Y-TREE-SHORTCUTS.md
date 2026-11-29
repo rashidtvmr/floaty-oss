@@ -334,10 +334,11 @@ tool exists.
 The shared Rust/Python contract has nineteen actions; macOS Swift implements
 the original twelve. The seven Q&A/scroll actions and arrow-key bindings are Linux-only.
 
-`hide_overlay` is the "hide the app from screen" action. In the Linux GTK shell,
-the shortcut is intentionally show-only/reminder behavior: closing requires
-clicking the panel's Close control.
-Focus and screen-share state never automatically hide or restore it.
+`hide_overlay` hides the Linux answer panel without stopping the session;
+`toggle_overlay` hides or shows it. Both use the same explicit visibility actions
+as the panel controls. Automatic visibility during sharing follows the separate
+capture-protection preference. `refresh_question` invokes the Capture flow:
+authorized live read, or the existing chooser and consent when stopped.
 
 ### 3.2 Rust contract — `crates/socket_stream_core/src/shortcuts.rs` (new)
 
@@ -430,9 +431,13 @@ Default bindings (also written to a fresh config file):
 - `linux-gtk.py`: register nineteen GTK accelerators (`Gtk.AccelGroup`) on the
   control window and answer panel and provide a Shortcuts page with recording, validation,
   enable/disable, Save and Reset. Save applies immediately; Reset edits the form
-  until saved. `open_settings` opens Appearance. `hide_overlay` retains its
-  reminder-only behavior; the panel's Close control calls `hide()` explicitly.
-  Global registration needs the desktop's own tool; the app installs no grab.
+  until saved. `open_settings` opens Appearance. `hide_overlay` and
+  `toggle_overlay` perform real panel visibility actions.
+- `platform_shortcuts.py`: explicit GlobalShortcuts portal registration on an
+  owned asynchronous Gio connection, with host identity, desktop approval,
+  actual-bound-subset dispatch and revocation. The Shortcuts page provides
+  Enable/reconnect, configuration and Disconnect. Local accelerators remain the
+  fallback. See [SHORTCUTS.md](SHORTCUTS.md) for permission and verification scope.
 - `mac-app.swift`: register `NSMenu` key equivalents for its twelve actions plus
   a `NSEvent.addGlobalMonitorForEvents` path and a Shortcuts menu.
 - Every shortcut is also reachable from the UI without a keyboard, and every shortcut is listed

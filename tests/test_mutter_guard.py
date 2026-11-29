@@ -561,14 +561,85 @@ class FailureProtocolTests(GuardFixture):
             "SOCKET_STREAM_CAPTURE_EXCLUDE": "1", "INVOCATION_ID": OTHER_INVOCATION})
         self.assertRefused(guard.INVOCATION_MISMATCH, self.ready)
 
+    def test_missing_main_invocation_cannot_borrow_the_helpers_identity(self):
+        self.arm()
+        self.consume()
+        self.start_process(environ={"SOCKET_STREAM_CAPTURE_EXCLUDE": "1"})
+        before = self.stored_bytes()
+        self.assertRefused(guard.INVOCATION_MISMATCH, self.ready)
+        self.assertEqual(self.stored_bytes(), before)
+
+    def test_two_missing_executable_identities_cannot_be_ready(self):
+        self.arm()
+        self.consume()
+        before = self.stored_bytes()
+        self.shell.unlink()
+        self.assertRefused(guard.NOT_CUSTOM_SHELL, self.ready)
+        self.assertEqual(self.stored_bytes(), before)
+
+    def test_ready_identity_with_a_missing_executable_is_not_live(self):
+        self.arm()
+        self.consume()
+        self.ready()
+        self.shell.unlink()
+        self.assertFalse(guard._alive(self.stored(), self.root, self.proc))
+
+    def test_reused_pid_while_reading_mappings_cannot_commit_readiness(self):
+        self.arm()
+        self.consume()
+        before = self.stored_bytes()
+        mappings = self.proc.mappings
+
+        def replaced(pid):
+            observed = mappings(pid)
+            self.start_process(starttime=OTHER_START)
+            return observed
+
+        with patch.object(guard.Proc, "mappings", side_effect=replaced):
+            self.assertRefused(guard.PROCESS_UNKNOWN, self.ready)
+        self.assertEqual(self.stored_bytes(), before)
+
+    def test_same_pid_and_starttime_cannot_replace_its_executable_during_ready(self):
+        self.arm()
+        self.consume()
+        before = self.stored_bytes()
+        other = self.base / "other-executable"
+        other.write_bytes(b"different executable")
+        mappings = self.proc.mappings
+
+        def replaced(pid):
+            observed = mappings(pid)
+            self.start_process(exe=other)
+            return observed
+
+        with patch.object(guard.Proc, "mappings", side_effect=replaced):
+            self.assertRefused(guard.NOT_CUSTOM_SHELL, self.ready)
+        self.assertEqual(self.stored_bytes(), before)
+
+    def test_boot_change_during_mappings_cannot_commit_readiness(self):
+        self.arm()
+        self.consume()
+        before = self.stored_bytes()
+        mappings = self.proc.mappings
+
+        def replaced(pid):
+            observed = mappings(pid)
+            self.boot_file.write_text(OTHER_BOOT + "\n", encoding="ascii")
+            return observed
+
+        with patch.object(guard.Proc, "mappings", side_effect=replaced):
+            self.assertRefused(guard.BOOT_CHANGED, self.ready)
+        self.assertEqual(self.stored_bytes(), before)
+
     def test_main_environment_is_bounded_and_whitelisted(self):
         self.arm()
         self.consume()
         directory = self.proc_root / str(PID)
         (directory / "environ").write_bytes(
-            b"SECRET_TOKEN=leak\0SOCKET_STREAM_CAPTURE_EXCLUDE=1\0")
+            b"SECRET_TOKEN=leak\0SOCKET_STREAM_CAPTURE_EXCLUDE=1\0INVOCATION_ID="
+            + INVOCATION.encode("ascii") + b"\0")
         exported = self.proc.environment(PID)
-        self.assertEqual(exported, {"SOCKET_STREAM_CAPTURE_EXCLUDE": "1"})
+        self.assertEqual(exported, {"SOCKET_STREAM_CAPTURE_EXCLUDE": "1", "INVOCATION_ID": INVOCATION})
         self.assertEqual(self.ready()["phase"], "ready")
         # Oversized blocks are refused rather than partially parsed.
         (directory / "environ").write_bytes(

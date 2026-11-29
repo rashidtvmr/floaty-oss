@@ -286,6 +286,7 @@ class Watcher(unittest.TestCase):
         self.assertTrue(watcher.poll())
         self.assertEqual(watcher.status(), {
             "active": True, "checked": True, "detail": "screencast detected",
+            "state": "active",
         })
 
     def test_reports_clean_screen(self):
@@ -298,9 +299,11 @@ class Watcher(unittest.TestCase):
             raise guard.ProbeUnavailable("no pw-dump")
 
         watcher = guard.ScreenShareWatcher(probe=broken)
-        self.assertFalse(watcher.poll())
+        self.assertIsNone(watcher.poll())
         status = watcher.status()
         self.assertFalse(status["checked"])
+        self.assertIsNone(status["active"])
+        self.assertEqual(status["state"], "unknown")
         self.assertIn("probe unavailable", status["detail"])
 
     def test_env_override_forces_the_probe(self):

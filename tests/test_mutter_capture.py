@@ -169,11 +169,13 @@ def rewrite_manifest(root, **changes):
 
 
 def build_proc(base, *, pid=PID, uid=UID, unit=UNIT, environ=None, mapped=(),
-               deleted=(), write_environ=True, comm="gnome-shell"):
+               deleted=(), write_environ=True, comm="gnome-shell", starttime=12345):
     proc = Path(base) / "proc"
     directory = proc / str(pid)
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "comm").write_text(comm + "\n", encoding="utf-8")
+    fields = ["S"] + ["0"] * 18 + [str(starttime)] + ["0"] * 20
+    (directory / "stat").write_text(f"{pid} ({comm}) {' '.join(fields)}\n", encoding="ascii")
     (directory / "status").write_text(
         f"Name:\t{comm}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n", encoding="utf-8")
     (directory / "cgroup").write_text(
@@ -446,6 +448,62 @@ class Base(unittest.TestCase):
 # unit detection
 # --------------------------------------------------------------------------
 class UnitDetection(Base):
+    def test_unreadable_malformed_or_dead_process_identity_is_refused(self):
+        proc = self.proc()
+        stat = proc / str(PID) / "stat"
+        valid = stat.read_bytes()
+        cases = {
+            "missing": None,
+            "oversized": b"x" * (mc.MAX_PROC_STAT_BYTES + 1),
+            "no_delimiter": f"{PID} gnome-shell S 0".encode(),
+            "wrong_pid": valid.replace(str(PID).encode(), b"5150", 1),
+            "no_fields": f"{PID} (gnome-shell)".encode(),
+            "short_fields": f"{PID} (gnome-shell) S 0".encode(),
+            "bad_starttime": valid.replace(b"12345", b"invalid"),
+            "zero_starttime": valid.replace(b"12345", b"0"),
+            "zombie": valid.replace(b") S ", b") Z ", 1),
+            "dead": valid.replace(b") S ", b") X ", 1),
+        }
+        for name, payload in cases.items():
+            with self.subTest(case=name):
+                if payload is None:
+                    stat.unlink(missing_ok=True)
+                else:
+                    stat.write_bytes(payload)
+                runner = self.systemd()
+                shell = mc.detect_shell(runner=runner, which=which_all("gdbus", "systemctl"),
+                                        proc_root=proc, uid=UID, environ=self.environ())
+                self.assertFalse(shell.ok)
+                self.assertIn("process identity could not be read", shell.reason)
+                self.assertFalse(runner.called("show"))
+
+    def test_parentheses_in_process_names_do_not_shift_starttime(self):
+        proc = self.proc()
+        stat = proc / str(PID) / "stat"
+        stat.write_bytes(stat.read_bytes().replace(b"(gnome-shell)", b"(name with ) parentheses)"))
+        self.assertEqual(mc._proc_starttime(proc, PID), 12345)
+
+    def test_dbus_owner_from_another_login_session_is_not_protection_evidence(self):
+        proc = self.proc(environ={"XDG_SESSION_ID": "other-session", "SOCKET_STREAM_CAPTURE_EXCLUDE": "1"})
+        status = self.exclusion(proc_root=proc).status()
+        self.assertFalse(status.supported)
+        self.assertFalse(status.runtime_active)
+        self.assertIn("another login session", status.detail)
+
+    def test_process_replacement_during_service_probe_is_rejected(self):
+        proc, runner = self.proc(), self.systemd()
+
+        def replace_during_show(argv, *args):
+            result = runner(argv, *args)
+            if "show" in argv:
+                self.proc(starttime=67890)
+            return result
+
+        shell = mc.detect_shell(runner=replace_during_show, which=which_all("gdbus", "systemctl"),
+                                proc_root=proc, uid=UID, environ=self.environ())
+        self.assertFalse(shell.ok)
+        self.assertIn("changed during inspection", shell.reason)
+
     def test_the_ubuntu_instance_is_used_verbatim(self):
         shell = mc.detect_shell(
             runner=self.systemd(), which=which_all("gdbus", "systemctl"),
@@ -874,6 +932,31 @@ class NativeParity(Base):
 # live compositor evidence
 # --------------------------------------------------------------------------
 class LiveEvidence(Base):
+    def test_reused_pid_cannot_reuse_an_earlier_shell_observation(self):
+        runtime, proc = self.load(), self.proc()
+        shell = mc.detect_shell(runner=self.systemd(), which=which_all("gdbus", "systemctl"),
+                                proc_root=proc, uid=UID, environ=self.environ())
+        self.proc(starttime=67890)
+        state = mc.read_live_state(shell, runtime, proc)
+        self.assertEqual(state.state, "unknown")
+        self.assertFalse(state.active)
+
+    def test_replacement_while_reading_maps_cannot_claim_an_active_runtime(self):
+        runtime, proc = self.load(), self.proc()
+        shell = mc.detect_shell(runner=self.systemd(), which=which_all("gdbus", "systemctl"),
+                                proc_root=proc, uid=UID, environ=self.environ())
+        read_maps = mc._read_maps
+
+        def replacement(root, pid):
+            entries = read_maps(root, pid)
+            self.proc(starttime=67890)
+            return entries
+
+        with patch.object(mc, "_read_maps", side_effect=replacement):
+            state = mc.read_live_state(shell, runtime, proc)
+        self.assertEqual(state.state, "unknown")
+        self.assertFalse(state.active)
+
     def live(self, *, mapped=None, environ=None, deleted=()):
         runtime = self.load()
         proc = self.proc(
@@ -1031,6 +1114,9 @@ class Status(Base):
         status = exclusion.status()
         self.assertTrue(status.configured)
         self.assertTrue(status.runtime_active)
+        self.assertEqual(status.runtime_state, "active")
+        self.assertIs(status.packages_compatible, True)
+        self.assertEqual(status.as_dict()["runtime_state"], "active")
         self.assertFalse(status.restart_required)
         self.assertFalse(status.verified)
         self.assertNotIn("panel is filtered", status.guidance)

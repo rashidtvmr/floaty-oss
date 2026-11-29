@@ -380,14 +380,10 @@ pub fn platform_notes(platform: ShortcutPlatform) -> Vec<String> {
         })
         .collect();
     match platform {
-        ShortcutPlatform::X11 => notes.push(
-            "Out-of-focus global shortcuts need your desktop's own hotkey tool \
-             (sxhkd or xbindkeys); SocketStream installs nothing by itself."
-                .to_owned(),
-        ),
-        ShortcutPlatform::Wayland => notes.push(
-            "Out-of-focus global shortcuts need the org.freedesktop.portal.GlobalShortcuts \
-             portal; SocketStream installs nothing by itself."
+        ShortcutPlatform::X11 | ShortcutPlatform::Wayland => notes.push(
+            "In the Linux app, Enable desktop shortcuts requests GlobalShortcuts portal \
+             approval. Use the actual approved keys shown by the desktop; focused \
+             shortcuts remain available."
                 .to_owned(),
         ),
         ShortcutPlatform::MacOs => notes.push(
@@ -396,8 +392,8 @@ pub fn platform_notes(platform: ShortcutPlatform) -> Vec<String> {
                 .to_owned(),
         ),
         ShortcutPlatform::Unknown => notes.push(
-            "Session type not detected; shortcuts work only while the SocketStream window \
-             is focused."
+            "Session type not detected; shortcuts work while Floaty is focused. \
+             Enable desktop shortcuts checks portal support and requests approval."
                 .to_owned(),
         ),
     }
@@ -706,8 +702,10 @@ mod tests {
             assert!(notes.iter().all(|line| !line.trim().is_empty()));
         }
         let x11 = platform_notes(ShortcutPlatform::X11).join("\n");
-        assert!(x11.contains("sxhkd") || x11.contains("xbindkeys"));
+        assert!(x11.contains("Enable desktop shortcuts"));
+        assert!(x11.contains("approval"));
         let wayland = platform_notes(ShortcutPlatform::Wayland).join("\n");
         assert!(wayland.contains("GlobalShortcuts"));
+        assert!(wayland.contains("actual approved keys"));
     }
 }

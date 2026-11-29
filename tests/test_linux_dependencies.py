@@ -277,6 +277,8 @@ class LinuxDependencyScripts(unittest.TestCase):
         self.assertIn("python3-venv", packages)
         self.assertIn("ffmpeg", packages)
         self.assertIn("pulseaudio-utils", packages)
+        self.assertIn("x11-utils", packages)
+        self.assertIn("pipewire-bin", packages)
         self.assertNotIn("pulseaudio", packages)
         self.assertNotIn("pipewire-pulse", packages)
         self.assertNotIn("xdg-desktop-portal-gnome", packages)
@@ -326,6 +328,15 @@ class LinuxDependencyScripts(unittest.TestCase):
         self.assertEqual(set(self.probe_log.read_text().splitlines()),
                          {"ffmpeg -hide_banner -devices", "pactl info", "tesseract --list-langs", "moonshine --check"})
         self.assertIn("[OK] bundled Moonshine", result.stdout)
+
+    def test_checker_only_tests_identity_and_sharing_tool_availability(self):
+        for name in ("xprop", "pw-dump"):
+            self.command(name, 'printf "unexpected sensor invocation\\n" >> "$FLOATY_TEST_PROBE_LOG"\nexit 99\n')
+        result = self.run_script("linux-check-dependencies.sh")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("[OK] xprop", result.stdout)
+        self.assertIn("[OK] pw-dump", result.stdout)
+        self.assertNotIn("unexpected sensor invocation", self.probe_log.read_text())
 
     def test_checker_reports_missing_speech_bundle(self):
         self.worker.unlink()

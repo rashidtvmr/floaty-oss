@@ -5,11 +5,10 @@ no X11/Wayland session, so it can be unit tested headless. ``linux-gtk.py``
 consumes it to build a :class:`ShortcutMap`, register GTK accelerators and
 dispatch key events.
 
-Honest scope: SocketStream never installs a global hotkey grab by itself and
-never bypasses OS permission. In-app accelerators work while a SocketStream
-window is focused. Out-of-focus global shortcuts need the desktop's own hotkey
-tool (X11: ``sxhkd``/``xbindkeys``, Wayland: the
-``org.freedesktop.portal.GlobalShortcuts`` portal).
+In-app accelerators work while a Floaty window is focused. Desktop shortcuts
+use ``org.freedesktop.portal.GlobalShortcuts`` after explicit user registration
+and desktop approval, through ``platform_shortcuts``. There is no raw keyboard
+monitor, silent registration or OS permission bypass.
 
 See ``docs/A11Y-TREE-SHORTCUTS.md`` section 3 and ``docs/SHORTCUTS.md``.
 """
@@ -84,7 +83,7 @@ ACTION_LABELS = {
     "compact_toggle": "Toggle compact",
     "toggle_stealth": "Toggle stealth",
     "open_settings": "Open settings",
-    "refresh_question": "Refresh status",
+    "refresh_question": "Refresh question",
     "quit": "Quit",
     "listen_audio": "Listen audio",
     "pin_question": "Pin question",
@@ -243,6 +242,16 @@ class Accelerator:
             parts.append("meta")
         parts.append(self.key)
         return "+".join(parts)
+
+    def as_portal(self):
+        """XDG shortcut trigger syntax, using XKB names and physical Super."""
+        modifiers = (("ctrl", "CTRL"), ("alt", "ALT"), ("shift", "SHIFT"), ("meta", "LOGO"))
+        keys = {"enter": "Return", "escape": "Escape", "backspace": "BackSpace", "tab": "Tab",
+                "left": "Left", "right": "Right", "up": "Up", "down": "Down", "equals": "equal"}
+        key = keys.get(self.key, self.key)
+        if self.key.startswith("f") and self.key[1:].isdigit():
+            key = self.key.upper()
+        return "+".join([label for name, label in modifiers if getattr(self, name)] + [key])
 
     def __eq__(self, other):
         if not isinstance(other, Accelerator):
@@ -601,9 +610,9 @@ def save_config_file(bindings, *, enabled=True, path=None):
     """Validate and save shortcut bindings into the shared config JSON.
 
     **FULL SNAPSHOT.** :func:`parse_bindings` overlays ``bindings`` on the
-    defaults, so the file always receives all 17 actions: an action omitted from
+    defaults, so the file always receives all 19 actions: an action omitted from
     ``bindings`` is written back at its default value. ``enabled`` defaults to
-    ``True`` on purpose — the GTK layer always passes all 17 bindings plus the
+    ``True`` on purpose — the GTK layer always passes all 19 bindings plus the
     current toggle, so a direct caller asking to save bindings means "shortcuts
     on" unless it says otherwise.
 
@@ -829,12 +838,8 @@ def detect_platform():
 def platform_note(platform=None):
     """The honest, one-line platform note shown next to the shortcut list."""
     platform = platform or detect_platform()
-    if platform == "x11":
-        return ("Out-of-focus global shortcuts need your desktop's own hotkey tool "
-                "(sxhkd or xbindkeys); SocketStream installs nothing by itself.")
-    if platform == "wayland":
-        return ("Out-of-focus global shortcuts need the "
-                "org.freedesktop.portal.GlobalShortcuts portal; SocketStream installs "
-                "nothing by itself.")
-    return ("Session type not detected; shortcuts work only while the SocketStream "
-            "window is focused. No global grab is installed.")
+    if platform in ("x11", "wayland"):
+        return ("Enable desktop shortcuts to request GlobalShortcuts portal approval. "
+                "Use the approved keys shown by the desktop; focused shortcuts remain available.")
+    return ("Session type not detected; shortcuts work while Floaty is focused. "
+            "Enable desktop shortcuts to check portal support and request approval.")

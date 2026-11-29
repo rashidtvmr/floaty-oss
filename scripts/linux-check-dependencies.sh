@@ -128,6 +128,16 @@ for tool in whisper-cli ollama; do
   if command -v "$tool" >/dev/null 2>&1; then echo "[OK] optional $tool"
   else echo "[OPTIONAL] $tool not installed"; fi
 done
+if command -v xprop >/dev/null 2>&1; then
+  echo "[OK] xprop for owned X11/XWayland panel identity checks"
+else
+  echo "[OPTIONAL] xprop unavailable; install x11-utils for X11/XWayland protection identity checks. Protection remains unknown without readback."
+fi
+if command -v pw-dump >/dev/null 2>&1; then
+  echo "[OK] pw-dump for PipeWire sharing-state checks"
+else
+  echo "[OPTIONAL] pw-dump unavailable; install pipewire-bin for sharing-state checks. A failed check is not proof that sharing is idle."
+fi
 test ! -f "$ROOT/models/ggml-tiny.en.bin" || echo "[OK] bundled Whisper model"
 echo "Desktop accessibility and portal approval still require checks in the logged-in session."
 exit "$missing"

@@ -125,6 +125,8 @@ class RuleStatus:
     restart_required: bool = False
     fallback_latched: bool = False
     startup_guard: str = ""
+    runtime_state: str = ""
+    packages_compatible: Optional[bool] = None
 
     def as_dict(self) -> dict:
         return {
@@ -143,6 +145,8 @@ class RuleStatus:
             "restart_required": self.restart_required,
             "fallback_latched": self.fallback_latched,
             "startup_guard": self.startup_guard,
+            "runtime_state": self.runtime_state,
+            "packages_compatible": self.packages_compatible,
         }
 
 
@@ -1176,6 +1180,8 @@ class GnomeMutterBackend:
             restart_required=restart_required,
             fallback_latched=fallback_latched,
             startup_guard=guard.phase,
+            runtime_state=live.state,
+            packages_compatible=compatible,
         )
 
     def status(self) -> RuleStatus:
@@ -1262,6 +1268,7 @@ class GnomeX11Backend:
             detail=detail, guidance=guidance,
             path=str(managed[0].path) if managed else "",
             can_install=False, can_remove=bool(managed),
+            runtime_state="unsupported",
         )
 
     def status(self) -> RuleStatus:

@@ -577,3 +577,73 @@ The app keeps its normal permission-based accessibility-first capture workflow,
 explicit OCR fallback, bundled English speech model, provider configuration,
 and identifiable process/window. No kernel module or post-encoding pixel repair
 is part of this implementation.
+
+## 14. November 29 protection status and recovery followup
+
+The user reported that the answer panel appeared in screen sharing again.
+The retained November 15 working result above was on **rashid-lenovo**; it
+does not establish the current HP compositor, activation, packages, or window
+identity. The cause of the renewed live failure remains unconfirmed until
+those facts and a received screen-share frame are checked on the affected
+desktop.
+
+This followup is reconstructed from published source at
+`82f23c95b2a531d8b794b1d12b0d3dd437682149` and verified afresh. It does not claim
+to reproduce the lost unpublished tree or inherit that tree's coverage result.
+The current protection changes address these independently testable gaps:
+
+- Failed or ambiguous sharing probes now remain `None`/`unknown`. The watcher
+  recognizes screen-role video sources and both stream directions; generic
+  camera capture is not classified as a screen share. PipeWire's
+  [property reference](https://docs.pipewire.org/page_man_pipewire-props_7.html)
+  distinguishes `media.role=Screen` from `Camera` and describes `Video/Source`.
+  This inventory remains a heuristic and cannot prove that every recorder is
+  absent.
+- Compositor discovery and active-runtime inspection bind observations to a
+  readable process start time. PID replacement before, during, or after a
+  mapping read cannot produce an active result. An explicitly different
+  login-session ID also rejects a D-Bus-selected compositor from another login.
+- The native startup guard requires the compositor's own invocation ID and a
+  readable executable identity. It rechecks boot, start time and the same
+  executable after reading the four library mappings, before writing readiness.
+  Two missing executable identities cannot establish that a ready process is
+  still live. Refusals leave the prior state record unchanged.
+
+`RuleStatus` now exposes `runtime_state` and `packages_compatible` alongside
+activation and guard fields. `overlay_guard.capture_protection()` classifies
+fresh observations into setup, rearm, login, package rebuild, unavailable,
+unknown/stale, mismatching identity, and active-mechanism states. Runtime
+activation and received-video verification remain separate. Cached compositor
+status must be expired by the UI, and a replacement panel must discard the old
+window's identity before another asynchronous status read completes.
+
+The panel identity helper queries only the caller's owned X11/XWayland XID,
+requires its `_NET_WM_PID` to match, and parses the two `WM_CLASS` strings.
+The class component must equal `socket_stream_overlay`. Missing native
+Wayland app-ID readback remains unknown; successfully applying a GTK hint does
+not count as observed identity. The helper has a short deadline and accepts
+only bounded metadata. The manual dependency installer adds `x11-utils` and
+`pipewire-bin`; its checker reports command availability without invoking
+`xprop` or `pw-dump` or starting capture.
+
+Local panel visibility remains the default. The optional
+`hide_when_unprotected` policy hides the panel only after explicit selection,
+when sharing is active or unknown and current protection is unavailable. A
+fresh idle observation or current protection with matching identity can release
+that fallback. Explicit user Hide continues to take precedence. This fallback
+does not provide a locally visible panel during whole-display sharing; that
+requires a working compositor exclusion mechanism.
+
+Fresh focused verification passed **357 tests** across the protection, panel
+identity, Mutter runtime/guard/startup, capture-rule, overlay, and dependency
+modules. The tests use generated process trees, mappings, properties and tool
+responses. They do not establish deployment, native desktop behavior, received
+video exclusion, or new whole-workspace coverage.
+
+The user desktop and installed immutable compositor runtime are unchanged by
+these source edits. The guard correction takes effect only in a newly staged
+and validated runtime with explicit setup. A distribution package change still
+requires a compatible runtime build; no live compositor patch, automatic
+logout, restart, or permission change is performed by these changes. Native
+activation, current panel identity, and received-video checks remain required
+before claiming the reported incident is resolved.
