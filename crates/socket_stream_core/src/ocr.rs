@@ -10,10 +10,32 @@ use std::time::SystemTime;
 pub enum OcrError {
     #[error("OCR input path does not exist")]
     MissingInput,
+    #[error(
+        "local OCR binary '{0}' is not available; install Tesseract or set \
+         SOCKET_STREAM_TESSERACT to an executable Tesseract path"
+    )]
+    MissingBinary(String),
     #[error("OCR command failed: {0}")]
     Process(String),
     #[error("OCR result was not UTF-8")]
     Utf8,
+}
+
+/// Optional explicit Tesseract binary. A private/bundled runtime can be
+/// selected without rewriting the whole process `PATH`.
+pub const TESSERACT_ENV: &str = "SOCKET_STREAM_TESSERACT";
+
+/// Tesseract binary to spawn: `SOCKET_STREAM_TESSERACT` when it names a
+/// non-empty path, otherwise the `PATH` lookup for `tesseract`.
+pub fn tesseract_binary() -> std::ffi::OsString {
+    tesseract_binary_from(std::env::var_os(TESSERACT_ENV))
+}
+
+fn tesseract_binary_from(override_value: Option<std::ffi::OsString>) -> std::ffi::OsString {
+    match override_value {
+        Some(value) if !value.is_empty() => value,
+        _ => "tesseract".into(),
+    }
 }
 
 pub fn extract_text(path: &Path) -> Result<String, OcrError> {
@@ -21,15 +43,23 @@ pub fn extract_text(path: &Path) -> Result<String, OcrError> {
 }
 
 fn extract_text_with_psm(path: &Path, psm_override: Option<&str>) -> Result<String, OcrError> {
+    extract_text_with_binary(path, psm_override, &tesseract_binary())
+}
+
+fn extract_text_with_binary(
+    path: &Path,
+    psm_override: Option<&str>,
+    binary: &std::ffi::OsStr,
+) -> Result<String, OcrError> {
     if !path.is_file() {
         return Err(OcrError::MissingInput);
     }
     let output = if cfg!(target_os = "macos") {
         // macOS Vision OCR works offline and requires no Tesseract installation.
         let root = crate::paths::project_root();
-        let binary = root.join("target/native-helpers/socket_stream_ocr");
-        if binary.is_file() {
-            Command::new(binary).arg(path).output()
+        let vision = root.join("target/native-helpers/socket_stream_ocr");
+        if vision.is_file() {
+            Command::new(vision).arg(path).output()
         } else {
             Command::new("swift")
                 .arg(root.join("scripts/macos-ocr.swift"))
@@ -46,12 +76,17 @@ fn extract_text_with_psm(path: &Path, psm_override: Option<&str>) -> Result<Stri
                     .filter(|value| matches!(value.as_str(), "3" | "6" | "11" | "13"))
             })
             .unwrap_or_else(|| "6".into());
-        Command::new("tesseract")
+        Command::new(binary)
             .arg(path)
             .args(["stdout", "--psm", psm.as_str()])
             .output()
     }
-    .map_err(|e| OcrError::Process(e.to_string()))?;
+    .map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            OcrError::MissingBinary(binary.to_string_lossy().into_owned())
+        }
+        _ => OcrError::Process(e.to_string()),
+    })?;
     if !output.status.success() {
         return Err(OcrError::Process(
             String::from_utf8_lossy(&output.stderr)
@@ -260,6 +295,61 @@ mod tests {
             extract_text(Path::new("/does/not/exist.png")),
             Err(OcrError::MissingInput)
         ));
+    }
+
+    fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures")
+            .join(name)
+    }
+
+    #[test]
+    fn tesseract_binary_honors_explicit_override_only_when_non_empty() {
+        use std::ffi::OsString;
+        assert_eq!(
+            tesseract_binary_from(Some(OsString::from("/opt/private/bin/tesseract"))),
+            OsString::from("/opt/private/bin/tesseract")
+        );
+        assert_eq!(
+            tesseract_binary_from(Some(OsString::new())),
+            OsString::from("tesseract")
+        );
+        assert_eq!(tesseract_binary_from(None), OsString::from("tesseract"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_tesseract_reports_actionable_binary_name() {
+        let error = extract_text_with_binary(
+            &fixture("sample-code.png"),
+            None,
+            std::ffi::OsStr::new("/nonexistent/socket_stream-tesseract"),
+        )
+        .expect_err("a missing OCR binary must fail");
+        match &error {
+            OcrError::MissingBinary(binary) => {
+                assert_eq!(binary, "/nonexistent/socket_stream-tesseract");
+                assert!(error.to_string().contains("SOCKET_STREAM_TESSERACT"));
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+    }
+
+    /// Pixels-to-text on a synthetic fixture through the configured binary.
+    /// Skips only when no Tesseract is installed on this host.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_tesseract_reads_golden_fixture() {
+        if Command::new(tesseract_binary())
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let text = extract_text(&fixture("sample-code.png")).expect("local Tesseract should run");
+        assert!(text.contains("twoSum"), "unexpected OCR: {text}");
+        assert!(text.contains("target"), "unexpected OCR: {text}");
     }
 
     fn region(x: i64, y: i64, width: i64, height: i64) -> ImageRegion {

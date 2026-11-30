@@ -1467,11 +1467,21 @@ def create_window():
             if screen:
                 sources.append(f"selected window: {self.question_window_title} (accessibility only, no screenshots)"
                                if self.question_window_target is not None else "foreground screen reading")
+            from source_preflight import portal_expected
+            ocr = self.force_ocr.get_active()
+            portal_note = ""
+            if screen and self.question_window_target is None:
+                try:
+                    if portal_expected():
+                        portal_note = ("Screen pixels use the desktop ScreenCast chooser: pick a "
+                                       "window or monitor, and only that choice is captured/cancelled stops it. ")
+                except Exception:
+                    portal_note = ""
             explanation = ("Start " + " and ".join(sources) + "? Answer provider: " + self.provider_display() + ". Audio uses local Moonshine; "
                             "finalized speech is sent to your selected provider. Screen reads "
                              + ("only the selected window's accessibility text, even when unfocused; no screenshots or OCR. "
                                 if self.question_window_target is not None else
-                                "foreground accessibility text and may use local OCR when enabled. ") +
+                                "foreground accessibility text and may use local OCR when enabled. " + portal_note) +
                             "New screen questions are sent to the selected AI provider automatically. "
                             + (f"On failure, saved fallback {self.fallback_profile} may also receive the question/text and incur charges. " if self.fallback_profile else "") +
                             "Only selected sources are used, after confirmation. Only capture "
@@ -1496,7 +1506,7 @@ def create_window():
 
             def check():
                 from source_preflight import check_sources
-                errors, notes = check_sources(audio, screen, source, device, ROOT)
+                errors, notes = check_sources(audio, screen, source, device, ROOT, ocr=ocr)
 
                 def ready():
                     if self._exiting or not self._starting or generation != self._process_generation:

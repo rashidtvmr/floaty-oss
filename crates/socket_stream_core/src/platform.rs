@@ -29,7 +29,10 @@ pub fn capability_groups() -> Vec<(&'static str, Vec<(&'static str, bool)>)> {
     let root = crate::paths::project_root();
     let macos = cfg!(target_os = "macos");
     let mut core = vec![
-        ("tesseract (OCR)", command_exists("tesseract")),
+        (
+            "tesseract (OCR)",
+            command_exists(&crate::ocr::tesseract_binary().to_string_lossy()),
+        ),
         ("ffmpeg (audio capture)", command_exists("ffmpeg")),
         (
             "local English speech model",

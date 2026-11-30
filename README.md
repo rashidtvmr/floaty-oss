@@ -117,6 +117,8 @@ On recent Ubuntu/Debian install `python3-dbus`, `python3-gi`, `gir1.2-atspi-2.0`
 cargo run -p socket_stream -- observe --authorized --portal --force-ocr --provider mock
 ```
 
+On a GNOME/KDE Wayland session the ScreenCast portal is used automatically even without `--portal`, because `grim` cannot capture that compositor; the portal chooser decides the single window or monitor that is shared. If Tesseract is not on `PATH` (for example a bundled private runtime), point `SOCKET_STREAM_TESSERACT` at its executable. Without ImageMagick, image-region crops are skipped and the whole approved frame is read instead.
+
 **Linux portal runtime is unverified** until a real GNOME/KDE Wayland GUI test can be completed. macOS Vision OCR fast mode sometimes misreads code punctuation; try `SOCKET_STREAM_OCR_ACCURATE=1` for slower experimental accurate recognition.
 
 ## Explicit development agents

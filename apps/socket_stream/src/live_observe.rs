@@ -389,6 +389,30 @@ fn plan_tree_reading(
     )
 }
 
+/// Source-aware wrapper: a portal frame may be window- or monitor-scoped while
+/// AT-SPI rectangles are screen-absolute, so a region crop could read pixels
+/// outside the surface the user approved. Prefer whole-frame OCR on the
+/// approved frame instead of an unverifiable crop.
+fn plan_tree_reading_for_source(
+    reading: &A11yReading,
+    options: &A11yOptions,
+    allow_ocr: bool,
+    force_ocr: bool,
+    portal_required: bool,
+) -> ReadingPlan {
+    let plan = plan_tree_reading(reading, options, allow_ocr, force_ocr);
+    if portal_required && plan == ReadingPlan::TryRegionOcr {
+        // Empty accessible text is "no text", not "enough text".
+        let outcome = if reading.display.trim().is_empty() {
+            AccessibilityOutcome::Empty
+        } else {
+            AccessibilityOutcome::Text(reading.display.clone())
+        };
+        return plan_reading(&outcome, allow_ocr, force_ocr);
+    }
+    plan
+}
+
 /// Result of one screen read, shared by observe-live, audio-live parallel
 /// reading and the one-shot ask command.
 pub(crate) enum Reading {
@@ -397,8 +421,15 @@ pub(crate) enum Reading {
     Nothing,
     Insufficient,
     AccessibilityUnavailable(String),
-    OcrFailed(&'static str),
+    /// User-facing reason, already bounded; never contains screen pixels.
+    OcrFailed(String),
 }
+
+/// How long one approved ScreenCast source may take before the first frame.
+/// The user answers a compositor consent dialog in this window, so it is much
+/// longer than the steady-state frame interval.
+const PORTAL_FIRST_FRAME_WAIT: Duration = Duration::from_secs(60);
+const PORTAL_POLL: Duration = Duration::from_millis(500);
 
 /// Keep only trusted, bounded diagnostic text from the accessibility helper.
 fn sanitize_reason(reason: &str) -> String {
@@ -544,7 +575,8 @@ impl ScreenReader {
                 return Err("ScreenCast permission revoked or session closed");
             }
             let mut found = None;
-            for _ in 0..40 {
+            let attempts = (PORTAL_FIRST_FRAME_WAIT.as_millis() / PORTAL_POLL.as_millis()) as usize;
+            for _ in 0..attempts {
                 if stream.path().exists() {
                     found = Some(stream.path().to_path_buf());
                     break;
@@ -552,9 +584,9 @@ impl ScreenReader {
                 if stream.finished().unwrap_or(true) {
                     return Err("ScreenCast permission revoked or session closed");
                 }
-                std::thread::sleep(Duration::from_millis(250));
+                std::thread::sleep(PORTAL_POLL);
             }
-            found.ok_or("No approved ScreenCast frame")?
+            found.ok_or("No portal frame after 60s; check the ScreenCast chooser and PipeWire")?
         } else {
             capture_to(&self.session, &path).map_err(|_| "Local screenshot capture unavailable")?;
             path
@@ -570,7 +602,9 @@ impl ScreenReader {
         }
         match text {
             Ok(text) => Reading::Question(text.clone(), text, "ocr"),
-            Err(_) => Reading::OcrFailed("Local OCR failed"),
+            // Callers already label this as a failed screen read; keep the
+            // concrete cause (missing binary, bad PSM, stderr) visible.
+            Err(error) => Reading::OcrFailed(sanitize_reason(&error.to_string())),
         }
     }
 
@@ -593,8 +627,13 @@ impl ScreenReader {
         let outcome = match tree {
             Ok(tree) => {
                 let rendered = tree.render_question(self.options.mode, self.options.budget);
-                let plan =
-                    plan_tree_reading(&rendered, &self.options, self.allow_ocr, self.force_ocr);
+                let plan = plan_tree_reading_for_source(
+                    &rendered,
+                    &self.options,
+                    self.allow_ocr,
+                    self.force_ocr,
+                    self.portal_required,
+                );
                 if plan == ReadingPlan::UseAccessible {
                     return Reading::Question(rendered.text, rendered.display, "accessibility");
                 }
@@ -602,7 +641,16 @@ impl ScreenReader {
                 if plan == ReadingPlan::TryRegionOcr {
                     let screenshot = match self.capture_frame() {
                         Ok(path) => path,
-                        Err(message) => return Reading::OcrFailed(message),
+                        // A failed or unapproved capture must never throw away
+                        // accessible text that already answers the question.
+                        Err(_) if !needs_ocr(Some(&rendered.display)) => {
+                            return Reading::Question(
+                                rendered.text,
+                                rendered.display,
+                                "accessibility",
+                            );
+                        }
+                        Err(message) => return Reading::OcrFailed(message.to_owned()),
                     };
                     let remove_after = !self.portal_required && !self.keep_frames;
                     let region_result = extract_regions_text(
@@ -657,7 +705,7 @@ impl ScreenReader {
                             if remove_after {
                                 let _ = std::fs::remove_file(&screenshot);
                             }
-                            return Reading::OcrFailed("Targeted region OCR failed");
+                            return Reading::OcrFailed("Targeted region OCR failed".to_owned());
                         }
                     }
                 }
@@ -686,7 +734,7 @@ impl ScreenReader {
             ReadingPlan::TryOcr | ReadingPlan::TryRegionOcr => {
                 let screenshot = match self.capture_frame() {
                     Ok(path) => path,
-                    Err(message) => return Reading::OcrFailed(message),
+                    Err(message) => return Reading::OcrFailed(message.to_owned()),
                 };
                 self.ocr_captured_frame(&screenshot, !self.portal_required && !self.keep_frames)
             }
@@ -911,10 +959,11 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
                     }
                     Reading::OcrFailed(reason) if !warned_ocr => {
                         warned_ocr = true;
-                        let message = format!(
-                            "Local OCR source unavailable ({reason}). Check OS capture permission and Tesseract installation."
-                        );
-                        emit!("error", "ocr", None, Some(&message));
+                        // The reader already produced a bounded, actionable
+                        // cause (missing binary, missing capture backend, or a
+                        // ScreenCast timeout); do not replace it with a generic
+                        // hint that hides the root cause.
+                        emit!("error", "ocr", None, Some(reason.as_str()));
                     }
                     _ => {},
                 }
@@ -1188,6 +1237,61 @@ mod tests {
             plan_tree_reading(&rendered, &options, false, false),
             ReadingPlan::UseAccessible
         );
+    }
+
+    #[test]
+    fn portal_capture_never_uses_screen_absolute_region_crops() {
+        use socket_stream_core::a11y::{A11yTree, ImageRegion};
+        let tree = A11yTree::parse(r#"{"schema":1,"source":"atspi","nodes":[
+            {"id":1,"parent":null,"role":"paragraph","text":"Use the diagram below to calculate the result of this algorithm."},
+            {"id":2,"parent":1,"role":"image","image":true,"bounds":[10,20,640,480]}
+        ]}"#).unwrap();
+        let options = A11yOptions {
+            mode: ReadMode::Tree,
+            budget: TokenBudget::default(),
+            region_ocr: true,
+            ocr_config: OcrConfig::default(),
+        };
+        let rendered = tree.render_question(options.mode, options.budget);
+        assert_eq!(
+            plan_tree_reading_for_source(&rendered, &options, false, false, false),
+            ReadingPlan::TryRegionOcr
+        );
+        // A portal frame is a user-picked window or monitor; its pixels are
+        // not guaranteed to share the tree's screen coordinate space.
+        assert_eq!(
+            plan_tree_reading_for_source(&rendered, &options, false, false, true),
+            ReadingPlan::UseAccessible
+        );
+        assert_eq!(
+            plan_tree_reading_for_source(&rendered, &options, true, false, true),
+            ReadingPlan::UseAccessible
+        );
+        // An explicit whole-frame request still OCRs the approved surface.
+        assert_eq!(
+            plan_tree_reading_for_source(&rendered, &options, true, true, true),
+            ReadingPlan::TryOcr
+        );
+        let mut unreadable = rendered.clone();
+        unreadable.text.clear();
+        unreadable.display.clear();
+        unreadable.image_regions = vec![ImageRegion {
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 480,
+        }];
+        assert_eq!(
+            plan_tree_reading_for_source(&unreadable, &options, true, false, true),
+            ReadingPlan::TryOcr
+        );
+    }
+
+    #[test]
+    fn missing_portal_frame_reports_bounded_cause() {
+        // The wait is bounded so a closed chooser cannot hang a live session.
+        assert!(PORTAL_FIRST_FRAME_WAIT >= Duration::from_secs(30));
+        assert!(PORTAL_POLL <= Duration::from_secs(1));
     }
 
     #[test]
