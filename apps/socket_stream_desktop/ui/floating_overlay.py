@@ -387,6 +387,10 @@ class FloatingOverlay:
         self._pin_anchors = {}
         self._render_session = None
         self._scroll_to_request = None
+        # Monotonic marker for reader-driven scrolling (shortcut or wheel). A
+        # render flush captures it before scheduling its restore idle, so a
+        # scroll that lands in between is never undone by stale geometry.
+        self._scroll_epoch = 0
         self._new_turn = None
         self.pin_button = None
         self._syncing_pin = False
@@ -605,6 +609,8 @@ class FloatingOverlay:
         self.answer.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
         self.answer.connect("button-press-event", self._on_selectable_press)
         self.answer_scroll.add(self.answer)
+        # Wheel/trackpad scrolling must outrank a render's pending restore.
+        self.answer_scroll.connect("scroll-event", self._on_answer_scroll)
         self.answer_stack.add_named(self.answer_scroll, "answer")
         empty = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         empty.set_valign(Gtk.Align.CENTER)
@@ -1675,6 +1681,7 @@ class FloatingOverlay:
         runs = self._conversation_runs()
         adjustment = self.answer_scroll.get_vadjustment()
         scroll_value = adjustment.get_value()
+        scroll_epoch = self._scroll_epoch
         at_bottom = scroll_value + adjustment.get_page_size() >= adjustment.get_upper() - 36
         previous = self._rendered_runs
         common = 0
@@ -1707,6 +1714,11 @@ class FloatingOverlay:
 
         def restore_scroll():
             if not getattr(self, "_destroyed", False) and self._display_request == key:
+                if self._scroll_epoch != scroll_epoch:
+                    # The reader moved after this flush was scheduled; keep
+                    # their position instead of snapping back to stale
+                    # geometry or the bottom.
+                    return False
                 anchor = self._pin_anchors.get(jump)
                 if anchor is not None and not anchor.get_deleted():
                     iterator = self.answer.get_buffer().get_iter_at_child_anchor(anchor)
@@ -1904,9 +1916,20 @@ class FloatingOverlay:
             self.set_status("Could not cancel the current answer")
         self.render_state()
 
+    def _on_answer_scroll(self, _widget, _event):
+        """Wheel/trackpad scrolling outranks a render's pending restore."""
+        self._scroll_epoch += 1
+        return False
+
     def scroll_answer(self, direction):
-        """Scroll one readable page without changing the selected answer."""
+        """Scroll one readable page without changing the selected answer.
+
+        Uses 80% of the visible page (minimum 40 px) and clamps to the real
+        bounds. Both directions are exposed as ``Ctrl+Alt+Up``
+        (``scroll_answer_up``) and ``Ctrl+Alt+Down`` (``scroll_answer_down``).
+        """
         adjustment = self.answer_scroll.get_vadjustment()
+        self._scroll_epoch += 1
         step = max(40.0, adjustment.get_page_size() * 0.8)
         maximum = max(adjustment.get_lower(), adjustment.get_upper() - adjustment.get_page_size())
         adjustment.set_value(max(adjustment.get_lower(), min(maximum, adjustment.get_value() + direction * step)))

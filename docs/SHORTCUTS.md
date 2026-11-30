@@ -7,8 +7,10 @@ control window or answer panel is focused. macOS retains twelve Swift actions. S
 [UI verification](READABLE-ANSWER-UI.md) for the exact tested scope.
 
 **Ctrl+Alt+Up** (`scroll_answer_up`) and **Ctrl+Alt+Down** (`scroll_answer_down`)
-scroll the Linux answer by a readable page. Both can be rebound in Keyboard
-shortcuts. Mouse wheel/trackpad scrolling works over the answer even with cursor
+scroll the Linux answer by a readable page: 80% of the visible page, at least
+40 px, clamped at the first and last page so neither direction can overscroll.
+Both can be rebound in Keyboard shortcuts. Scrolling never changes the selected
+question. Mouse wheel/trackpad scrolling works over the answer even with cursor
 blending on. Out-of-focus use requires user-managed desktop shortcut bindings;
 the app installs no global key grab. Native macOS does not yet implement these
 two actions.
@@ -140,7 +142,7 @@ refused. Correct the reported JSON error before saving again.
 
 `save_config_file(bindings, enabled=True)` writes a **full shortcut snapshot**:
 omitted actions take their defaults and the binding map is replaced. GTK passes
-all seventeen entries and the enable toggle. Rust `Config::save()` writes all
+all nineteen entries and the enable toggle. Rust `Config::save()` writes all
 typed fields while retaining unknown fields recursively; its binding map is also
 a snapshot. `hotkeys init --force` only resets bindings and enables them.
 
@@ -148,8 +150,11 @@ a snapshot. `hotkeys init --force` only resets bindings and enables them.
 
 ### Linux — X11
 
-`Gtk.AccelGroup` is attached to the **main/control window**. The non-activating
-answer panel does not register a separate accelerator group. Out-of-focus global
+`Gtk.AccelGroup` is attached to both the **main/control window** and the
+**answer panel**, so an in-app shortcut works from either focused window. The
+panel is non-activating by default: it does not take keyboard focus on show, and
+accepts it only after an explicit click on the prompt field or selectable
+answer. Until then key events stay with the window below. Out-of-focus global
 shortcuts are not registered by SocketStream.
 
 For user-managed registration, `hotkeys print` emits an `sxhkdrc` block:
@@ -169,9 +174,11 @@ nothing automatically.
 
 Out-of-focus shortcuts need compositor settings or the
 `org.freedesktop.portal.GlobalShortcuts` portal. SocketStream does not register
-with that portal. In-app shortcuts operate with the control window focused;
-GNOME uses the app's XWayland window. Native Wayland compositor-specific global
-registration remains unimplemented.
+with that portal. In-app shortcuts operate while the control window is focused,
+or while the panel holds keyboard focus after an explicit click; GNOME uses the
+app's XWayland window. There is no IPC or CLI command that scrolls the answer, so
+the portal is the only honest route to out-of-focus scrolling, and native Wayland
+compositor-specific global registration remains unimplemented.
 
 ### macOS
 
