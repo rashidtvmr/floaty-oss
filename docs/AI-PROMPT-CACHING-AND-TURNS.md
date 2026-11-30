@@ -16,11 +16,15 @@ unreadable updates clear stale screen text/image context. OCR remains opt-in;
 unavailable accessibility does not silently enable screenshot capture.
 
 Question coverage is decided on a content surface, not on the full capture:
-only role-free text from prose-bearing nodes (paragraph, heading, static text,
-code, list item, image text alternative) counts, while tabs, toolbars, address
-bars, links, buttons, entries and one-word control labels are excluded. A
-browser window showing only its own chrome therefore reports insufficient
-content instead of asking the model about the tab strip. Automatic screen
+only role-free text from prose-bearing nodes counts — the canonical Linux
+`Atspi.role_get_name` values (`static`, `text`, `label`, `paragraph`,
+`heading`, `article`, `caption`, `list item`, `block quote`, `table cell`,
+column/row headers, `tree item`, definition and description nodes, code and
+`math`) plus their macOS helper spellings (`statictext`, `cell`, `blockquote`,
+`gridcell`, `term`) — while tabs, toolbars, address bars, links, buttons,
+entries and one-word control labels are excluded. A browser window showing only
+its own chrome therefore reports insufficient content instead of asking the
+model about the tab strip. Automatic screen
 sampling also signs the content of a reading rather than its raw text, so a
 countdown or clock line cannot make the same question look new on every
 observation, and readings after the first must repeat before they are
