@@ -185,6 +185,7 @@ def terminate_tree(proc):
 
 def create_window():
     """Construct the real GTK controller without starting its main loop."""
+    from diagnostics import DiagnosticJournal
     from live_state import LiveState
     from workspace_ui import build_workspace
     from capture_rules import CaptureExclusion, CaptureRuleError, RuleStatus
