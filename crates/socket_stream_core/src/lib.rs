@@ -9,6 +9,8 @@ pub mod capture;
 pub mod codex_auth;
 pub mod config;
 pub mod context;
+pub mod a11y_diff;
+pub mod conversation;
 pub mod diagnostics;
 pub mod ocr;
 pub mod openai_device_auth;
