@@ -11,6 +11,63 @@ pub const A11Y_SCHEMA: u32 = 1;
 /// Roles that carry no user-visible content on their own.
 const STRUCTURAL_ROLES: [&str; 5] = ["panel", "filler", "separator", "scroll pane", "unknown"];
 
+/// Interactive controls and status/navigation chrome. Their own text and every
+/// descendant is excluded from the coverage surface: a nav link, address bar,
+/// button row, tab title or "Chrome is being controlled" bubble must never
+/// stand in for a question. Compared with separators removed, so "tool bar" and
+/// "toolbar", "status bar" and "statusbar" are the same entry.
+const CONTROL_ROLES: [&str; 28] = [
+    "alert",
+    "banner",
+    "button",
+    "checkbox",
+    "combobox",
+    "entry",
+    "infobar",
+    "link",
+    "menu",
+    "menubar",
+    "menuitem",
+    "navigation",
+    "notification",
+    "pagetab",
+    "pagetablist",
+    "progressbar",
+    "pushbutton",
+    "radiobutton",
+    "scrollbar",
+    "slider",
+    "spinbutton",
+    "statusbar",
+    "tab",
+    "tabgroup",
+    "tablist",
+    "timer",
+    "toolbar",
+    "tooltip",
+];
+
+/// Normalize a role for set membership: lowercase, no spaces, dashes or
+/// underscores. AT-SPI spells roles with spaces ("tool bar", "table cell"),
+/// macOS roles are already lowercased single words.
+fn normalized_role(role: &str) -> String {
+    role.trim()
+        .to_ascii_lowercase()
+        .replace([' ', '-', '_'], "")
+}
+
+fn role_is_control(role: &str) -> bool {
+    CONTROL_ROLES.contains(&normalized_role(role).as_str())
+}
+
+/// A document branch is the page content of a browser, editor or viewer. When
+/// one exists, only its descendants may satisfy coverage: everything outside it
+/// is application chrome.
+fn role_is_document(role: &str) -> bool {
+    let role = normalized_role(role);
+    role.contains("document") || role == "webarea"
+}
+
 /// Roles whose text can carry a task, question, code sample or answer choice.
 /// Names are the values both helpers actually emit: the Linux helper reports
 /// `Atspi.role_get_name` strings ("static", "table cell", "block quote"),
@@ -460,7 +517,25 @@ impl A11yTree {
     /// the coverage surface: chrome leaves (tabs, buttons, links, entries) and
     /// bare control labels are excluded, so they cannot satisfy the check that
     /// a reading actually contains a task or question.
+    ///
+    /// Two ancestry rules keep real browser captures honest without touching
+    /// native applications:
+    ///
+    /// - when the tree contains a document branch, only that branch may satisfy
+    ///   coverage, so window title, tab strip, address bar, status bubbles and
+    ///   the rest of the application chrome are ignored;
+    /// - text inside a control/status subtree (a nav link, a button, a
+    ///   notification) never counts, even when the toolkit exposes the visible
+    ///   words as `static`.
+    ///
+    /// A native app with no document role keeps the previous behaviour, and
+    /// real page prose, headings and table headers stay in the surface.
     pub fn content_text(&self, budget: TokenBudget) -> String {
+        let index = self.node_index();
+        let has_document = self
+            .nodes
+            .iter()
+            .any(|node| !node.protected && role_is_document(&node.role));
         let mut seen: HashSet<String> = HashSet::new();
         let mut used_chars = 0usize;
         let mut used_nodes = 0usize;
@@ -471,6 +546,30 @@ impl A11yTree {
             }
             let label = label_of(node).trim();
             if !role_text_is_content(&node.role, label) {
+                continue;
+            }
+            let mut in_document = false;
+            let mut blocked = false;
+            let mut current = Some(node.id);
+            let mut visited = HashSet::new();
+            while let Some(id) = current {
+                if !visited.insert(id) {
+                    break;
+                }
+                let Some(&position) = index.get(&id) else {
+                    break;
+                };
+                let ancestor = &self.nodes[position];
+                if ancestor.protected || role_is_control(&ancestor.role) {
+                    blocked = true;
+                    break;
+                }
+                if role_is_document(&ancestor.role) {
+                    in_document = true;
+                }
+                current = ancestor.parent;
+            }
+            if blocked || (has_document && !in_document) {
                 continue;
             }
             if used_nodes >= budget.max_nodes || !seen.insert(label.to_owned()) {
