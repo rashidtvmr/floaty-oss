@@ -25,9 +25,11 @@ failure is ignored so diagnostics never stop capture or inference.
 
 ## Rotation
 
-Each file is capped at 512 KiB. When a write would exceed the cap, the current
-file becomes `.1`, the previous `.1` becomes `.2`, and `.2` is deleted. At most
-three files per journal (current + two backups) are retained.
+The size is checked before every append, so a journal never grows past 512 KiB
+plus one record (records are dropped above 2 KiB, so the overshoot is under
+~2 KiB). When the check trips, the current file becomes `.1`, the previous `.1`
+becomes `.2`, and `.2` is deleted. At most three files per journal (current plus
+two backups) are retained.
 
 ## What is recorded
 
