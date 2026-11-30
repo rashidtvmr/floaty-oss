@@ -185,7 +185,6 @@ def terminate_tree(proc):
 
 def create_window():
     """Construct the real GTK controller without starting its main loop."""
-    from diagnostics import DiagnosticJournal
     from live_state import LiveState
     from workspace_ui import build_workspace
     from capture_rules import CaptureExclusion, CaptureRuleError, RuleStatus
@@ -249,6 +248,7 @@ def create_window():
             self.speaker_role = "interviewer"
             self._starting = False
             self.live_state = LiveState()
+            from diagnostics import DiagnosticJournal
             self.diagnostics = DiagnosticJournal(session_id="ui")
             self.share_timeout = None
             self.share_polls = 0
