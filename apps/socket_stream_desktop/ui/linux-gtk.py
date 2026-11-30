@@ -1586,11 +1586,12 @@ def create_window():
             self.control_stop_button.set_sensitive(True)
             self.floating.stop_button.set_sensitive(True)
             source, device = self.audio_source, self.audio_device
+            ocr = self.force_ocr.get_active()
 
             def check():
                 try:
                     from source_preflight import check_sources
-                    errors, notes = check_sources(audio, screen, source, device, ROOT)
+                    errors, notes = check_sources(audio, screen, source, device, ROOT, ocr=ocr)
                 except Exception:
                     # An unexpected worker failure must still complete the
                     # startup handshake and leave the visible panel usable.

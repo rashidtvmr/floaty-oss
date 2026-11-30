@@ -112,4 +112,5 @@ def check_sources(audio, screen, source, device, root, *, run=_probe,
         else:
             notes.append("Accessibility bus connectivity was not checked because gdbus is unavailable.")
         notes.append("Screen reading prefers accessibility. When authorized OCR needs pixels, approve the OS screen chooser; cancelling stops that read.")
+        notes.append("ScreenCast consent selects only approved window or monitor; cancelling stops that read.")
     return errors, notes
