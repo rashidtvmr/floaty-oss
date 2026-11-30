@@ -1055,17 +1055,18 @@ class WorkspaceChecks(unittest.TestCase):
         self.assertEqual(adjustment.get_value(), 0)
 
         # Focus inside the answer view or the prompt entry still scrolls the
-        # reader, and typed prompt text is not disturbed.
+        # reader, and typed prompt text is not disturbed. Explicit focus is
+        # permitted first because the overlay is non-activating by default.
+        self.panel.permit_focus()
+        self.assertTrue(wait_for(lambda: self.panel.window.is_active(), timeout=1200))
         self.panel.answer.grab_focus()
-        pump(50)
-        self.assertTrue(self.panel.answer.has_focus())
+        self.assertTrue(wait_for(self.panel.answer.has_focus, timeout=1200))
         adjustment.set_value(0)
         self.assertTrue(press(self.panel.window, Gdk.KEY_Down))
         self.assertGreater(adjustment.get_value(), 0)
         self.panel.prompt_entry.set_text("draft question")
         self.panel.prompt_entry.grab_focus()
-        pump(50)
-        self.assertTrue(self.panel.prompt_entry.has_focus())
+        self.assertTrue(wait_for(self.panel.prompt_entry.has_focus, timeout=1200))
         adjustment.set_value(0)
         self.assertTrue(press(self.panel.window, Gdk.KEY_Down))
         self.assertGreater(adjustment.get_value(), 0)
@@ -1167,6 +1168,58 @@ class WorkspaceChecks(unittest.TestCase):
             self.assertEqual(adjustment.get_value(), 0)
         finally:
             device.close()
+
+    @unittest.skipUnless(os.environ.get("SOCKET_STREAM_GTK_KEY_CHECKS") == "1",
+                         "opt-in synthetic X11 key checks")
+    def test_x11_forwarded_scroll_action_while_browser_is_foreground(self):
+        """The `hotkeys print` scroll command works with another app focused.
+
+        Mirrors the generated sxhkd command: activate the control window, send
+        the resolved scroll key, then optionally restore the previous window.
+        Skips unless an EWMH window manager and xdotool are available.
+        """
+        if os.environ.get("SOCKET_STREAM_GTK_UINPUT_FD"):
+            self.skipTest("XTest/EWMH path only")
+        if not shutil.which("xdotool"):
+            self.skipTest("xdotool is required")
+        if subprocess.run(["xdotool", "getactivewindow"], capture_output=True).returncode != 0:
+            self.skipTest("needs an EWMH window manager")
+
+        adjustment = self._long_scroll_answer()
+        chrome = Gtk.Window(title="Google Chrome")
+        chrome.set_default_size(700, 500)
+        chrome.show_all()
+        pump()
+        chrome_id = str(chrome.get_window().get_xid())
+
+        def run(*args):
+            return subprocess.run(["xdotool", *args], check=True, capture_output=True,
+                                  text=True, timeout=10).stdout.strip()
+
+        def active():
+            return run("getactivewindow")
+
+        try:
+            run("windowactivate", "--sync", chrome_id)
+            pump(150)
+            self.assertEqual(active(), chrome_id)
+            adjustment.set_value(0)
+            # Exact command shape emitted by `socket_stream hotkeys print`.
+            run("search", "--limit", "1", "--name",
+                "^SocketStream — [A-Za-z][A-Za-z]*$",
+                "windowactivate", "--sync", "key", "--clearmodifiers", "ctrl+alt+Down")
+            pump(250)
+            down = adjustment.get_value()
+            self.assertGreater(down, 0, "forwarded Ctrl+Alt+Down did not scroll the answer")
+            self.assertNotEqual(active(), chrome_id,
+                                "the forwarded key path activates the control window")
+            run("windowactivate", "--sync", chrome_id)
+            pump(150)
+            self.assertEqual(active(), chrome_id, "previous window could be restored")
+            self.assertAlmostEqual(adjustment.get_value(), down, delta=1,
+                                   msg="restoring the browser must not undo the scroll")
+        finally:
+            chrome.destroy()
 
     @unittest.skipUnless(os.environ.get("SOCKET_STREAM_GTK_WHEEL_CHECKS") == "1", "opt-in X11 wheel injection")
     def test_mouse_wheel_reaches_answer_with_cursor_blending(self):

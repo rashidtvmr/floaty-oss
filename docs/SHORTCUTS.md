@@ -76,7 +76,7 @@ The shared JSON config path is resolved in this order:
 socket_stream hotkeys init           # create defaults; refuse an existing file
 socket_stream hotkeys init --force   # reset shortcuts; preserve other settings
 socket_stream hotkeys list           # resolved bindings and platform notes
-socket_stream hotkeys print          # user-managed desktop registration example
+socket_stream hotkeys print          # registration example using resolved bindings
 ```
 
 ```json
@@ -166,9 +166,20 @@ ctrl + alt + s
 
 The anchored pattern selects one-word status titles (`Stopped`, `Active`,
 `Stopping`), excluding `SocketStream — Practice Answer`. Merge the block into
-your `sxhkdrc` if desired. This forwarding path depends on desktop grabs and XKB
-symbol synthesis; it is not an app-owned global binding. SocketStream installs
-nothing automatically.
+your `sxhkdrc` if desired. `hotkeys print` renders the **resolved** bindings, so
+a rebound scroll key is forwarded with the same key. This forwarding path
+depends on desktop grabs and XKB symbol synthesis; it is not an app-owned global
+binding. SocketStream installs nothing automatically.
+
+The forwarded key is delivered to the control window, so the desktop activates
+SocketStream for the key press: pressing an answer-scroll binding while another
+application is foreground scrolls the panel but leaves SocketStream focused.
+That path was verified with `xdotool` on an isolated X11 session (Xvfb plus
+openbox) while a separate browser-titled window was foreground: the scroll moved
+170.4 px and returned to 0, and a following
+`xdotool windowactivate --sync "$previous"` restored the previous active window
+with the new scroll position intact. GNOME/mutter itself was not exercised in
+that check, and native Wayland sessions cannot use this X11 grab path.
 
 ### Linux — Wayland
 
