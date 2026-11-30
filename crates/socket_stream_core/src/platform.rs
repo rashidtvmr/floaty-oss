@@ -62,7 +62,10 @@ pub fn capability_groups() -> Vec<(&'static str, Vec<(&'static str, bool)>)> {
         ),
         ("screencapture (macOS only)", cfg!(target_os = "macos")),
         ("grim (Wayland screenshot)", command_exists("grim")),
-        ("import (X11 screenshot)", command_exists("import")),
+        (
+            "import or ffmpeg x11grab (X11 screenshot)",
+            cfg!(target_os = "linux") && (command_exists("import") || command_exists("ffmpeg")),
+        ),
     ];
     vec![
         ("core capture (this platform)", core),

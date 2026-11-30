@@ -44,8 +44,25 @@ def _probe(args, *, timeout=3, env=None, **_kwargs):
         child.stdout.close()
 
 
+def x11_capture_backend(env=None, which=shutil.which):
+    """X11 root-capture backend the Rust core will use; None when not X11.
+
+    Mirrors ``capture.rs``: ImageMagick ``import`` first, then ffmpeg's
+    x11grab. Wayland and portal selection are deliberately untouched.
+    """
+    env = os.environ if env is None else env
+    if env.get("WAYLAND_DISPLAY") or not env.get("DISPLAY"):
+        return None
+    if which("import"):
+        return "import"
+    if which("ffmpeg"):
+        return "ffmpeg"
+    return "unavailable"
+
+
 def check_sources(audio, screen, source, device, root, *, run=_probe,
-                  which=shutil.which):
+                  which=shutil.which, env=None):
+    env = os.environ if env is None else env
     errors = []
     notes = ["OS access may still require approval; a readiness check is not a permission grant."]
     if not audio and not screen:
@@ -111,5 +128,13 @@ def check_sources(audio, screen, source, device, root, *, run=_probe,
                 errors.append("Accessibility bus check could not run. Check the desktop session.")
         else:
             notes.append("Accessibility bus connectivity was not checked because gdbus is unavailable.")
+        backend = x11_capture_backend(env, which)
+        if backend == "unavailable":
+            errors.append(
+                "X11 screen capture needs ImageMagick's import or ffmpeg with x11grab. "
+                "Install either, then start again.")
+        elif backend == "ffmpeg":
+            notes.append(
+                "X11 capture uses ffmpeg x11grab because ImageMagick's import is unavailable.")
         notes.append("Screen reading prefers accessibility. When authorized OCR needs pixels, approve the OS screen chooser; cancelling stops that read.")
     return errors, notes
