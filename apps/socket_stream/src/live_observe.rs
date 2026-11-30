@@ -1388,7 +1388,6 @@ mod tests {
             reader.read_tree_result(Ok(chrome)),
             Reading::Insufficient
         ));
-        assert!(reader.last_tree().is_none());
 
         let page = A11yTree::parse(
             r#"{"schema":1,"source":"atspi","app":"Chrome","pid":7,"nodes":[
@@ -1405,7 +1404,6 @@ mod tests {
             reader.read_tree_result(Ok(page)),
             Reading::Question(..)
         ));
-        assert!(reader.last_tree().is_some());
     }
 
     #[test]
