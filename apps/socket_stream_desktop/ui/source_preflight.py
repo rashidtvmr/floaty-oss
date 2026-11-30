@@ -44,75 +44,8 @@ def _probe(args, *, timeout=3, env=None, **_kwargs):
         child.stdout.close()
 
 
-def screen_backend(env=None, which=shutil.which):
-    """Backend the Rust core will use for pixels; mirrors capture.rs.
-
-    ``portal`` means the desktop's ScreenCast chooser decides exactly which
-    window or monitor is shared, so pixels are never broader than that choice.
-    """
-    env = os.environ if env is None else env
-    wayland = bool(env.get("WAYLAND_DISPLAY"))
-    desktop = (env.get("XDG_CURRENT_DESKTOP") or "").lower()
-    if wayland:
-        compositor = any(name in desktop for name in ("gnome", "kde", "plasma"))
-        if compositor or not which("grim"):
-            return "portal"
-        return "grim"
-    if env.get("DISPLAY"):
-        return "x11"
-    return "unavailable"
-
-
-def portal_expected(env=None, which=shutil.which):
-    """True when starting a screen session will open the OS ScreenCast chooser."""
-    return screen_backend(env, which) == "portal"
-
-
-def _portal_errors(run, which, root):
-    errors = []
-    if not which("gdbus"):
-        errors.append(
-            "Screen reading on this desktop needs the XDG ScreenCast portal; "
-            "install GLib's gdbus (glib2) and run dependency setup.")
-    if not which("gst-inspect-1.0"):
-        errors.append(
-            "Screen reading on this desktop needs GStreamer with the PipeWire source; "
-            "run dependency setup.")
-    else:
-        try:
-            source = run(["gst-inspect-1.0", "pipewiresrc"], capture_output=True,
-                         text=True, timeout=3, check=False)
-            if source.returncode != 0:
-                errors.append(
-                    "GStreamer's pipewiresrc element is missing; install the PipeWire "
-                    "GStreamer plugin, then start the session again.")
-        except (OSError, subprocess.TimeoutExpired):
-            errors.append("GStreamer readiness check timed out; check the desktop session.")
-    try:
-        probe = run([sys.executable, "-c",
-                     "import dbus, gi; gi.require_version('Gst', '1.0'); "
-                     "from gi.repository import Gst"],
-                    capture_output=True, text=True, timeout=3, check=False)
-        if probe.returncode:
-            errors.append(
-                "The ScreenCast helper needs python3-dbus, Python GI and GStreamer. "
-                "Run dependency setup.")
-    except (OSError, subprocess.TimeoutExpired):
-        errors.append("ScreenCast helper readiness check could not run.")
-    helper = Path(root) / "scripts/linux-portal-capture.py"
-    if not helper.is_file():
-        errors.append(
-            "Bundled ScreenCast capture helper is missing or not executable. "
-            "Reinstall the release.")
-    return errors
-
-
 def check_sources(audio, screen, source, device, root, *, run=_probe,
-                  which=shutil.which, ocr=False, env=None):
-    """Return ``(errors, notes)``. ``ocr`` adds local-OCR readiness only when
-    the user enabled the OCR fallback, so a missing Tesseract never blocks
-    accessibility-only sessions."""
-    env = os.environ if env is None else env
+                  which=shutil.which):
     errors = []
     notes = ["OS access may still require approval; a readiness check is not a permission grant."]
     if not audio and not screen:
@@ -178,26 +111,5 @@ def check_sources(audio, screen, source, device, root, *, run=_probe,
                 errors.append("Accessibility bus check could not run. Check the desktop session.")
         else:
             notes.append("Accessibility bus connectivity was not checked because gdbus is unavailable.")
-        backend = screen_backend(env, which)
-        if backend == "unavailable":
-            errors.append(
-                "No working screenshot backend for this desktop session. On Wayland use "
-                "a desktop with the ScreenCast portal; on X11 install ImageMagick's import.")
-        elif backend == "portal":
-            errors.extend(_portal_errors(run, which, root))
-            notes.append(
-                "Pixels come from the desktop ScreenCast chooser; only the window or "
-                "monitor you pick is captured, and cancelling stops that read.")
-        if ocr:
-            configured = env.get("SOCKET_STREAM_TESSERACT") or "tesseract"
-            if not which(configured):
-                errors.append(
-                    "Local OCR fallback needs Tesseract on PATH or SOCKET_STREAM_TESSERACT "
-                    "set to an executable Tesseract. Install it or point that variable at the "
-                    "bundled runtime binary, then start again.")
-            elif not (which("magick") or which("convert")):
-                notes.append(
-                    "Image-region OCR needs ImageMagick's convert; without it the fallback "
-                    "reads the whole approved frame instead of cropped regions.")
         notes.append("Screen reading prefers accessibility. When authorized OCR needs pixels, approve the OS screen chooser; cancelling stops that read.")
     return errors, notes
