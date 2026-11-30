@@ -26,6 +26,9 @@ under Sources.
   the captured accessibility tree. Model content is never executed.
 - Answers follow the bottom during streaming only if the reader is already at
   the bottom. Reading higher in a long answer preserves that scroll position.
+  **Ctrl+Alt+Up** and **Ctrl+Alt+Down** move one readable page (80% of the
+  viewport, at least 40 px) and clamp at both ends; a scroll taken while an
+  answer streams is not undone by a pending render.
 - Background opacity defaults to **90%**, configurable **55–100%**. Text stays
   opaque at rest. Text size defaults to **16 px**, adjustable **13–22 px**.
   Preferences preview immediately and persist on Save.
@@ -86,7 +89,10 @@ uses the existing XWayland dock path.
 
 1. CSS/layout, all workspace pages and compact reading space.
 2. Shared pin/history state, new-question counts, transcript and copied Markdown.
-3. Long-answer scroll retention and horizontal code access.
+3. Long-answer scroll retention, horizontal code access, both Ctrl+Alt arrow
+   shortcuts on the panel and control window, page-step math, top/bottom
+   boundaries, focus in the answer/prompt, disable and rebinding, and the
+   stream-restore race that could undo a keyboard scroll.
 4. Appearance preview, Save, reduced motion and GTK animation preference.
 5. Shortcut recording, conflicts, Save, Reset and enabled state.
 6. Pause/Resume, Stop, new-process identity and pipe cleanup.

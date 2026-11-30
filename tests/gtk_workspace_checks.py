@@ -976,6 +976,198 @@ class WorkspaceChecks(unittest.TestCase):
         self.panel.scroll_answer(-10000)
         self.assertEqual(adjustment.get_value(), 0)
 
+    def _long_scroll_answer(self):
+        """Seed a long generated conversation and settle its GTK layout."""
+        self.send("session_started")
+        self.send("question_detected", "one", text="Long generated question")
+        self.send("answer_delta", "one", text="\n".join(
+            f"Answer line {i} " + "detail " * 8 for i in range(300)))
+        self.send("answer_completed", "one")
+        self.panel.show()
+        pump(240)
+        adjustment = self.panel.answer_scroll.get_vadjustment()
+        for _ in range(20):
+            upper = adjustment.get_upper()
+            pump(60)
+            if adjustment.get_upper() == upper and adjustment.get_page_size() > 0:
+                break
+        self.assertGreater(adjustment.get_upper(), adjustment.get_page_size() * 4,
+                           "generated answer must overflow the visible page")
+        return adjustment
+
+    def test_scroll_shortcuts_both_directions_boundaries_and_focus(self):
+        adjustment = self._long_scroll_answer()
+        modifiers = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.MOD1_MASK
+        self.assertEqual(self.app.shortcuts.accelerator_for("scroll_answer_up").display(), "Ctrl+Alt+Up")
+        self.assertEqual(self.app.shortcuts.accelerator_for("scroll_answer_down").display(), "Ctrl+Alt+Down")
+
+        def press(window, key):
+            return Gtk.accel_groups_activate(window, key, modifiers)
+
+        def bottom():
+            return max(adjustment.get_lower(), adjustment.get_upper() - adjustment.get_page_size())
+
+        # The panel is non-activating by default; it accepts keyboard focus
+        # only after an explicit click on the prompt or selectable answer.
+        self.assertFalse(self.panel.window.get_accept_focus())
+        self.panel.permit_prompt_focus()
+        self.assertTrue(self.panel.window.get_accept_focus())
+        self.panel.restore_nonactivating()
+        self.assertFalse(self.panel.window.get_accept_focus())
+
+        # Top boundary: Up is consumed but never moves above the start.
+        adjustment.set_value(0)
+        pump()
+        self.assertTrue(press(self.panel.window, Gdk.KEY_Up))
+        self.assertEqual(adjustment.get_value(), 0)
+        self.assertTrue(press(self.app, Gdk.KEY_Up))
+        self.assertEqual(adjustment.get_value(), 0)
+
+        # Down from the top moves one readable page (80% of the viewport).
+        page = adjustment.get_page_size()
+        step = max(40.0, page * 0.8)
+        self.assertGreater(page, 100)
+        self.assertTrue(press(self.panel.window, Gdk.KEY_Down))
+        self.assertAlmostEqual(adjustment.get_value(), step, delta=1)
+        self.assertEqual(self.panel._model.state.display_snapshot()["request_id"], "one",
+                         "scrolling must not change the selected answer")
+        self.assertFalse(self.panel._model.state.display_snapshot()["pinned"])
+
+        # Bottom boundary: the last page stops exactly at upper - page_size and
+        # further Down presses are consumed without overscrolling.
+        presses = 0
+        while adjustment.get_value() < bottom() - 0.5 and presses < 500:
+            self.assertTrue(press(self.app if presses % 2 else self.panel.window, Gdk.KEY_Down))
+            presses += 1
+        self.assertAlmostEqual(adjustment.get_value(), bottom(), delta=1)
+        self.assertTrue(press(self.panel.window, Gdk.KEY_Down))
+        self.assertAlmostEqual(adjustment.get_value(), bottom(), delta=1)
+
+        # Up from the bottom moves back one page and reaches the top exactly.
+        self.assertTrue(press(self.panel.window, Gdk.KEY_Up))
+        self.assertAlmostEqual(adjustment.get_value(), max(0, bottom() - step), delta=1)
+        presses = 0
+        while adjustment.get_value() > 0.5 and presses < 500:
+            self.assertTrue(press(self.panel.window, Gdk.KEY_Up))
+            presses += 1
+        self.assertEqual(adjustment.get_value(), 0)
+        self.assertTrue(press(self.panel.window, Gdk.KEY_Up))
+        self.assertEqual(adjustment.get_value(), 0)
+
+        # Focus inside the answer view or the prompt entry still scrolls the
+        # reader, and typed prompt text is not disturbed.
+        self.panel.answer.grab_focus()
+        pump(50)
+        self.assertTrue(self.panel.answer.has_focus())
+        adjustment.set_value(0)
+        self.assertTrue(press(self.panel.window, Gdk.KEY_Down))
+        self.assertGreater(adjustment.get_value(), 0)
+        self.panel.prompt_entry.set_text("draft question")
+        self.panel.prompt_entry.grab_focus()
+        pump(50)
+        self.assertTrue(self.panel.prompt_entry.has_focus())
+        adjustment.set_value(0)
+        self.assertTrue(press(self.panel.window, Gdk.KEY_Down))
+        self.assertGreater(adjustment.get_value(), 0)
+        self.assertEqual(self.panel.prompt_entry.get_text(), "draft question")
+
+        # Disabling shortcuts removes both windows' accelerators.
+        self.app._install_shortcuts(controller.parse_bindings({}), False)
+        self.assertFalse(press(self.panel.window, Gdk.KEY_Down))
+        self.assertFalse(press(self.app, Gdk.KEY_Down))
+
+        # Rebinding applies immediately and retires the old arrow keys.
+        self.app._install_shortcuts(controller.parse_bindings({
+            "scroll_answer_up": "ctrl+alt+f7",
+            "scroll_answer_down": "ctrl+alt+f8",
+        }), True)
+        adjustment.set_value(0)
+        self.assertFalse(press(self.panel.window, Gdk.KEY_Down))
+        self.assertTrue(Gtk.accel_groups_activate(self.panel.window, Gdk.KEY_F8, modifiers))
+        self.assertGreater(adjustment.get_value(), 0)
+        moved = adjustment.get_value()
+        self.assertTrue(Gtk.accel_groups_activate(self.app, Gdk.KEY_F7, modifiers))
+        self.assertLess(adjustment.get_value(), moved)
+        self.app._install_shortcuts(controller.parse_bindings({}), True)
+
+    def test_pending_stream_restore_never_undoes_keyboard_scroll(self):
+        adjustment = self._long_scroll_answer()
+        adjustment.set_value(max(adjustment.get_lower(),
+                                 adjustment.get_upper() - adjustment.get_page_size()))
+        pump()
+        self.panel._flush_answer()
+        self.panel.scroll_answer(-1)
+        moved = adjustment.get_value()
+        self.assertLess(moved, adjustment.get_upper() - adjustment.get_page_size())
+        pump()
+        self.assertAlmostEqual(adjustment.get_value(), moved, delta=1,
+                               msg="a pending stream restore must not undo Ctrl+Alt+Up")
+        # The wheel path uses the same reader-moved marker.
+        epoch = self.panel._scroll_epoch
+        self.panel._on_answer_scroll(self.panel.answer_scroll, None)
+        self.assertEqual(self.panel._scroll_epoch, epoch + 1)
+        self.panel._flush_answer()
+        self.panel._on_answer_scroll(self.panel.answer_scroll, None)
+        adjustment.set_value(max(adjustment.get_lower(), moved - 40))
+        expected = adjustment.get_value()
+        pump()
+        self.assertAlmostEqual(adjustment.get_value(), expected, delta=1)
+
+    @unittest.skipUnless(os.environ.get("SOCKET_STREAM_GTK_KEY_CHECKS") == "1",
+                         "opt-in synthetic X11 key checks")
+    def test_scroll_shortcuts_receive_real_key_events(self):
+        """Ctrl+Alt+Up/Down arrive as real X11 key events on both windows."""
+        if os.environ.get("SOCKET_STREAM_GTK_UINPUT_FD"):
+            self.skipTest("XTest focus path; uinput needs a compositor click")
+        gi.require_version("GdkX11", "3.0")
+        from gi.repository import GdkX11
+        from gtk_input import DesktopInput
+
+        adjustment = self._long_scroll_answer()
+        screen = self.app.get_screen()
+        device = DesktopInput(screen.get_width(), screen.get_height())
+        try:
+            def chord(key):
+                for name, pressed in (("ctrl", True), ("alt", True), (key, True),
+                                      (key, False), ("alt", False), ("ctrl", False)):
+                    device.key(name, pressed)
+                    pump(40)
+                pump(120)
+
+            def focus(window, toplevel):
+                server_time = GdkX11.x11_get_server_time(window.get_window())
+                window.get_window().focus(server_time)
+                pump()
+                self.assertTrue(wait_for(toplevel.has_toplevel_focus, timeout=1200),
+                                "test window did not receive X11 focus")
+
+            # The panel is non-activating until an explicit user gesture.
+            self.panel.permit_focus()
+            focus(self.panel.window, self.panel.window)
+            adjustment.set_value(0)
+            chord("down")
+            first = adjustment.get_value()
+            self.assertGreater(first, 0, "Ctrl+Alt+Down did not scroll the focused panel")
+            chord("down")
+            self.assertGreater(adjustment.get_value(), first, "second Ctrl+Alt+Down did not advance")
+            chord("up")
+            self.assertAlmostEqual(adjustment.get_value(), first, delta=2,
+                                   msg="Ctrl+Alt+Up did not restore the focused panel position")
+            self.panel.restore_nonactivating()
+
+            # The control window carries the same accelerators.
+            server_time = GdkX11.x11_get_server_time(self.app.get_window())
+            self.app.present_with_time(server_time)
+            focus(self.app, self.app)
+            adjustment.set_value(0)
+            chord("down")
+            self.assertGreater(adjustment.get_value(), 0,
+                               "Ctrl+Alt+Down did not scroll from the control window")
+            chord("up")
+            self.assertEqual(adjustment.get_value(), 0)
+        finally:
+            device.close()
+
     @unittest.skipUnless(os.environ.get("SOCKET_STREAM_GTK_WHEEL_CHECKS") == "1", "opt-in X11 wheel injection")
     def test_mouse_wheel_reaches_answer_with_cursor_blending(self):
         if not shutil.which("xdotool"):
