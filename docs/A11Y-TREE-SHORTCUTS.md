@@ -410,7 +410,7 @@ Default bindings (also written to a fresh config file):
   atomic replace with the GTK editor; malformed/non-object files are refused.
 - `hotkeys print` — print the platform-native registration snippet (an `sxhkdrc` block for X11,
   a note about `org.freedesktop.portal.GlobalShortcuts` for Wayland, and the in-app equivalents
-  for macOS). It never installs anything by itself.
+  for macOS). It uses the resolved config bindings and never installs anything by itself.
 
 ### 3.4 Desktop integration
 
