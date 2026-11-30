@@ -3,10 +3,12 @@ set -u
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 echo "SocketStream Linux dependency check ($(uname -s)/$(uname -m))"
 missing=0
-for tool in python3 tesseract ffmpeg pactl; do
+for tool in python3 tesseract ffmpeg; do
   if command -v "$tool" >/dev/null 2>&1; then echo "[OK] $tool"
   else echo "[MISSING] $tool"; missing=1; fi
 done
+if command -v pactl >/dev/null 2>&1; then echo "[OK] pactl"
+else echo "[OPTIONAL] pactl not installed; default audio uses PipeWire's pulse-compatible monitor"; fi
 if [ -x /usr/bin/python3 ]; then
   if ! /usr/bin/python3 - <<'PY'
 import dbus, gi

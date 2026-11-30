@@ -51,8 +51,12 @@ def check_sources(audio, screen, source, device, root, *, run=_probe,
     if not audio and not screen:
         return ["Select audio and/or screen."], notes
     if audio:
-        if not which("ffmpeg") or not which("pactl"):
-            errors.append("Audio needs FFmpeg and PulseAudio/PipeWire's pactl. Run dependency setup.")
+        if not which("ffmpeg"):
+            errors.append("Audio needs FFmpeg. Run dependency setup.")
+        elif not which("pactl"):
+            notes.append("PulseAudio CLI tools are unavailable; default audio devices use "
+                         "PipeWire's pulse-compatible monitor. Install pulseaudio-utils to "
+                         "select explicit devices.")
         else:
             try:
                 result = run(["pactl", "list", "short", "sources"], capture_output=True,

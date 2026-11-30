@@ -171,6 +171,16 @@ fn child(command: &mut Command) -> Result<Child, String> {
         })
 }
 
+/// Pulse capture device for system audio. Prefers the concrete sink monitor
+/// discovered via pactl; PipeWire's PulseAudio server also resolves the
+/// `@DEFAULT_MONITOR@` alias, so no CLI utility is required.
+fn default_monitor_input(sink: Option<&str>) -> String {
+    match sink {
+        Some(sink) if !sink.is_empty() && sink.len() <= 1024 => format!("{sink}.monitor"),
+        _ => "@DEFAULT_MONITOR@".to_owned(),
+    }
+}
+
 async fn capture_command(root: &Path, source: &str, device: &str) -> Result<Command, String> {
     if cfg!(target_os = "macos") {
         if device != "default" {
@@ -188,7 +198,9 @@ async fn capture_command(root: &Path, source: &str, device: &str) -> Result<Comm
     }
     let mut input = device.to_owned();
     if source == "system" && device == "default" {
-        let result = tokio::time::timeout(
+        // pactl is optional: PipeWire's PulseAudio server resolves
+        // @DEFAULT_MONITOR@ to the default sink's monitor without it.
+        let sink = tokio::time::timeout(
             Duration::from_secs(3),
             Command::new("pactl")
                 .arg("get-default-sink")
@@ -196,15 +208,13 @@ async fn capture_command(root: &Path, source: &str, device: &str) -> Result<Comm
                 .output(),
         )
         .await
-        .map_err(|_| "Audio sink lookup timed out.")?
-        .map_err(|_| "Install PulseAudio/PipeWire's pactl tool.")?;
-        let sink = String::from_utf8_lossy(&result.stdout).trim().to_owned();
-        if !result.status.success() || sink.is_empty() || sink.len() > 1024 {
-            return Err(
-                "Default playback monitor unavailable; select an explicit monitor device.".into(),
-            );
-        }
-        input = format!("{sink}.monitor");
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|result| {
+            let sink = String::from_utf8_lossy(&result.stdout).trim().to_owned();
+            (result.status.success() && !sink.is_empty() && sink.len() <= 1024).then_some(sink)
+        });
+        input = default_monitor_input(sink.as_deref());
     }
     let mut cmd = Command::new("ffmpeg");
     cmd.args([
@@ -1073,6 +1083,17 @@ async fn run_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_monitor_input_prefers_sink_and_falls_back_to_pipewire_alias() {
+        assert_eq!(default_monitor_input(Some("sink0")), "sink0.monitor");
+        assert_eq!(default_monitor_input(None), "@DEFAULT_MONITOR@");
+        assert_eq!(default_monitor_input(Some("")), "@DEFAULT_MONITOR@");
+        assert_eq!(
+            default_monitor_input(Some(&"x".repeat(1025))),
+            "@DEFAULT_MONITOR@"
+        );
+    }
 
     #[test]
     fn transcript_deduplicates_finals_and_bounds_history_and_pending() {
