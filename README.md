@@ -51,6 +51,9 @@ For a cloud OpenAI-compatible endpoint set `SOCKET_STREAM_BASE_URL`, `SOCKET_STR
 ## Development
 
 `docs/FEATURES.md`, `docs/ARCHITECTURE.md`, `docs/ACCEPTANCE.md`, `tasks/backlog.json`, `AGENTS.md`.
+OpenCode users get synthetic test tools automatically from
+`.opencode/plugins/socketstream-test-tools/`; see
+[the tool guide](docs/OPENCODE-TOOLS.md).
 
 Contributions welcome. Actual lightweight native UI shells are AppKit and GTK3; the excluded Slint prototype is unused.
 
