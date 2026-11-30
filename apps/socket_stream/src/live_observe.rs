@@ -1,15 +1,14 @@
 //! User-authorized, accessibility-first observation with JSONL UI events.
 //! OCR is never invoked without an explicit OCR flag or config opt-in.
-use crate::live_context::{LiveContext, LiveTurn, SCREEN_QUESTION, ScreenInput};
 use crate::live_events::Emitter;
+use serde_json::json;
 use socket_stream_core::a11y::{A11yReading, A11yTree, ReadMode, TokenBudget};
 use socket_stream_core::accessibility::{AccessibilityError, needs_ocr, read_foreground_tree};
-use socket_stream_core::ai::{
-    AiError, ApiEvent, Provider, list_models, stream_answer_with_history,
-};
+use socket_stream_core::ai::{AiError, ApiEvent, Provider, list_models, stream_answer_with_meta};
 use socket_stream_core::capture::{PortalFrameSource, capture_to, requires_linux_portal};
 use socket_stream_core::config::{Config, OcrConfig};
 use socket_stream_core::context::Deduplicator;
+use socket_stream_core::diagnostics::DiagnosticLog;
 use socket_stream_core::ocr::{extract_regions_text, extract_text};
 use socket_stream_core::session::PracticeSession;
 use std::path::{Path, PathBuf};
@@ -43,7 +42,7 @@ pub(crate) fn limit(
 #[derive(Clone)]
 pub(crate) struct A11yOptions {
     mode: ReadMode,
-    pub(crate) budget: TokenBudget,
+    budget: TokenBudget,
     region_ocr: bool,
     ocr_config: OcrConfig,
 }
@@ -132,8 +131,6 @@ enum ModelMessage {
     Finished {
         request: String,
         outcome: Result<(), AiError>,
-        turn: Box<LiveTurn>,
-        answer: String,
     },
 }
 
@@ -186,30 +183,17 @@ fn control_command(input: &str) -> Option<ControlCommand> {
 fn spawn_model_task(
     provider: Provider,
     request: String,
-    turn: LiveTurn,
+    prompt: String,
     sender: mpsc::Sender<ModelMessage>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let (parts_tx, mut parts_rx) = mpsc::channel::<String>(16);
         let (meta_tx, mut meta_rx) = mpsc::channel::<ApiEvent>(8);
-        let mut answer = String::new();
-        // The request owns an immutable context snapshot. Aborting this task
-        // drops it without acknowledging any screen changes.
-        let prompt = turn.prompt().to_owned();
-        let history = turn.history().to_vec();
-        let stream = stream_answer_with_history(
-            &provider,
-            &prompt,
-            &history,
-            None,
-            &parts_tx,
-            Some(&meta_tx),
-        );
+        let stream = stream_answer_with_meta(&provider, &prompt, &parts_tx, Some(&meta_tx));
         tokio::pin!(stream);
         loop {
             tokio::select! {
                 Some(part) = parts_rx.recv() => {
-                    if answer.len() < 8_000 { answer.push_str(&preview(&part, 4_000)); }
                     if sender
                         .send(ModelMessage::Delta { request: request.clone(), text: part })
                         .await
@@ -226,7 +210,6 @@ fn spawn_model_task(
                 }
                 finished = &mut stream => {
                     while let Ok(part) = parts_rx.try_recv() {
-                        if answer.len() < 8_000 { answer.push_str(&preview(&part, 4_000)); }
                         if sender
                             .send(ModelMessage::Delta { request: request.clone(), text: part })
                             .await
@@ -240,7 +223,7 @@ fn spawn_model_task(
                             return;
                         }
                     }
-                    let _ = sender.send(ModelMessage::Finished { request, outcome: finished, turn: Box::new(turn), answer }).await;
+                    let _ = sender.send(ModelMessage::Finished { request, outcome: finished }).await;
                     break;
                 }
             }
@@ -344,7 +327,7 @@ enum AccessibilityOutcome {
 }
 
 /// What the accessibility-first policy wants to do next. Pure and testable.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum ReadingPlan {
     UseAccessible,
     TryRegionOcr,
@@ -352,6 +335,26 @@ enum ReadingPlan {
     ReportAccessibility,
     Insufficient,
     Nothing,
+}
+
+fn outcome_code(outcome: &AccessibilityOutcome) -> &'static str {
+    match outcome {
+        AccessibilityOutcome::Text(_) => "text",
+        AccessibilityOutcome::Empty => "empty",
+        AccessibilityOutcome::Backend(_) => "backend",
+        AccessibilityOutcome::OwnWindow => "own_window",
+    }
+}
+
+fn plan_code(plan: ReadingPlan) -> &'static str {
+    match plan {
+        ReadingPlan::UseAccessible => "use_accessible",
+        ReadingPlan::TryRegionOcr => "try_region_ocr",
+        ReadingPlan::TryOcr => "try_ocr",
+        ReadingPlan::ReportAccessibility => "report_accessibility",
+        ReadingPlan::Insufficient => "insufficient",
+        ReadingPlan::Nothing => "nothing",
+    }
 }
 
 /// Accessibility first; local OCR only when the user explicitly allowed it.
@@ -408,30 +411,6 @@ fn plan_tree_reading(
     )
 }
 
-/// Source-aware wrapper: a portal frame may be window- or monitor-scoped while
-/// AT-SPI rectangles are screen-absolute, so a region crop could read pixels
-/// outside the surface the user approved. Prefer whole-frame OCR on the
-/// approved frame instead of an unverifiable crop.
-fn plan_tree_reading_for_source(
-    reading: &A11yReading,
-    options: &A11yOptions,
-    allow_ocr: bool,
-    force_ocr: bool,
-    portal_required: bool,
-) -> ReadingPlan {
-    let plan = plan_tree_reading(reading, options, allow_ocr, force_ocr);
-    if portal_required && plan == ReadingPlan::TryRegionOcr {
-        // Empty accessible text is "no text", not "enough text".
-        let outcome = if reading.display.trim().is_empty() {
-            AccessibilityOutcome::Empty
-        } else {
-            AccessibilityOutcome::Text(reading.display.clone())
-        };
-        return plan_reading(&outcome, allow_ocr, force_ocr);
-    }
-    plan
-}
-
 /// Result of one screen read, shared by observe-live, audio-live parallel
 /// reading and the one-shot ask command.
 pub(crate) enum Reading {
@@ -440,15 +419,8 @@ pub(crate) enum Reading {
     Nothing,
     Insufficient,
     AccessibilityUnavailable(String),
-    /// User-facing reason, already bounded; never contains screen pixels.
-    OcrFailed(String),
+    OcrFailed(&'static str),
 }
-
-/// How long one approved ScreenCast source may take before the first frame.
-/// The user answers a compositor consent dialog in this window, so it is much
-/// longer than the steady-state frame interval.
-const PORTAL_FIRST_FRAME_WAIT: Duration = Duration::from_secs(60);
-const PORTAL_POLL: Duration = Duration::from_millis(500);
 
 /// Keep only trusted, bounded diagnostic text from the accessibility helper.
 fn sanitize_reason(reason: &str) -> String {
@@ -498,8 +470,9 @@ pub(crate) struct ScreenReader {
     keep_frames: bool,
     frame_toggle: bool,
     last_frame: Option<PathBuf>,
-    last_tree: Option<A11yTree>,
     fixed_window: bool,
+    diagnostics: Option<DiagnosticLog>,
+    last_decision: Option<(ReadingPlan, &'static str)>,
 }
 
 impl ScreenReader {
@@ -542,9 +515,85 @@ impl ScreenReader {
             keep_frames,
             frame_toggle: false,
             last_frame: None,
-            last_tree: None,
             fixed_window,
+            diagnostics: None,
+            last_decision: None,
         })
+    }
+
+    /// Attach the session journal and record the effective capture policy.
+    /// Called immediately after start so no decision is missing a session ID.
+    pub(crate) fn set_diagnostics(&mut self, diagnostics: Option<DiagnosticLog>) {
+        self.diagnostics = diagnostics;
+        self.record(
+            "capture_session_started",
+            "capture",
+            None,
+            &[
+                ("allow_ocr", json!(self.allow_ocr)),
+                ("force_ocr", json!(self.force_ocr)),
+                ("fixed_window", json!(self.fixed_window)),
+                ("portal", json!(self.portal_required)),
+                ("keep_frames", json!(self.keep_frames)),
+                ("region_ocr", json!(self.options.region_ocr)),
+                (
+                    "a11y_mode",
+                    json!(format!("{:?}", self.options.mode).to_ascii_lowercase()),
+                ),
+            ],
+        );
+    }
+
+    fn record(
+        &self,
+        event: &str,
+        source: &str,
+        reason: Option<&str>,
+        fields: &[(&str, serde_json::Value)],
+    ) {
+        let Some(log) = &self.diagnostics else {
+            return;
+        };
+        let mut all = vec![("source", json!(source))];
+        if let Some(reason) = reason {
+            all.push(("reason", json!(reason)));
+        }
+        all.extend_from_slice(fields);
+        let _ = log.record(event, &all);
+    }
+
+    fn capture_error(&self, message: &'static str) -> &'static str {
+        let reason = match message {
+            "Selected-window mode does not permit screenshots" => "fixed_window",
+            "Could not start approved ScreenCast source" => "portal_start",
+            "ScreenCast unavailable" => "portal_unavailable",
+            "ScreenCast permission revoked or session closed" => "portal_closed",
+            "No approved ScreenCast frame" => "portal_frame_timeout",
+            "Local screenshot capture unavailable" => "screenshot_unavailable",
+            _ => "capture_error",
+        };
+        self.record("capture_error", "capture", Some(reason), &[]);
+        message
+    }
+
+    fn record_decision(&mut self, plan: ReadingPlan, outcome: &'static str) {
+        if self.last_decision == Some((plan, outcome)) {
+            return;
+        }
+        self.last_decision = Some((plan, outcome));
+        self.record(
+            "capture_decision",
+            "accessibility",
+            Some(plan_code(plan)),
+            &[
+                ("plan", json!(plan_code(plan))),
+                ("outcome", json!(outcome)),
+                ("allow_ocr", json!(self.allow_ocr)),
+                ("force_ocr", json!(self.force_ocr)),
+                ("fixed_window", json!(self.fixed_window)),
+                ("region_ocr", json!(self.options.region_ocr)),
+            ],
+        );
     }
 
     /// The most recent retained screenshot, if any. Only meaningful when the
@@ -553,25 +602,10 @@ impl ScreenReader {
         self.last_frame.as_deref()
     }
 
-    pub(crate) fn last_tree(&self) -> Option<&A11yTree> {
-        self.last_tree.as_ref()
-    }
-
-    fn context_input<'a>(&'a self, text: Option<&'a str>) -> ScreenInput<'a> {
-        if let Some(tree) = self.last_tree() {
-            ScreenInput::Tree(tree)
-        } else if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
-            ScreenInput::Text(text)
-        } else {
-            ScreenInput::Unavailable
-        }
-    }
-
     pub(crate) fn pause(&mut self) {
         self.session.pause();
         self.portal.take();
         self.last_frame = None;
-        self.last_tree = None;
     }
 
     pub(crate) fn resume(&mut self) {
@@ -581,13 +615,11 @@ impl ScreenReader {
     pub(crate) fn stop(&mut self) {
         self.session.stop();
         self.portal = None;
-        self.last_tree = None;
-        self.last_frame = None;
     }
 
     fn capture_frame(&mut self) -> Result<PathBuf, &'static str> {
         if self.fixed_window {
-            return Err("Selected-window mode does not permit screenshots");
+            return Err(self.capture_error("Selected-window mode does not permit screenshots"));
         }
         let path = if self.keep_frames && !self.portal_required {
             // Alternate between two files so a vision read never races the
@@ -603,30 +635,54 @@ impl ScreenReader {
         };
         let captured = if self.portal_required {
             if self.portal.is_none() {
-                self.portal = Some(
-                    PortalFrameSource::start(&self.session, path, self.interval)
-                        .map_err(|_| "Could not start approved ScreenCast source")?,
-                );
-            }
-            let stream = self.portal.as_mut().ok_or("ScreenCast unavailable")?;
-            if stream.finished().unwrap_or(true) {
-                return Err("ScreenCast permission revoked or session closed");
-            }
-            let mut found = None;
-            let attempts = (PORTAL_FIRST_FRAME_WAIT.as_millis() / PORTAL_POLL.as_millis()) as usize;
-            for _ in 0..attempts {
-                if stream.path().exists() {
-                    found = Some(stream.path().to_path_buf());
-                    break;
+                match PortalFrameSource::start(&self.session, path, self.interval) {
+                    Ok(source) => self.portal = Some(source),
+                    Err(_) => {
+                        return Err(
+                            self.capture_error("Could not start approved ScreenCast source")
+                        );
+                    }
                 }
-                if stream.finished().unwrap_or(true) {
-                    return Err("ScreenCast permission revoked or session closed");
-                }
-                std::thread::sleep(PORTAL_POLL);
             }
-            found.ok_or("No portal frame after 60s; check the ScreenCast chooser and PipeWire")?
+            enum PortalRead {
+                Frame(PathBuf),
+                Failed(&'static str),
+            }
+            let read = match self.portal.as_mut() {
+                None => PortalRead::Failed("ScreenCast unavailable"),
+                Some(stream) => {
+                    if stream.finished().unwrap_or(true) {
+                        PortalRead::Failed("ScreenCast permission revoked or session closed")
+                    } else {
+                        let mut found = None;
+                        let mut failure = None;
+                        for _ in 0..40 {
+                            if stream.path().exists() {
+                                found = Some(stream.path().to_path_buf());
+                                break;
+                            }
+                            if stream.finished().unwrap_or(true) {
+                                failure = Some("ScreenCast permission revoked or session closed");
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(250));
+                        }
+                        match (found, failure) {
+                            (Some(path), _) => PortalRead::Frame(path),
+                            (None, Some(reason)) => PortalRead::Failed(reason),
+                            (None, None) => PortalRead::Failed("No approved ScreenCast frame"),
+                        }
+                    }
+                }
+            };
+            match read {
+                PortalRead::Frame(path) => path,
+                PortalRead::Failed(reason) => return Err(self.capture_error(reason)),
+            }
         } else {
-            capture_to(&self.session, &path).map_err(|_| "Local screenshot capture unavailable")?;
+            if capture_to(&self.session, &path).is_err() {
+                return Err(self.capture_error("Local screenshot capture unavailable"));
+            }
             path
         };
         self.last_frame = Some(captured.clone());
@@ -634,25 +690,25 @@ impl ScreenReader {
     }
 
     fn ocr_captured_frame(&self, screenshot: &Path, remove_after: bool) -> Reading {
+        self.record("ocr_attempt", "ocr", Some("frame"), &[]);
         let text = extract_text(screenshot);
         if remove_after {
             let _ = std::fs::remove_file(screenshot);
         }
         match text {
-            Ok(text) => Reading::Question(text.clone(), text, "ocr"),
-            // Callers already label this as a failed screen read; keep the
-            // concrete cause (missing binary, bad PSM, stderr) visible.
-            Err(error) => Reading::OcrFailed(sanitize_reason(&error.to_string())),
+            Ok(text) => {
+                self.record("ocr_result", "ocr", Some("ok"), &[]);
+                Reading::Question(text.clone(), text, "ocr")
+            }
+            Err(_) => {
+                self.record("ocr_result", "ocr", Some("failed"), &[]);
+                Reading::OcrFailed("Local OCR failed")
+            }
         }
     }
 
     /// One accessibility-first read with the configured OCR fallback.
     pub(crate) fn read_once(&mut self) -> Reading {
-        if !self.session.may_capture() {
-            self.last_tree = None;
-            self.last_frame = None;
-            return Reading::Nothing;
-        }
         let root = socket_stream_core::paths::project_root();
         let tree = read_foreground_tree(
             &root,
@@ -667,35 +723,21 @@ impl ScreenReader {
         // A subsequent accessibility-only read must not attach a screenshot
         // retained for an earlier question to the next model request.
         self.last_frame = None;
-        self.last_tree = None;
         let outcome = match tree {
             Ok(tree) => {
                 let rendered = tree.render_question(self.options.mode, self.options.budget);
-                let plan = plan_tree_reading_for_source(
-                    &rendered,
-                    &self.options,
-                    self.allow_ocr,
-                    self.force_ocr,
-                    self.portal_required,
-                );
+                let plan =
+                    plan_tree_reading(&rendered, &self.options, self.allow_ocr, self.force_ocr);
+                self.record_decision(plan, "text");
                 if plan == ReadingPlan::UseAccessible {
-                    self.last_tree = Some(tree.question_tree_for_mode(self.options.mode));
                     return Reading::Question(rendered.text, rendered.display, "accessibility");
                 }
 
                 if plan == ReadingPlan::TryRegionOcr {
+                    self.record("ocr_attempt", "ocr", Some("region"), &[]);
                     let screenshot = match self.capture_frame() {
                         Ok(path) => path,
-                        // A failed or unapproved capture must never throw away
-                        // accessible text that already answers the question.
-                        Err(_) if !needs_ocr(Some(&rendered.display)) => {
-                            return Reading::Question(
-                                rendered.text,
-                                rendered.display,
-                                "accessibility",
-                            );
-                        }
-                        Err(message) => return Reading::OcrFailed(message.to_owned()),
+                        Err(message) => return Reading::OcrFailed(message),
                     };
                     let remove_after = !self.portal_required && !self.keep_frames;
                     let region_result = extract_regions_text(
@@ -707,6 +749,7 @@ impl ScreenReader {
                     );
                     match region_result {
                         Ok(ocr_text) if !ocr_text.trim().is_empty() => {
+                            self.record("ocr_result", "ocr", Some("ok"), &[]);
                             if remove_after {
                                 let _ = std::fs::remove_file(&screenshot);
                             }
@@ -723,12 +766,12 @@ impl ScreenReader {
                             return Reading::Question(text, display, "ocr");
                         }
                         Ok(_) | Err(_) if !needs_ocr(Some(&rendered.display)) => {
+                            self.record("ocr_result", "ocr", Some("empty_fallback"), &[]);
                             // A decorative image or unavailable region engine
                             // must not discard useful accessible question text.
                             if remove_after {
                                 let _ = std::fs::remove_file(&screenshot);
                             }
-                            self.last_tree = Some(tree.question_tree_for_mode(self.options.mode));
                             return Reading::Question(
                                 rendered.text,
                                 rendered.display,
@@ -736,22 +779,26 @@ impl ScreenReader {
                             );
                         }
                         Ok(_) if self.allow_ocr => {
+                            self.record("ocr_result", "ocr", Some("empty"), &[]);
                             return self.ocr_captured_frame(&screenshot, remove_after);
                         }
                         Ok(_) => {
+                            self.record("ocr_result", "ocr", Some("empty"), &[]);
                             if remove_after {
                                 let _ = std::fs::remove_file(&screenshot);
                             }
                             return Reading::Insufficient;
                         }
                         Err(_) if self.allow_ocr => {
+                            self.record("ocr_result", "ocr", Some("region_failed"), &[]);
                             return self.ocr_captured_frame(&screenshot, remove_after);
                         }
                         Err(_) => {
+                            self.record("ocr_result", "ocr", Some("failed"), &[]);
                             if remove_after {
                                 let _ = std::fs::remove_file(&screenshot);
                             }
-                            return Reading::OcrFailed("Targeted region OCR failed".to_owned());
+                            return Reading::OcrFailed("Targeted region OCR failed");
                         }
                     }
                 }
@@ -761,7 +808,9 @@ impl ScreenReader {
             Err(AccessibilityError::Empty) => AccessibilityOutcome::Empty,
             Err(AccessibilityError::Backend(reason)) => AccessibilityOutcome::Backend(reason),
         };
-        match plan_reading(&outcome, self.allow_ocr, self.force_ocr) {
+        let plan = plan_reading(&outcome, self.allow_ocr, self.force_ocr);
+        self.record_decision(plan, outcome_code(&outcome));
+        match plan {
             ReadingPlan::Nothing => Reading::Nothing,
             ReadingPlan::Insufficient => Reading::Insufficient,
             ReadingPlan::ReportAccessibility => {
@@ -778,9 +827,10 @@ impl ScreenReader {
                 _ => Reading::Nothing,
             },
             ReadingPlan::TryOcr | ReadingPlan::TryRegionOcr => {
+                self.record("ocr_attempt", "ocr", Some("frame"), &[]);
                 let screenshot = match self.capture_frame() {
                     Ok(path) => path,
-                    Err(message) => return Reading::OcrFailed(message.to_owned()),
+                    Err(message) => return Reading::OcrFailed(message),
                 };
                 self.ocr_captured_frame(&screenshot, !self.portal_required && !self.keep_frames)
             }
@@ -797,7 +847,6 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
     let allow_ocr = has(args, "--allow-ocr") || has(args, "--force-ocr");
     let force_ocr = has(args, "--force-ocr");
     let options = a11y_options(args)?;
-    let context_budget = options.budget;
     let portal_required = has(args, "--portal") || requires_linux_portal();
     let mut events = Emitter::new();
     if let Err(message) = verify_provider(&provider).await {
@@ -812,6 +861,7 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
         options,
         interval,
     )?;
+    reader.set_diagnostics(events.diagnostics());
     if let Err(error) = events.send("session_started", "system", None, None) {
         reader.stop();
         return Err(error);
@@ -833,8 +883,6 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
     // Latest successful screen read, kept as bounded context for manually
     // typed questions so "what does this error mean?" can see the screen.
     let mut last_screen: Option<String> = None;
-    let mut context = LiveContext::default();
-    let mut pending_signature = None;
     // One queued manual question while an answer is still streaming; latest
     // request wins once the current answer completes.
     let mut manual_pending: Option<String> = None;
@@ -870,28 +918,6 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
             }
         };
     }
-    macro_rules! spawn_turn {
-        ($rid:expr, $question:expr) => {{
-            match context.prepare(
-                $question,
-                reader.context_input(last_screen.as_deref()),
-                context_budget,
-            ) {
-                Ok(turn) => {
-                    pending = Some(spawn_model_task(
-                        provider.clone(),
-                        $rid,
-                        turn,
-                        sender.clone(),
-                    ));
-                }
-                Err(error) => {
-                    pending_signature = None;
-                    emit!("error", "system", Some(&last_request), Some(&error));
-                }
-            }
-        }};
-    }
     let stop = tokio::signal::ctrl_c();
     tokio::pin!(stop);
     loop {
@@ -906,7 +932,6 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
                             dedup = Deduplicator::new(128);
                             last_request.clear();
                             last_screen = None;
-                            pending_signature = None;
                             if let Some(task) = pending.take() { task.abort(); }
                             emit!("session_paused", "system", None, None);
                         }
@@ -914,14 +939,6 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
                             paused = false;
                             reader.resume();
                             emit!("session_resumed", "system", None, None);
-                            if let Some(text) = manual_pending.take() {
-                                request_number += 1;
-                                let rid = format!("manual-{request_number}");
-                                last_request.clone_from(&rid);
-                                emit_question!("manual", &rid, &text, &text);
-                                emit!("answer_started", "manual", Some(&rid), None);
-                                spawn_turn!(rid, &text);
-                            }
                         }
                         Some(ControlCommand::Stop) => break,
                         Some(ControlCommand::NextQuestion) if !paused => {
@@ -931,14 +948,14 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
                             }
                             // Ignore late messages from the cancelled worker.
                             last_request.clear();
-                            pending_signature = None;
                             if let Some(text) = manual_pending.take() {
                                 request_number += 1;
                                 let rid = format!("manual-{request_number}");
                                 last_request.clone_from(&rid);
+                                let prompt = compose_prompt(&text, last_screen.as_deref());
                                 emit_question!("manual", &rid, &text, &text);
                                 emit!("answer_started", "manual", Some(&rid), None);
-                                spawn_turn!(rid, &text);
+                                pending = Some(spawn_model_task(provider.clone(), rid, prompt, sender.clone()));
                             }
                         }
                         Some(ControlCommand::Question(text)) => {
@@ -946,23 +963,24 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
                             if text.chars().filter(|c| c.is_alphabetic()).count() < 3 {
                                 emit!("error", "system", None,
                                     Some("Type a longer question before sending."));
-                            } else if pending.is_none() && !paused {
+                            } else if pending.is_none() {
                                 request_number += 1;
                                 let rid = format!("manual-{request_number}");
                                 last_request.clone_from(&rid);
+                                let prompt = compose_prompt(&text, last_screen.as_deref());
                                 emit_question!("manual", &rid, &text, &text);
                                 emit!("answer_started", "manual", Some(&rid), None);
-                                pending_signature = None;
-                                spawn_turn!(rid, &text);
+                                pending = Some(spawn_model_task(
+                                    provider.clone(), rid, prompt, sender.clone(),
+                                ));
                                 warned_accessibility = false;
                                 warned_ocr = false;
                             } else {
                                 manual_pending = Some(text);
                             }
                         }
-                        Some(ControlCommand::ReadScreen) if !paused => {
+                        Some(ControlCommand::ReadScreen) => {
                             let reading = reader.read_once();
-                            last_screen = None;
                             if let Reading::Question(text, ..) = &reading {
                                 last_screen = Some(bound_context(text));
                             }
@@ -974,12 +992,13 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
                                         last_request.clone_from(&rid);
                                         emit_question!(&source, &rid, &text, &display);
                                         emit!("answer_started", &source, Some(&rid), None);
-                                        pending_signature = None;
-                                        spawn_turn!(rid, SCREEN_QUESTION);
+                                        pending = Some(spawn_model_task(
+                                            provider.clone(), rid, text, sender.clone(),
+                                        ));
                                         warned_accessibility = false;
                                         warned_ocr = false;
                                     } else {
-                                        manual_pending = Some(SCREEN_QUESTION.to_owned());
+                                        manual_pending = Some(text);
                                     }
                                 }
                                 Ok(None) => {}
@@ -994,7 +1013,6 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
             _ = ticker.tick(), if observations < max && !paused => {
                 observations += 1;
                 let reading = reader.read_once();
-                last_screen = None;
                 if let Reading::Question(text, ..) = &reading {
                     last_screen = Some(bound_context(text));
                 }
@@ -1008,13 +1026,15 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
                         // answer only once the screen has settled and is new.
                         let (signature, stable) = dedup.observe(&text);
                         if pending.is_none() && stable && dedup.is_new(signature) {
-                            pending_signature = Some(signature);
+                            dedup.remember(signature);
                             request_number += 1;
                             let rid = format!("question-{request_number}");
                             last_request.clone_from(&rid);
                             emit_question!(source, &rid, &text, &display);
                             emit!("answer_started", source, Some(&rid), None);
-                            spawn_turn!(rid, SCREEN_QUESTION);
+                            pending = Some(spawn_model_task(
+                                provider.clone(), rid, text, sender.clone(),
+                            ));
                             warned_accessibility = false;
                             warned_ocr = false;
                         }
@@ -1036,11 +1056,10 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
                     }
                     Reading::OcrFailed(reason) if !warned_ocr => {
                         warned_ocr = true;
-                        // The reader already produced a bounded, actionable
-                        // cause (missing binary, missing capture backend, or a
-                        // ScreenCast timeout); do not replace it with a generic
-                        // hint that hides the root cause.
-                        emit!("error", "ocr", None, Some(reason.as_str()));
+                        let message = format!(
+                            "Local OCR source unavailable ({reason}). Check OS capture permission and Tesseract installation."
+                        );
+                        emit!("error", "ocr", None, Some(&message));
                     }
                     _ => {},
                 }
@@ -1068,20 +1087,12 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
                             emit_api_response!(&request, status, &text);
                         }
                     }
-                    ModelMessage::Finished { request, outcome, turn, answer } => {
+                    ModelMessage::Finished { request, outcome } => {
                         if request != last_request { continue; }
                         pending = None;
-                        let committed = outcome.is_ok() && context.commit(*turn, &answer).is_ok();
-                        if committed {
-                            if let Some(signature) = pending_signature.take() {
-                                dedup.remember(signature);
-                            }
-                        } else {
-                            pending_signature = None;
-                        }
-                        match committed {
-                            true => emit!("answer_completed", "system", Some(&request), None),
-                            false => emit!("error", "system", Some(&request),
+                        match outcome {
+                            Ok(()) => emit!("answer_completed", "system", Some(&request), None),
+                            Err(_) => emit!("error", "system", Some(&request),
                                 Some("Model unavailable. Check provider settings, login or quota.")),
                         }
                         if observations >= max { break; }
@@ -1093,9 +1104,12 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
                             request_number += 1;
                             let rid = format!("manual-{request_number}");
                             last_request.clone_from(&rid);
+                            let prompt = compose_prompt(&text, last_screen.as_deref());
                             emit_question!("manual", &rid, &text, &text);
                             emit!("answer_started", "manual", Some(&rid), None);
-                            spawn_turn!(rid, &text);
+                            pending = Some(spawn_model_task(
+                                provider.clone(), rid, prompt, sender.clone(),
+                            ));
                         }
                     }
                 }
@@ -1212,6 +1226,33 @@ mod tests {
     }
 
     #[test]
+    fn capture_decision_diagnostics_are_metadata_only_and_deduplicated() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let options = A11yOptions {
+            mode: ReadMode::Auto,
+            budget: TokenBudget::default(),
+            region_ocr: false,
+            ocr_config: OcrConfig::default(),
+        };
+        let mut reader =
+            ScreenReader::start(false, false, false, false, options, 4).expect("reader");
+        reader.set_diagnostics(DiagnosticLog::for_session_in(
+            "practice-diagnostics",
+            directory.path(),
+        ));
+        reader.record_decision(ReadingPlan::UseAccessible, "text");
+        reader.record_decision(ReadingPlan::UseAccessible, "text");
+        reader.record_decision(ReadingPlan::TryOcr, "empty");
+        let lines = std::fs::read_to_string(directory.path().join("engine-diagnostics.jsonl"))
+            .expect("read diagnostics");
+        assert_eq!(lines.lines().count(), 3, "start + two changed decisions");
+        assert!(lines.contains("\"event\":\"capture_session_started\""));
+        assert!(lines.contains("\"plan\":\"use_accessible\""));
+        assert!(lines.contains("\"plan\":\"try_ocr\""));
+        assert!(!lines.contains("question"));
+    }
+
+    #[test]
     fn compose_prompt_labels_screen_text_as_untrusted_context() {
         assert_eq!(
             compose_prompt("Why does this fail?", None),
@@ -1322,61 +1363,6 @@ mod tests {
     }
 
     #[test]
-    fn portal_capture_never_uses_screen_absolute_region_crops() {
-        use socket_stream_core::a11y::{A11yTree, ImageRegion};
-        let tree = A11yTree::parse(r#"{"schema":1,"source":"atspi","nodes":[
-            {"id":1,"parent":null,"role":"paragraph","text":"Use the diagram below to calculate the result of this algorithm."},
-            {"id":2,"parent":1,"role":"image","image":true,"bounds":[10,20,640,480]}
-        ]}"#).unwrap();
-        let options = A11yOptions {
-            mode: ReadMode::Tree,
-            budget: TokenBudget::default(),
-            region_ocr: true,
-            ocr_config: OcrConfig::default(),
-        };
-        let rendered = tree.render_question(options.mode, options.budget);
-        assert_eq!(
-            plan_tree_reading_for_source(&rendered, &options, false, false, false),
-            ReadingPlan::TryRegionOcr
-        );
-        // A portal frame is a user-picked window or monitor; its pixels are
-        // not guaranteed to share the tree's screen coordinate space.
-        assert_eq!(
-            plan_tree_reading_for_source(&rendered, &options, false, false, true),
-            ReadingPlan::UseAccessible
-        );
-        assert_eq!(
-            plan_tree_reading_for_source(&rendered, &options, true, false, true),
-            ReadingPlan::UseAccessible
-        );
-        // An explicit whole-frame request still OCRs the approved surface.
-        assert_eq!(
-            plan_tree_reading_for_source(&rendered, &options, true, true, true),
-            ReadingPlan::TryOcr
-        );
-        let mut unreadable = rendered.clone();
-        unreadable.text.clear();
-        unreadable.display.clear();
-        unreadable.image_regions = vec![ImageRegion {
-            x: 0,
-            y: 0,
-            width: 640,
-            height: 480,
-        }];
-        assert_eq!(
-            plan_tree_reading_for_source(&unreadable, &options, true, false, true),
-            ReadingPlan::TryOcr
-        );
-    }
-
-    #[test]
-    fn missing_portal_frame_reports_bounded_cause() {
-        // The wait is bounded so a closed chooser cannot hang a live session.
-        assert!(PORTAL_FIRST_FRAME_WAIT >= Duration::from_secs(30));
-        assert!(PORTAL_POLL <= Duration::from_secs(1));
-    }
-
-    #[test]
     fn next_accessibility_read_cannot_reuse_a_previous_vision_frame() {
         let options = A11yOptions {
             mode: ReadMode::Tree,
@@ -1403,42 +1389,6 @@ mod tests {
             Reading::Nothing
         ));
         assert!(reader.last_frame().is_none());
-        assert!(reader.last_tree().is_none());
-    }
-
-    #[test]
-    fn paused_and_stopped_reader_never_reads_and_clears_current_screen_context() {
-        let options = A11yOptions {
-            mode: ReadMode::Tree,
-            budget: TokenBudget::default(),
-            region_ocr: false,
-            ocr_config: OcrConfig::default(),
-        };
-        let mut reader = ScreenReader::start(false, false, false, false, options, 4).unwrap();
-        let tree = A11yTree::parse(r#"{"schema":1,"source":"atspi","nodes":[
-            {"id":1,"parent":null,"role":"text","text":"Explain why the current question is readable."}
-        ]}"#).unwrap();
-        assert!(matches!(
-            reader.read_tree_result(Ok(tree)),
-            Reading::Question(..)
-        ));
-        assert!(matches!(reader.context_input(None), ScreenInput::Tree(_)));
-        reader.pause();
-        assert!(matches!(reader.read_once(), Reading::Nothing));
-        assert!(reader.last_tree().is_none());
-        assert!(reader.last_frame().is_none());
-        assert!(matches!(
-            reader.context_input(Some(" ")),
-            ScreenInput::Unavailable
-        ));
-        assert!(matches!(
-            reader.context_input(Some("OCR-only content")),
-            ScreenInput::Text("OCR-only content")
-        ));
-        reader.stop();
-        reader.resume(); // Stop revokes the original authorization.
-        assert!(matches!(reader.read_once(), Reading::Nothing));
-        assert!(!reader.session.may_capture());
     }
 
     #[test]

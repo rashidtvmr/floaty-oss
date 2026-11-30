@@ -119,6 +119,7 @@ async fn ask_body(
             options,
             interval,
         )?;
+        reader.set_diagnostics(emitter.diagnostics());
         let reading = reader.read_once();
         // Read the approved frame while its owning reader/portal still exists.
         // Stopping and dropping the reader removes its temporary screenshot.
