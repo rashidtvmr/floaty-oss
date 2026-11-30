@@ -3,6 +3,7 @@ mod audio_live;
 mod auth_commands;
 mod extraction_benchmark;
 mod hotkeys;
+#[allow(dead_code)]
 mod live_context;
 mod live_events;
 mod live_observe;
