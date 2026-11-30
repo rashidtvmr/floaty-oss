@@ -694,7 +694,9 @@ impl ScreenReader {
                     } else {
                         let mut found = None;
                         let mut failure = None;
-                        for _ in 0..40 {
+                        // Consent dialogs may remain open while user chooses
+                        // source; retain cancel-aware 60s first-frame window.
+                        for _ in 0..240 {
                             if stream.path().exists() {
                                 found = Some(stream.path().to_path_buf());
                                 break;
@@ -772,6 +774,18 @@ impl ScreenReader {
                 let rendered = tree.render_question(self.options.mode, self.options.budget);
                 let plan =
                     plan_tree_reading(&rendered, &self.options, self.allow_ocr, self.force_ocr);
+                // Portal frames are window/monitor scoped while AT-SPI bounds
+                // are screen-absolute; never crop approved portal pixels by
+                // unverifiable accessibility coordinates.
+                let plan = if self.portal_required && plan == ReadingPlan::TryRegionOcr {
+                    if self.allow_ocr {
+                        ReadingPlan::TryOcr
+                    } else {
+                        ReadingPlan::Insufficient
+                    }
+                } else {
+                    plan
+                };
                 self.record_decision(plan, "text");
                 if plan == ReadingPlan::UseAccessible {
                     self.last_tree = Some(tree.question_tree_for_mode(self.options.mode));
