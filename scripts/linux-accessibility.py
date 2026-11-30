@@ -13,6 +13,7 @@ This helper does not capture pixels or request/bypass OS permissions.
 import argparse
 import json
 import os
+import signal
 import sys
 
 # Legacy text-mode bounds (kept byte-for-byte compatible).
@@ -55,11 +56,11 @@ def children(node):
             yield child
 
 
-def focused_descendant(node, atspi, depth=0, visited=None):
+def focused_descendant(node, atspi, depth=0, visited=None, max_depth=MAX_DEPTH, max_nodes=MAX_NODES):
     """Find the focused widget without reading any text from other widgets."""
     if visited is None:
         visited = set()
-    if node is None or depth > MAX_DEPTH or len(visited) >= MAX_NODES:
+    if node is None or depth > max_depth or len(visited) >= max_nodes:
         return None
     identity = id(node)
     if identity in visited:
@@ -68,7 +69,7 @@ def focused_descendant(node, atspi, depth=0, visited=None):
     if has_state(node, "FOCUSED", atspi):
         return node
     for child in children(node):
-        result = focused_descendant(child, atspi, depth + 1, visited)
+        result = focused_descendant(child, atspi, depth + 1, visited, max_depth, max_nodes)
         if result is not None:
             return result
     return None
@@ -132,19 +133,34 @@ def safe_name(node):
         return ""
 
 
-def safe_text(node):
+def text_content(text_iface, count, atspi=None):
+    # PyGObject may expose Accessible.get_text() (the interface getter) on the
+    # same wrapper as Text.get_text(start, end). Dispatch the Text method
+    # explicitly instead of accidentally calling the zero-argument getter.
+    read = getattr(getattr(atspi, "Text", None), "get_text", None)
+    return read(text_iface, 0, count) if callable(read) else text_iface.get_text(0, count)
+
+
+def safe_text(node, atspi=None, limit=DEFAULT_TREE_CHARS, truncation=None):
     parts = []
+    clipped = False
     try:
         text_iface = node.get_text_iface()
     except Exception:
         text_iface = None
     if text_iface is not None:
         try:
-            count = max(0, int(text_iface.get_character_count()))
+            available = max(0, int(text_iface.get_character_count()))
+            count = max(0, min(available, limit))
+            clipped = count < available
+            if clipped and truncation is not None:
+                truncation["truncated"] = True
             if count:
-                parts.append(str(text_iface.get_text(0, count)))
+                parts.append(str(text_content(text_iface, count, atspi)))
         except Exception:
             pass
+    if clipped and parts:
+        return parts[0]  # Preserve whitespace at a budget boundary/code prefix.
     return " ".join(part.strip() for part in parts if part and part.strip()).strip()
 
 
@@ -168,34 +184,98 @@ def select_foreground(desktop, atspi):
     Raises :class:`OwnWindowError` when SocketStream itself is foreground.
     """
     applications = list(children(desktop))
-    selected = None
-    for app in applications:
-        if has_state(app, "ACTIVE", atspi) or has_state(app, "FOCUSED", atspi):
-            selected = app
-            break
-    if selected is None:
-        for app in applications:
-            if focused_descendant(app, atspi) is not None:
-                selected = app
-                break
-    if selected is None:
+
+    def focused(node):
+        return focused_descendant(node, atspi, max_depth=DEFAULT_TREE_DEPTH, max_nodes=DEFAULT_TREE_NODES) is not None
+
+    # AT-SPI commonly puts ACTIVE on the top-level frame, not its application.
+    # Prefer that frame over stale FOCUSED widgets in background applications,
+    # and read only that window, never all of an application's open windows.
+    frames = [(app, frame) for app in applications for frame in children(app)
+              if safe_role(frame) in ("frame", "window", "dialog")]
+    target = os.environ.get("SOCKET_STREAM_ATSPI_TARGET")
+    active_frames = [(app, frame) for app, frame in frames if has_state(frame, "ACTIVE", atspi)]
+    if target is not None:
+        candidates = [(app, frame) for app, frame in frames if window_identity(frame) == target]
+        if len(candidates) != 1:
+            raise RuntimeError("Selected question window is unavailable. Stop and choose the window again; no other window was read.")
+    elif active_frames:
+        with_focus = [(app, frame) for app, frame in active_frames if focused(frame)]
+        candidates = with_focus or active_frames
+    else:
+        eligible = [app for app in applications if has_state(app, "ACTIVE", atspi)]
+        if not eligible:
+            eligible = [app for app in applications if focused(app)]
+        candidates = []
+        for app in eligible:
+            frames = [node for node in children(app) if safe_role(node) in ("frame", "window", "dialog")]
+            focused_frames = [frame for frame in frames if focused(frame)]
+            if len(focused_frames) == 1:
+                candidates.append((app, focused_frames[0]))
+            elif len(frames) == 1:
+                candidates.append((app, frames[0]))
+            elif frames:
+                raise RuntimeError("Multiple application windows are available. Focus the intended question window and retry.")
+            else:
+                # Some toolkits expose a flat application tree with no window
+                # nodes; there is no known multi-window subtree to traverse.
+                candidates.append((app, app))
+    if not candidates:
         return None
+    if len(candidates) != 1:
+        raise RuntimeError("Multiple accessible windows report focus/active state. Stop and use Choose question window, then Start again.")
+    app, selected = candidates[0]
 
     # The GUI passes its own PID to the capture child; avoid recursively
     # interpreting the assistant's own output as a user question.
     gui_pid = os.environ.get("SOCKET_STREAM_GUI_PID", "")
     try:
-        selected_pid = selected.get_process_id()
+        selected_pid = app.get_process_id()
     except Exception:
         selected_pid = None
     try:
-        selected_name = (selected.get_name() or "").lower()
+        selected_name = (app.get_name() or "").lower()
     except Exception:
         selected_name = ""
     if (gui_pid.isdecimal() and selected_pid == int(gui_pid)) or \
-            "socket_stream" in selected_name or "socketstream" in selected_name:
+            "socket_stream" in selected_name or "socketstream" in selected_name or \
+            safe_name(selected).lower().startswith(("socketstream", "socket_stream")):
         raise OwnWindowError("SocketStream is foreground")
     return selected
+
+
+def window_identity(frame):
+    bus = getattr(getattr(frame, "app", None), "bus_name", None)
+    path = getattr(frame, "path", None)
+    if not isinstance(bus, str) or not bus.startswith(":") or not isinstance(path, str) or not path.startswith("/"):
+        return None
+    return json.dumps([bus, path], separators=(",", ":"))
+
+
+def list_windows(desktop, atspi):
+    """List window labels/identities only; never traverse their text widgets."""
+    result = []
+    for app in children(desktop):
+        app_name = safe_name(app)
+        # GNOME exposes compositor decoration mirrors as frames in addition to
+        # the application's real accessibility tree. They contain no app text.
+        if app_name.lower() in ("gnome-shell", "gnome shell", "mutter-x11-frames"):
+            continue
+        if "socketstream" in app_name.lower() or "socket_stream" in app_name.lower():
+            continue
+        for frame in children(app):
+            identity = window_identity(frame)
+            if safe_role(frame) not in ("frame", "window", "dialog") or identity is None:
+                continue
+            if has_state(frame, "PROTECTED", atspi) or has_state(frame, "DEFUNCT", atspi):
+                continue
+            if safe_pid(app) == os.getpid() or str(safe_pid(app)) == os.environ.get("SOCKET_STREAM_GUI_PID"):
+                continue
+            title = safe_name(frame)[:200]
+            if title.lower().startswith(("socketstream", "socket_stream")):
+                continue
+            result.append({"id": identity, "title": title or "Untitled window", "application": app_name[:100]})
+    return result
 
 
 def mark_focused_ancestors(nodes):
@@ -267,7 +347,7 @@ def build_tree(selected, atspi, max_nodes, max_depth, max_chars):
         role = safe_role(node)
         protected = role_is_protected(role, has_state(node, "PROTECTED", atspi))
         name = safe_name(node)
-        text = "" if protected else safe_text(node)
+        text = "" if protected else safe_text(node, atspi, max(0, max_chars - state["chars"]), state)
         # The character budget covers both accessible labels and text. Keep
         # the pre-order allocation deterministic, with each node's name first.
         remaining = max(0, max_chars - state["chars"])
@@ -377,7 +457,7 @@ def extract(desktop, atspi):
             if text_iface:
                 count = max(0, min(text_iface.get_character_count(), MAX_CHARS - size))
                 if count:
-                    emit(text_iface.get_text(0, count))
+                    emit(text_content(text_iface, count, atspi))
         except Exception:
             pass
         for child in children(node):
@@ -391,7 +471,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description="Read the focused application through AT-SPI."
     )
-    parser.add_argument("--mode", choices=("tree", "text"), default="tree")
+    parser.add_argument("--mode", choices=("tree", "text", "windows"), default="tree")
     parser.add_argument("--max-nodes", type=int, default=DEFAULT_TREE_NODES)
     parser.add_argument("--max-depth", type=int, default=DEFAULT_TREE_DEPTH)
     parser.add_argument("--max-chars", type=int, default=DEFAULT_TREE_CHARS)
@@ -411,9 +491,20 @@ def main(argv=None):
     except (ImportError, ValueError) as exc:
         print(f"AT-SPI unavailable: {exc}", file=sys.stderr)
         return 2
+    def deadline(_signum, _frame):
+        raise TimeoutError("Accessibility read timed out; focus the question window and retry")
+
+    previous = signal.signal(signal.SIGALRM, deadline)
+    signal.setitimer(signal.ITIMER_REAL, 4.0)
     try:
+        if hasattr(Atspi, "set_timeout"):
+            Atspi.set_timeout(250, 250)
+        if hasattr(Atspi, "init"):
+            Atspi.init()
         desktop = Atspi.get_desktop(0)
-        if args.mode == "text":
+        if args.mode == "windows":
+            print(json.dumps(list_windows(desktop, Atspi), separators=(",", ":")))
+        elif args.mode == "text":
             print(extract(desktop, Atspi))
         else:
             print(json.dumps(extract_tree(desktop, Atspi, args), separators=(",", ":")))
@@ -422,6 +513,9 @@ def main(argv=None):
     except Exception as exc:
         print(f"AT-SPI read failed: {exc}", file=sys.stderr)
         return 3
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
     return 0
 
 

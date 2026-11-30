@@ -88,7 +88,7 @@ pub(crate) fn a11y_options(args: &[String]) -> Result<A11yOptions, String> {
     })
 }
 
-fn plausible_question(text: &str) -> bool {
+pub(crate) fn plausible_question(text: &str) -> bool {
     text.len() >= 24
         && text.len() <= 64_000
         && text.chars().filter(|ch| ch.is_alphabetic()).count() >= 12
@@ -103,6 +103,7 @@ enum ControlCommand {
     Question(String),
     /// An explicit capture request from the answer panel.
     ReadScreen,
+    NextQuestion,
 }
 
 enum ModelMessage {
@@ -168,6 +169,7 @@ fn control_command(input: &str) -> Option<ControlCommand> {
         "resume" => Some(ControlCommand::Resume),
         "stop" => Some(ControlCommand::Stop),
         "read-screen" => Some(ControlCommand::ReadScreen),
+        "next-question" => Some(ControlCommand::NextQuestion),
         _ => line
             .strip_prefix("question ")
             .map(|rest| ControlCommand::Question(rest.trim().to_owned())),
@@ -446,6 +448,7 @@ pub(crate) struct ScreenReader {
     keep_frames: bool,
     frame_toggle: bool,
     last_frame: Option<PathBuf>,
+    fixed_window: bool,
 }
 
 impl ScreenReader {
@@ -460,6 +463,19 @@ impl ScreenReader {
         options: A11yOptions,
         interval: u64,
     ) -> Result<Self, String> {
+        // A fixed AT-SPI object is consent for that window's text, never for
+        // foreground/full-desktop pixels. This also covers missing targets.
+        let fixed_window =
+            cfg!(target_os = "linux") && std::env::var_os("SOCKET_STREAM_ATSPI_TARGET").is_some();
+        let (allow_ocr, force_ocr, keep_frames, portal_required) = if fixed_window {
+            (false, false, false, false)
+        } else {
+            (allow_ocr, force_ocr, keep_frames, portal_required)
+        };
+        let mut options = options;
+        if fixed_window {
+            options.region_ocr = false;
+        }
         let mut session = PracticeSession::new();
         session.start(true).map_err(str::to_owned)?;
         let temp = tempfile::tempdir().map_err(|_| "cannot create temporary capture directory")?;
@@ -475,6 +491,7 @@ impl ScreenReader {
             keep_frames,
             frame_toggle: false,
             last_frame: None,
+            fixed_window,
         })
     }
 
@@ -500,6 +517,9 @@ impl ScreenReader {
     }
 
     fn capture_frame(&mut self) -> Result<PathBuf, &'static str> {
+        if self.fixed_window {
+            return Err("Selected-window mode does not permit screenshots");
+        }
         let path = if self.keep_frames && !self.portal_required {
             // Alternate between two files so a vision read never races the
             // next capture writing into the same path.
@@ -776,6 +796,23 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
                             emit!("session_resumed", "system", None, None);
                         }
                         Some(ControlCommand::Stop) => break,
+                        Some(ControlCommand::NextQuestion) if !paused => {
+                            if let Some(task) = pending.take() {
+                                task.abort();
+                                emit!("answer_cancelled", "system", Some(&last_request), None);
+                            }
+                            // Ignore late messages from the cancelled worker.
+                            last_request.clear();
+                            if let Some(text) = manual_pending.take() {
+                                request_number += 1;
+                                let rid = format!("manual-{request_number}");
+                                last_request.clone_from(&rid);
+                                let prompt = compose_prompt(&text, last_screen.as_deref());
+                                emit_question!("manual", &rid, &text, &text);
+                                emit!("answer_started", "manual", Some(&rid), None);
+                                pending = Some(spawn_model_task(provider.clone(), rid, prompt, sender.clone()));
+                            }
+                        }
                         Some(ControlCommand::Question(text)) => {
                             let text = text.trim().to_owned();
                             if text.chars().filter(|c| c.is_alphabetic()).count() < 3 {

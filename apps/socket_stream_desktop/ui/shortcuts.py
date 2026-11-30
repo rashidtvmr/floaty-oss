@@ -44,6 +44,8 @@ ACTIONS = (
     "previous_question",
     "next_question",
     "follow_latest",
+    "scroll_answer_up",
+    "scroll_answer_down",
 )
 
 #: Default accelerator for each action. Must match ``shortcuts.rs`` and the
@@ -66,6 +68,8 @@ DEFAULT_BINDINGS = {
     "previous_question": "ctrl+alt+left",
     "next_question": "ctrl+alt+right",
     "follow_latest": "ctrl+alt+l",
+    "scroll_answer_up": "ctrl+alt+up",
+    "scroll_answer_down": "ctrl+alt+down",
 }
 
 #: Friendly labels for UI.
@@ -87,6 +91,8 @@ ACTION_LABELS = {
     "previous_question": "Previous question",
     "next_question": "Next question",
     "follow_latest": "Follow latest",
+    "scroll_answer_up": "Scroll answer up",
+    "scroll_answer_down": "Scroll answer down",
 }
 
 #: Default appearance values (top-level desktop.appearance in config).
@@ -99,6 +105,7 @@ DEFAULT_APPEARANCE = {
     "font_size": 16,
     "reduced_motion": False,
     "cursor_blending": True,
+    "theme": "light",
 }
 
 _MODIFIER_ALIASES = {
@@ -635,7 +642,7 @@ def save_config_file(bindings, *, enabled=True, path=None):
 def _validate_appearance_values(values):
     if not isinstance(values, dict):
         raise ShortcutError("appearance values must be an object")
-    allowed = {"opacity", "font_size", "reduced_motion", "cursor_blending"}
+    allowed = {"opacity", "font_size", "reduced_motion", "cursor_blending", "theme"}
     unknown = set(values.keys()) - allowed
     if unknown:
         raise ShortcutError(f"unknown appearance keys: {', '.join(sorted(unknown))}")
@@ -667,6 +674,10 @@ def _validate_appearance_values(values):
         if not isinstance(cb, bool):
             raise ShortcutError("cursor_blending must be a boolean")
         validated["cursor_blending"] = cb
+    if "theme" in values:
+        if values["theme"] not in ("light", "dark", "system"):
+            raise ShortcutError("theme must be light, dark or system")
+        validated["theme"] = values["theme"]
     return validated
 
 

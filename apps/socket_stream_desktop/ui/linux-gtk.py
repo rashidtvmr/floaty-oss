@@ -38,9 +38,13 @@ from shortcuts import (  # noqa: E402  (path set just above)
 from answer_format import question_title  # noqa: E402
 from ui_theme import style  # noqa: E402
 from provider_settings import (  # noqa: E402  (path set just above)
+    PROVIDER_SETTING_KEYS,
     clear_provider_settings,
+    delete_provider_profile,
+    rename_provider_profile,
     load_provider_settings,
-    save_provider_settings,
+    load_provider_profiles,
+    save_provider_profile,
 )
 
 
@@ -57,6 +61,43 @@ def observe_args(provider, interval=5):
         raise ValueError("Interval must be 2-3600 seconds")
     return ["observe", "--authorized", "--interval", str(interval),
             "--max-captures", "1000", "--provider", provider]
+
+
+def live_start_args(audio, screen, provider, interval=5, force_ocr=False,
+                    portal=False, audio_source="system", audio_device="default",
+                    speaker_role="interviewer"):
+    """Build exactly one live pipeline for the selected sources."""
+    if not audio and not screen:
+        raise ValueError("Select audio and/or screen before starting.")
+    if audio:
+        if audio_source not in ("microphone", "system"):
+            raise ValueError("Audio source must be microphone or system.")
+        if speaker_role not in ("practice", "interviewer", "interviewee", "unknown"):
+            raise ValueError("Invalid speaker role.")
+        args = ["audio-live", "--authorized", "--source", audio_source,
+                "--stt", "moonshine", "--speaker-role", speaker_role,
+                "--provider", provider]
+        if audio_device:
+            args.extend(["--device", audio_device])
+        if screen:
+            args.extend(["--read-screen", "--read-interval", str(interval)])
+            if force_ocr:
+                args.append("--allow-ocr")
+        return args
+    args = observe_args(provider, interval)
+    args[0] = "observe-live"
+    if force_ocr:
+        args.append("--allow-ocr")
+    if portal:
+        args.append("--portal")
+    return args
+
+
+def start_if_consented(audio, screen, accepted, args, launch):
+    """Start one selected-source pipeline only after explicit consent."""
+    if not (audio or screen) or not accepted:
+        return False
+    return bool(launch(args))
 
 
 def floating_panel_size(compact):
@@ -196,6 +237,10 @@ def create_window():
             self.stopping = False
             self.pause_supported = False
             self.active_provider = "not selected"
+            self.audio_source = "system"
+            self.audio_device = "default"
+            self.speaker_role = "interviewer"
+            self._starting = False
             self.live_state = LiveState()
             self.share_timeout = None
             self.share_polls = 0
@@ -211,11 +256,15 @@ def create_window():
                     "SOCKET_STREAM_API_KEY": "",
                     "SOCKET_STREAM_OLLAMA_URL": "http://127.0.0.1:11434/v1",
                     "SOCKET_STREAM_OLLAMA_MODEL": "qwen2.5-coder:1.5b",
+                    "SOCKET_STREAM_CODEX_MODEL": "",
                 }.items()
             }
             # Saved provider settings (API base/model/key) restore into memory;
             # the file is written with user-only permissions (0600).
             self.env.update(load_provider_settings())
+            self.provider_book = load_provider_profiles()
+            self.fallback_profile = self.provider_book["fallback_profile"]
+            self._syncing_profiles = False
             appearance_error = ""
             try:
                 self.appearance = load_appearance()
@@ -224,17 +273,28 @@ def create_window():
                 appearance_error = f"Appearance defaults loaded: {exc}"
             self.floating = FloatingOverlay(
                 plan=plan, session=session, stealth=True, state=self.live_state,
-                on_stop=self.stop, on_pause=self.toggle_pause,
+                on_stop=self.stop, on_pause=self.toggle_pause, on_next_question=self.next_question,
                 on_minimize=self.minimize_app, on_settings=self.open_appearance,
                 on_selection_changed=self.refresh_session,
                 on_ask=self.send_manual_question, on_capture=self.manual_capture,
                 on_cursor_blending=self.on_panel_cursor_blending,
+                on_start=self.start_from_panel, on_sources=self.panel_sources,
+                on_profile=self.select_provider_profile, on_model=self.panel_model,
+                on_providers=lambda: self.settings(None), on_window=self.choose_question_window,
+                on_models=self.panel_fetch_models, on_audio=self.audio_options,
                 **self.appearance,
             )
             build_workspace(self)
             self._install_shortcuts()
             self._fill_shortcut_form()
             self.preview_appearance()
+            self._theme_settings = Gtk.Settings.get_default()
+            self._theme_signals = []
+            if self._theme_settings is not None:
+                for property_name in ("gtk-theme-name", "gtk-application-prefer-dark-theme"):
+                    self._theme_signals.append(self._theme_settings.connect(
+                        "notify::" + property_name,
+                        lambda *_: self.preview_appearance() if not self._exiting and self.theme_select.get_active_id() == "system" else None))
             self.sync_provider_label()
             self.refresh_session()
             self.report_capabilities()
@@ -291,6 +351,164 @@ def create_window():
 
         def sync_provider_label(self):
             self.provider_hint.set_text(self.provider_display())
+            self.refresh_profile_choices()
+            self.sync_panel_session()
+
+        def profile_matches_current(self):
+            item = self.provider_book["profiles"].get(self.provider_book["active_profile"])
+            return bool(item and item["provider"] == self.selected_provider() and all(
+                self.env.get(key, "") == item["settings"].get(key, "")
+                for key in PROVIDER_SETTING_KEYS if key != "SOCKET_STREAM_PROVIDER"))
+
+        def model_setting_key(self):
+            return {"codex": "SOCKET_STREAM_CODEX_MODEL", "ollama": "SOCKET_STREAM_OLLAMA_MODEL",
+                    "openai-compatible": "SOCKET_STREAM_MODEL"}.get(self.selected_provider())
+
+        def panel_sources(self, audio, screen):
+            if self.proc is not None or self._starting:
+                return
+            self.audio_check.set_active(audio)
+            self.screen_check.set_active(screen)
+
+        def panel_feedback(self, message, error=False):
+            self.feedback(self.session_message, message, error)
+            self.floating.notice.set_text(message)
+            self.floating.notice.set_visible(True)
+            self.floating.set_status(message)
+
+        def panel_model(self, value):
+            if self.proc is not None or self._starting:
+                self.panel_feedback("Stop before changing provider or model.", True)
+                return False
+            from codex_models import validated_model
+            key = self.model_setting_key()
+            if key is None:
+                return True
+            try:
+                value = validated_model(value) if value.strip() else ""
+                name = self.provider_book["active_profile"]
+                item = self.provider_book["profiles"].get(name)
+                if not self.profile_matches_current():
+                    raise ValueError("Save a named provider in Providers before saving its model.")
+                draft = dict(self.env, **{key: value})
+                save_provider_profile(name, item["provider"], draft, self.fallback_profile)
+            except (ValueError, OSError):
+                self.panel_feedback("Could not save model. Use a valid model ID and a saved provider profile in Providers.", True)
+                return False
+            self.env = draft
+            self.provider_book = load_provider_profiles()
+            self.sync_provider_label()
+            self.panel_feedback("Preferred model saved. Start fresh or send a new question to use it.")
+            return True
+
+        def start_from_panel(self):
+            key = self.model_setting_key()
+            if key and self.floating.model_entry.get_text().strip() != self.env.get(key, ""):
+                self.panel_feedback("Model has unsaved changes. Choose Use model to save it, or restore the previous model before Start fresh.", True)
+                return
+            self.start()
+
+        def panel_fetch_models(self):
+            if self.proc is not None or self._starting or getattr(self, "_panel_catalog_busy", False):
+                return
+            from provider_catalog import fetch_models
+            from codex_models import CodexModelsError
+            self._panel_catalog_busy = True
+            self.floating.models_button.set_sensitive(False)
+            name, provider, settings = self.provider_book["active_profile"], self.selected_provider(), dict(self.env)
+            self.panel_feedback("Fetching provider models; no inference is requested.")
+
+            def work():
+                try:
+                    models, failure = fetch_models(provider, CLI, settings), ""
+                except (CodexModelsError, ValueError):
+                    models, failure = [], "Could not fetch models. Check provider settings, or enter a model ID manually."
+
+                def deliver():
+                    self._panel_catalog_busy = False
+                    if self._exiting:
+                        return False
+                    self.sync_panel_session()
+                    if (self.proc is not None or self._starting or name != self.provider_book["active_profile"]
+                            or provider != self.selected_provider() or settings != self.env):
+                        return False
+                    if failure:
+                        self.panel_feedback(failure, True)
+                    else:
+                        current = self.floating.model_entry.get_text()
+                        self.floating.model_combo.remove_all()
+                        for model in models:
+                            self.floating.model_combo.append_text(model["id"])
+                        self.floating.model_entry.set_text(current)
+                        self.panel_feedback(f"Found {len(models)} models. Choose one and Use model. Listing is not an inference test.")
+                    return False
+
+                GLib.idle_add(deliver)
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def sync_panel_session(self):
+            if not hasattr(self, "audio_check"):
+                return
+            panel = self.floating
+            editable = self.proc is None and not self._starting
+            panel._syncing_session = True
+            try:
+                panel.audio_toggle.set_active(self.audio_check.get_active())
+                panel.audio_toggle.set_label("Playback" if self.audio_source == "system" else "Microphone")
+                panel.screen_toggle.set_active(self.screen_check.get_active())
+                key = self.model_setting_key()
+                value = self.env.get(key, "") if key else ""
+                if getattr(panel, "_model_binding", None) != (self.provider_book["active_profile"], key, value):
+                    panel.model_combo.remove_all()
+                    if value:
+                        panel.model_combo.append_text(value)
+                    panel.model_entry.set_text(value)
+                    panel._model_binding = (self.provider_book["active_profile"], key, value)
+                panel.model_combo.set_sensitive(editable and key is not None)
+                panel.model_save_button.set_sensitive(editable and key is not None)
+                panel.models_button.set_sensitive(editable and key is not None and not getattr(self, "_panel_catalog_busy", False))
+                for widget in (panel.profile_select, panel.providers_button, panel.audio_toggle,
+                               panel.screen_toggle, panel.window_button, panel.audio_options_button):
+                    widget.set_sensitive(editable)
+                panel.start_button.set_sensitive(editable and (self.audio_check.get_active() or self.screen_check.get_active()))
+                panel.start_button.set_label("Starting…" if self._starting else "Start fresh")
+            finally:
+                panel._syncing_session = False
+
+        def refresh_profile_choices(self):
+            if not hasattr(self, "profile_select"):
+                return
+            self._syncing_profiles = True
+            self.floating._syncing_session = True
+            for combo in (self.profile_select, self.floating.profile_select):
+                combo.remove_all()
+                matches = self.profile_matches_current()
+                if not matches:
+                    combo.append("", "Unsaved settings · Providers… to save")
+                for name, item in self.provider_book["profiles"].items():
+                    combo.append(name, name + " · " + item["provider"])
+                combo.set_active_id(self.provider_book["active_profile"] if matches else "")
+            self.floating._syncing_session = False
+            self._syncing_profiles = False
+
+        def select_provider_profile(self, combo):
+            name = combo.get_active_id()
+            if self._syncing_profiles or self.proc is not None or self._starting or name not in self.provider_book["profiles"]:
+                return
+            item = self.provider_book["profiles"][name]
+            self.env.update({key: item["settings"].get(key, "") for key in PROVIDER_SETTING_KEYS})
+            self.env["SOCKET_STREAM_PROVIDER"] = item["provider"]
+            self.provider.set_active(("mock", "ollama", "codex", "openai-compatible").index(item["provider"]))
+            if self.fallback_profile == name:
+                self.fallback_profile = ""
+            try:
+                save_provider_profile(name, item["provider"], self.env, self.fallback_profile)
+                self.provider_book = load_provider_profiles()
+            except (OSError, ValueError):
+                self.feedback(self.session_message, "Profile selected for this run, but saving the selection failed.", error=True)
+            self.sync_provider_label()
+            self.refresh_profile_choices()
 
         def select_question(self, request_id):
             self.floating.pin_question(request_id)
@@ -337,8 +555,9 @@ def create_window():
 
         def appearance_values(self):
             values = dict(opacity=round(self.opacity_scale.get_value() / 100, 2),
-                          font_size=self.font_size.get_value_as_int(),
-                          reduced_motion=self.reduced_motion.get_active())
+                           font_size=self.font_size.get_value_as_int(),
+                           reduced_motion=self.reduced_motion.get_active(),
+                           theme=self.theme_select.get_active_id() or "light")
             if getattr(self.floating, "input_shape_supported", False):
                 values["cursor_blending"] = self.cursor_blending_check.get_active()
             else:
@@ -351,6 +570,8 @@ def create_window():
             values = self.appearance_values()
             self.opacity_value.set_text(f"{round(values['opacity'] * 100)}%")
             self.floating.set_appearance(**values)
+            from ui_theme import set_theme
+            set_theme(values["theme"])
             settings = Gtk.Settings.get_default()
             animate = not values["reduced_motion"] and settings.get_property("gtk-enable-animations")
             self.workspace_stack.set_transition_duration(160 if animate else 0)
@@ -441,17 +662,21 @@ def create_window():
                 "previous_question": lambda: self.floating.step_question(-1),
                 "next_question": lambda: self.floating.step_question(1),
                 "follow_latest": self.floating.follow_latest,
+                "scroll_answer_up": lambda: self.floating.scroll_answer(-1),
+                "scroll_answer_down": lambda: self.floating.scroll_answer(1),
             }
             for action in self.shortcuts.actions():
                 self.shortcuts.register(action, handlers[action])
             if self._accel_group is not None:
                 self.remove_accel_group(self._accel_group)
+                self.floating.window.remove_accel_group(self._accel_group)
                 self._accel_group = None
             if not self.shortcuts_enabled:
                 return
             group = Gtk.AccelGroup()
             self._accel_group = group
             self.add_accel_group(group)
+            self.floating.window.add_accel_group(group)
             for action in self.shortcuts.actions():
                 accelerator = self.shortcuts.accelerator_for(action)
                 keyval = Gdk.keyval_from_name(gtk_key_name(accelerator.key))
@@ -469,7 +694,7 @@ def create_window():
             # GTK accelerators can run before an Entry's key-press handler.
             # Recording Quit/Start/Stop must never invoke those actions.
             if (self._exiting or self._recording_action
-                    or self.get_focus() in self.shortcut_entries.values()):
+                    or (self.is_active() and self.get_focus() in self.shortcut_entries.values())):
                 return False
             try:
                 self.shortcuts.dispatch(self.shortcuts.accelerator_for(action))
@@ -837,6 +1062,27 @@ def create_window():
         def selected_provider(self):
             return self.provider.get_active_text() or "mock"
 
+        def use_codex(self, _button=None):
+            if self.proc is not None or self._starting:
+                self.feedback(self.session_message, "Stop the current session, then select Use Codex.")
+                return
+            self.provider.set_active(2)
+            try:
+                name = next((name for name, item in self.provider_book["profiles"].items()
+                             if item["provider"] == "codex"), "Codex")
+                if name in self.provider_book["profiles"]:
+                    self.env.update(self.provider_book["profiles"][name]["settings"])
+                self.env["SOCKET_STREAM_PROVIDER"] = "codex"
+                fallback = self.fallback_profile if self.fallback_profile != name else ""
+                save_provider_profile(name, "codex", self.env, fallback)
+                self.provider_book = load_provider_profiles()
+                self.fallback_profile = self.provider_book["fallback_profile"]
+                self.refresh_profile_choices()
+            except (OSError, ValueError):
+                self.write("Codex selected, but saving its profile failed.\n")
+            self.sync_provider_label()
+            self.feedback(self.session_message, "Codex selected for answers. Choose sources and press Start.")
+
         def provider_display(self):
             selected = self.selected_provider()
             if selected == "mock":
@@ -846,8 +1092,26 @@ def create_window():
             elif selected == "openai-compatible":
                 model = self.env.get("SOCKET_STREAM_MODEL", "")
             else:
-                return "Codex CLI"
-            return f"{selected} · {model}" if model else f"{selected} · model not configured"
+                label = "Codex CLI · " + (self.env.get("SOCKET_STREAM_CODEX_MODEL") or "CLI default")
+                return label + (f" · fallback: {self.fallback_profile}" if self.fallback_profile else "")
+            label = f"{selected} · {model}" if model else f"{selected} · model not configured"
+            return label + (f" · fallback: {self.fallback_profile}" if self.fallback_profile else "")
+
+        def update_start_button(self, *_args):
+            """Keep the single Start path disabled until a source is selected."""
+            audio = self.audio_check.get_active()
+            screen = self.screen_check.get_active()
+            available = audio or screen
+            self.start_button.set_sensitive(available and self.proc is None and not self._starting)
+            editable = self.proc is None and not self._starting
+            for widget in (self.provider, self.profile_select, self.use_codex_button,
+                           self.audio_check, self.screen_check):
+                widget.set_sensitive(editable)
+            self.sync_panel_session()
+            if not available and self.proc is None:
+                self.feedback(self.session_message, "Select audio and/or screen before starting.")
+            elif self.proc is None:
+                self.feedback(self.session_message, "Selected sources start only after confirmation.")
 
         def set_status(self, detail=""):
             process_status = capture_status(self.proc, self.stopping)
@@ -872,8 +1136,12 @@ def create_window():
             self.feedback(self.session_message, message, error=bool(view["live_error"]))
             self.control_stop_button.set_sensitive(active and not self.stopping)
             self.floating.stop_button.set_sensitive(active and not self.stopping)
-            for widget in (self.start_button, self.listen_button, self.provider):
-                widget.set_sensitive(self.proc is None)
+            self.provider.set_sensitive(self.proc is None)
+            self.profile_select.set_sensitive(self.proc is None and not self._starting)
+            self.use_codex_button.set_sensitive(self.proc is None and not self._starting)
+            self.audio_check.set_sensitive(self.proc is None)
+            self.screen_check.set_sensitive(self.proc is None)
+            self.update_start_button()
             self._set_pause_controls(
                 label="Resume" if view["session_status"] == "paused" else "Pause",
                 sensitive=active and self.pause_supported and not self._pause_pending
@@ -934,8 +1202,18 @@ def create_window():
                 return False
             env = os.environ.copy()
             env.update(self.env)
+            fallback = self.provider_book["profiles"].get(self.fallback_profile)
+            if fallback is not None and arguments[0] in ("ask", "audio-live", "observe-live", "analyze-file", "analyze-image"):
+                # Credentials stay in the child environment, never argv/logs.
+                env["SOCKET_STREAM_FALLBACK_CONFIG"] = json.dumps(fallback)
+                arguments = [*arguments, "--use-profile-fallback"]
+            else:
+                env.pop("SOCKET_STREAM_FALLBACK_CONFIG", None)
             env["SOCKET_STREAM_GUI_PID"] = str(os.getpid())
             env["SOCKET_STREAM_HOME"] = str(ROOT)
+            env.pop("SOCKET_STREAM_ATSPI_TARGET", None)
+            if self.question_window_target is not None:
+                env["SOCKET_STREAM_ATSPI_TARGET"] = self.question_window_target
             live_mode = arguments[0] in ("observe-live", "audio-live", "replay-events", "ask")
             # One-shot ask feeds the same JSONL event stream into the panel but
             # accepts no stdin controls; only the long-running live commands do.
@@ -1052,6 +1330,11 @@ def create_window():
                         return False
                     self.set_status()
                     self.write(f"\nCommand exited with status {returncode}.\n")
+                    if arguments[0] == "provider-test":
+                        message = ("Mock test complete; no AI inference was requested." if self.selected_provider() == "mock"
+                                   else "AI inference test succeeded. No screen or audio was sent.") if returncode == 0 else (
+                                       "AI inference test failed or was stopped. Check Tools & diagnostics for the sanitized error; login/model listing alone does not prove inference access.")
+                        self.panel_feedback(message, error=returncode != 0)
                     return False
 
                 GLib.idle_add(finished)
@@ -1103,6 +1386,22 @@ def create_window():
                              "--provider", self.selected_provider()]):
                 self.show_answer_panel()
 
+        def next_question(self):
+            proc = self.proc
+            if proc is None or proc.poll() is not None:
+                return False
+            if self._stdin_live and proc.stdin is not None:
+                try:
+                    proc.stdin.write("next-question\n")
+                    proc.stdin.flush()
+                    return True
+                except (OSError, ValueError):
+                    return False
+            # A one-shot ask has no next-question control channel and owns no
+            # ongoing capture; stop only that operation, retaining partial text.
+            self.stop()
+            return True
+
         def manual_capture(self):
             """Capture button: read the screen now and answer what is on it.
 
@@ -1122,14 +1421,21 @@ def create_window():
             if proc is not None:
                 self.write("Stop the active operation before running a standalone capture.\n")
                 return
-            if not self.confirmation("Read the screen once?",
+            explanation = (f"Read only the selected window: {self.question_window_title}? "
+                           "Accessibility text only; no screenshots or OCR. "
+                           if self.question_window_target is not None else
                     "The app reads foreground accessibility text and, when no text "
                     "is readable, takes a local screenshot for OCR and model vision. "
+                    )
+            if not self.confirmation("Read the screen once?", explanation +
                     "Only capture applications where assistance is permitted."):
                 self.set_status("Permission declined")
                 return
             args = ["ask", "--read-screen", "--authorized", "--allow-ocr",
                     "--provider", self.selected_provider()]
+            if self.question_window_target is not None:
+                args.remove("--allow-ocr")
+                args.append("--no-vision")
             if self.run_cli(args):
                 self.show_answer_panel()
 
@@ -1144,31 +1450,162 @@ def create_window():
             dialog.destroy()
             return accepted
 
-        def start(self, _button):
-            if self.proc is not None:
-                self.write("Stop the active operation before starting screen reading.\n")
+        def start(self, _button=None):
+            if self.proc is not None or self._starting:
+                self.write("An operation is already running; select Stop first.\n")
                 return
-            if not self.confirmation("Start authorized screen reading?",
-                    "The app reads foreground accessibility text and may ask for "
-                    "screen selection through the OS ScreenCast portal for local OCR. "
-                    "Only capture applications where assistance is permitted."):
-                self.set_status("Permission declined")
-                return
+            audio = self.audio_check.get_active()
+            screen = self.screen_check.get_active()
             try:
-                args = observe_args(self.selected_provider(), self.interval.get_value_as_int())
+                args = live_start_args(
+                    audio, screen, self.selected_provider(), self.interval.get_value_as_int(),
+                    self.force_ocr.get_active(), self.portal.get_active(),
+                    self.audio_source, self.audio_device, self.speaker_role)
             except ValueError as exc:
-                self.write(f"{exc}\n")
+                self.feedback(self.session_message, str(exc), error=True)
                 return
-            if self.force_ocr.get_active():
-                args.append("--allow-ocr")
-            if self.portal.get_active():
-                args.append("--portal")
-            args[0] = "observe-live"
-            self.write("Switch to a permitted question window. Stop ends observation.\n")
-            if self.run_cli(args):
-                self.show_answer_panel()
+            sources = []
+            if audio:
+                sources.append(f"{self.audio_source} audio")
+            if screen:
+                sources.append(f"selected window: {self.question_window_title} (accessibility only, no screenshots)"
+                               if self.question_window_target is not None else "foreground screen reading")
+            explanation = ("Start " + " and ".join(sources) + "? Answer provider: " + self.provider_display() + ". Audio uses local Moonshine; "
+                            "finalized speech is sent to your selected provider. Screen reads "
+                             + ("only the selected window's accessibility text, even when unfocused; no screenshots or OCR. "
+                                if self.question_window_target is not None else
+                                "foreground accessibility text and may use local OCR when enabled. ") +
+                            "New screen questions are sent to the selected AI provider automatically. "
+                            + (f"On failure, saved fallback {self.fallback_profile} may also receive the question/text and incur charges. " if self.fallback_profile else "") +
+                            "Only selected sources are used, after confirmation. Only capture "
+                           "applications where assistance is permitted.")
+            archive = False
+            if audio:
+                consent = Gtk.MessageDialog(transient_for=self, modal=True,
+                                            message_type=Gtk.MessageType.QUESTION,
+                                            text="Start selected sources?")
+                consent.format_secondary_text(explanation + " Audio is not saved unless you opt in. Only save if everyone being recorded consents.")
+                save = Gtk.CheckButton(label="Save audio, transcript and answers locally")
+                consent.get_message_area().pack_start(save, False, False, 0)
+                consent.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Start", Gtk.ResponseType.OK)
+                consent.show_all()
+                accepted = consent.run() == Gtk.ResponseType.OK
+                archive = save.get_active()
+                consent.destroy()
+            else:
+                accepted = self.confirmation("Start selected sources?", explanation)
+            if not accepted:
+                self.feedback(self.session_message, "Start cancelled. No sources were captured.")
+                return
+            if archive:
+                folder = Gtk.FileChooserDialog(title="Choose a private session archive folder",
+                                               transient_for=self, modal=True,
+                                               action=Gtk.FileChooserAction.SELECT_FOLDER)
+                folder.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Choose folder", Gtk.ResponseType.OK)
+                selected = folder.get_filename() if folder.run() == Gtk.ResponseType.OK else None
+                folder.destroy()
+                if not selected:
+                    return
+                args.extend(["--session-archive", selected])
+            self._starting = True
+            generation = self._process_generation
+            self._live_mode = True
+            self._events_closed = False
+            self.live_state = LiveState()
+            self.live_state.startup()
+            self.floating.bind_state(self.live_state)
+            self.update_start_button()
+            self.show_answer_panel()
+            self.floating.set_status("Checking selected sources")
+            self.control_stop_button.set_sensitive(True)
+            self.floating.stop_button.set_sensitive(True)
+            source, device = self.audio_source, self.audio_device
+
+            def check():
+                from source_preflight import check_sources
+                errors, notes = check_sources(audio, screen, source, device, ROOT)
+
+                def ready():
+                    if self._exiting or not self._starting or generation != self._process_generation:
+                        return False
+                    self._starting = False
+                    self.update_start_button()
+                    if errors:
+                        message = "\n".join(errors)
+                        self.apply_live_event(dict(schema=1, type="error", source="system",
+                                                   session_id=f"preflight-{generation}", sequence=1,
+                                                   message=message))
+                        self.feedback(self.session_message, message, error=True)
+                        self.floating.set_status("Source access needs attention")
+                        self.floating.notice.set_text(message)
+                        self.floating.notice.set_visible(True)
+                    else:
+                        self.write("Readiness checks passed. " + " ".join(notes) + "\n")
+                        if start_if_consented(audio, screen, accepted, args, self.run_cli):
+                            self.show_answer_panel()
+                    return False
+
+                GLib.idle_add(ready)
+
+            threading.Thread(target=check, daemon=True).start()
+
+        def choose_question_window(self, _button=None):
+            if self.proc is not None or self._starting:
+                self.feedback(self.session_message, "Stop before changing the question window.", error=True)
+                return
+            self.feedback(self.session_message, "Listing accessible window titles only; no question text is read.")
+            generation = self._process_generation
+
+            def load():
+                try:
+                    env = os.environ.copy()
+                    env["SOCKET_STREAM_GUI_PID"] = str(os.getpid())
+                    result = subprocess.run(
+                        ["/usr/bin/python3", str(ROOT / "scripts/linux-accessibility.py"), "--mode", "windows"],
+                        env=env, capture_output=True, text=True, timeout=6)
+                    windows = json.loads(result.stdout) if result.returncode == 0 else None
+                except (OSError, ValueError, subprocess.TimeoutExpired):
+                    windows = None
+
+                def show():
+                    if self._exiting or self.proc is not None or self._starting or generation != self._process_generation:
+                        return False
+                    if windows is None:
+                        self.feedback(self.session_message, "Could not list accessible windows. Check Accessibility access and retry.", error=True)
+                        return False
+                    dialog = Gtk.Dialog(title="Choose question window", transient_for=self, flags=0)
+                    dialog.set_modal(True)
+                    dialog.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Use selected window", Gtk.ResponseType.OK)
+                    explanation = Gtk.Label(label="Choose the window you permit SocketStream to read, even while it is unfocused.\nSelection lasts until changed or the app closes. If it disappears, reading stops.\nSelected-window mode uses accessibility text only—no OCR or screenshots.")
+                    explanation.set_line_wrap(True)
+                    dialog.get_content_area().pack_start(explanation, False, False, 10)
+                    choices = Gtk.ComboBoxText()
+                    choices.append("automatic", "Automatic foreground (no fixed window)")
+                    for index, window in enumerate(windows):
+                        label = (window.get("application", "") + " — " + window["title"]).lstrip(" —")
+                        choices.append(str(index), label)
+                    choices.set_active(0)
+                    dialog.get_content_area().pack_start(choices, False, False, 10)
+                    dialog.show_all()
+                    accepted = dialog.run() == Gtk.ResponseType.OK
+                    selected = choices.get_active_id()
+                    dialog.destroy()
+                    if accepted and self.proc is None and not self._starting and not self._exiting:
+                        window = None if selected == "automatic" else windows[int(selected)]
+                        self.question_window_target = window["id"] if window else None
+                        self.question_window_title = window["title"] if window else ""
+                        self.question_window_hint.set_text("Screen target: " + (self.question_window_title if window else "automatic foreground"))
+                        self.feedback(self.session_message, "Question window updated. Press Start to review consent; nothing is being captured.")
+                    return False
+
+                GLib.idle_add(show)
+
+            threading.Thread(target=load, daemon=True).start()
 
         def stop(self, _button=None):
+            if self._starting:
+                self._starting = False
+                self._process_generation += 1
             # Stop closes the presentation gate before waiting for the child:
             # queued session_started/tokens cannot reopen a stopped session.
             self._events_closed = True
@@ -1251,7 +1688,9 @@ def create_window():
                     "This sends one fixed test prompt and may consume your configured provider's quota. "
                     "It does not capture or send screen/audio content."):
                 return
-            self.run_cli(["provider-test", "--provider", self.selected_provider(), "--confirm-inference"])
+            if self.run_cli(["provider-test", "--provider", self.selected_provider(), "--confirm-inference"]):
+                self.show_answer_panel()
+                self.panel_feedback("Testing provider inference with a fixed prompt. No screen/audio is sent. Stop cancels the test.")
 
         def codex_login(self, _button=None):
             if self.proc is not None:
@@ -1271,12 +1710,54 @@ def create_window():
                 self.run_cli(["codex-logout", "--confirm"])
 
         def settings(self, _button):
+            if self.proc is not None or self._starting:
+                self.panel_feedback("Stop the active operation before editing provider profiles.", True)
+                return
             dialog = Gtk.Dialog(
                 title="AI provider settings",
                 transient_for=self, flags=0)
             style(dialog, "ss-dialog")
+            dialog.set_modal(True)
             dialog.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
-                               Gtk.STOCK_APPLY, Gtk.ResponseType.OK)
+                               "Save profile", Gtk.ResponseType.APPLY,
+                               "Use & test", 1,
+                               "Save & use profile", Gtk.ResponseType.OK)
+            profile_header = Gtk.Grid(column_spacing=10, row_spacing=8)
+            profile_header.set_border_width(12)
+            saved_profiles = Gtk.ComboBoxText()
+            saved_profiles.get_accessible().set_name("Saved provider profiles")
+            for name in self.provider_book["profiles"]:
+                saved_profiles.append(name, name)
+            saved_profiles.set_active_id(self.provider_book["active_profile"])
+            profile_name = Gtk.Entry()
+            profile_name.get_accessible().set_name("Profile name")
+            profile_name.set_text(self.provider_book["active_profile"] or "Default")
+            profile_provider = Gtk.ComboBoxText()
+            profile_provider.get_accessible().set_name("Profile provider")
+            for provider in ("mock", "ollama", "codex", "openai-compatible"):
+                profile_provider.append_text(provider)
+            profile_provider.set_active(("mock", "ollama", "codex", "openai-compatible").index(self.selected_provider()))
+            for row, (title, widget) in enumerate((("Load saved profile", saved_profiles),
+                                                  ("Save as profile name", profile_name),
+                                                  ("Provider for this profile", profile_provider))):
+                profile_header.attach(Gtk.Label(label=title), 0, row, 1, 1)
+                profile_header.attach(widget, 1, row, 1, 1)
+            settings_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            settings_body.pack_start(profile_header, False, False, 0)
+            profile_actions = Gtk.Box(spacing=8)
+            profile_actions.set_border_width(12)
+            settings_body.pack_start(profile_actions, False, False, 0)
+            new_button = self.add_button(profile_actions, "New profile", lambda *_: new_profile())
+            duplicate_button = self.add_button(profile_actions, "Duplicate", lambda *_: new_profile(duplicate=True))
+            rename_button = self.add_button(profile_actions, "Rename", lambda *_: rename_profile())
+            delete_button = self.add_button(profile_actions, "Delete selected", lambda *_: delete_profile())
+            for button in (duplicate_button, rename_button, delete_button):
+                button.set_sensitive(bool(saved_profiles.get_active_id()))
+            new_button.set_tooltip_text("Create a separate provider profile; existing credentials remain unchanged.")
+            profile_message = Gtk.Label(label="Choose a saved profile to edit, or New profile to add another provider. Names are unique; each profile has its own credentials and model.")
+            profile_message.set_line_wrap(True)
+            profile_message.set_max_width_chars(70)
+            settings_body.pack_start(profile_message, False, False, 8)
             grid = Gtk.Grid(column_spacing=10, row_spacing=9)
             grid.set_border_width(12)
             form = (
@@ -1287,17 +1768,25 @@ def create_window():
                 ("Ollama local model", "SOCKET_STREAM_OLLAMA_MODEL"),
             )
             entries = {}
+            form_rows = {}
+            model_combos = {}
             for row, (label, key) in enumerate(form):
-                control = Gtk.Entry()
+                combo = Gtk.ComboBoxText.new_with_entry() if key.endswith("_MODEL") else None
+                control = combo.get_child() if combo else Gtk.Entry()
                 control.set_text(self.env.get(key, ""))
                 control.set_width_chars(48)
                 if key == "SOCKET_STREAM_API_KEY":
                     control.set_visibility(False)
                 entries[key] = control
-                grid.attach(Gtk.Label(label=label), 0, row, 1, 1)
-                grid.attach(control, 1, row, 1, 1)
+                control.get_accessible().set_name(label)
+                title = Gtk.Label(label=label)
+                grid.attach(title, 0, row, 1, 1)
+                grid.attach(combo or control, 1, row, 1, 1)
+                form_rows[key] = (title, combo or control)
+                if combo:
+                    model_combos[key] = combo
             persist = Gtk.CheckButton(
-                label="Keep these settings for future runs (saved with user-only permissions)")
+                label="Save this named profile, credentials and preferred models for future runs")
             persist.set_active(True)
             grid.attach(persist, 0, len(form), 2, 1)
             note = Gtk.Label(
@@ -1306,45 +1795,289 @@ def create_window():
             note.set_line_wrap(True)
             note.set_xalign(0)
             grid.attach(note, 0, len(form) + 1, 2, 1)
-            clear_button = Gtk.Button(label="Clear saved settings")
-            clear_button.connect(
-                "clicked", lambda _b: self.write(
-                    "Saved provider settings removed.\n" if clear_provider_settings()
-                    else "No saved provider settings found.\n"))
-            grid.attach(clear_button, 0, len(form) + 2, 2, 1)
-            dialog.get_content_area().add(grid)
-            dialog.show_all()
-            if dialog.run() == Gtk.ResponseType.OK:
-                for key, control in entries.items():
-                    self.env[key] = control.get_text().strip()
-                if persist.get_active():
-                    try:
-                        path = save_provider_settings(self.env)
-                        self.write(f"Provider settings saved to {path} (0600).\n")
-                    except OSError as exc:
-                        self.write(f"Could not save provider settings: {exc}\n")
-                else:
-                    self.write("Provider settings updated in memory only; key was not logged.\n")
-                self.sync_provider_label()
-            dialog.destroy()
+            clear_button = Gtk.Button(label="Clear ALL saved provider profiles")
 
-        def listen_audio(self, _button):
-            """Built-in Moonshine streaming speech in the normal answer panel."""
-            if self.proc is not None:
-                self.write("Stop the active operation before enabling audio listening.\n")
+            def clear_profiles(_button):
+                if not self.confirmation("Clear all saved provider profiles?", "This removes the app's saved endpoint credentials, models and fallback choices. Official Codex login is unchanged."):
+                    return
+                try:
+                    cleared = clear_provider_settings()
+                    self.provider_book = load_provider_profiles()
+                    self.fallback_profile = ""
+                    self.env.update({key: "" for key in PROVIDER_SETTING_KEYS})
+                    self.provider.set_active(0)
+                    self.refresh_profile_choices()
+                    refresh_saved()
+                    new_profile()
+                    self.sync_provider_label()
+                    self.write("Saved provider profiles removed.\n" if cleared else "No saved profiles found.\n")
+                except (OSError, ValueError):
+                    self.write("Could not clear saved profiles safely; close other settings writers and check file permissions.\n")
+
+            clear_button.connect("clicked", clear_profiles)
+            advanced_profiles = Gtk.Expander(label="Remove all saved profiles…")
+            advanced_profiles.add(clear_button)
+            grid.attach(advanced_profiles, 0, len(form) + 2, 2, 1)
+            codex_combo = Gtk.ComboBoxText.new_with_entry()
+            codex_entry = codex_combo.get_child()
+            codex_entry.get_accessible().set_name("Codex preferred model")
+            codex_entry.set_text(self.env.get("SOCKET_STREAM_CODEX_MODEL", ""))
+            codex_entry.set_placeholder_text("Blank uses Codex default; or type a model ID")
+            grid.attach(Gtk.Label(label="Codex model (saved with profile)"), 0, len(form) + 3, 1, 1)
+            grid.attach(codex_combo, 1, len(form) + 3, 1, 1)
+            fetch_button = Gtk.Button(label="Fetch Codex models")
+            model_note = Gtk.Label(label="Fetch uses official Codex login without inference. Listing does not prove model access; Apply, then Test AI response.")
+            model_note.set_line_wrap(True)
+            model_note.set_max_width_chars(60)
+            grid.attach(fetch_button, 0, len(form) + 4, 1, 1)
+            grid.attach(model_note, 1, len(form) + 4, 1, 1)
+            codex_label = grid.get_child_at(0, len(form) + 3)
+            model_combos["SOCKET_STREAM_CODEX_MODEL"] = codex_combo
+            fallback_enabled = Gtk.CheckButton(label="On failure, allow another saved profile to receive this question/text (may incur charges)")
+            fallback_enabled.get_accessible().set_name("Enable fallback profile")
+            fallback_enabled.get_child().set_line_wrap(True)
+            fallback_enabled.get_child().set_max_width_chars(60)
+            fallback_enabled.set_active(bool(self.fallback_profile))
+            fallback_combo = Gtk.ComboBoxText()
+            fallback_combo.get_accessible().set_name("Fallback profile")
+            for name in self.provider_book["profiles"]:
+                fallback_combo.append(name, name)
+            fallback_combo.set_active_id(self.fallback_profile)
+            fallback_combo.set_sensitive(fallback_enabled.get_active())
+            fallback_enabled.connect("toggled", lambda button: fallback_combo.set_sensitive(button.get_active()))
+            grid.attach(fallback_enabled, 0, len(form) + 5, 2, 1)
+            grid.attach(Gtk.Label(label="Fallback profile (text-only, buffered answer)"), 0, len(form) + 6, 1, 1)
+            grid.attach(fallback_combo, 1, len(form) + 6, 1, 1)
+
+            def load_profile(combo):
+                fetch_generation[0] += 1
+                item = self.provider_book["profiles"].get(combo.get_active_id())
+                for button in (duplicate_button, rename_button, delete_button):
+                    button.set_sensitive(item is not None)
+                if item is None:
+                    return
+                profile_name.set_text(combo.get_active_id())
+                profile_provider.set_active(("mock", "ollama", "codex", "openai-compatible").index(item["provider"]))
+                for key, entry in entries.items():
+                    entry.set_text(str(item["settings"].get(key, "")))
+                codex_entry.set_text(str(item["settings"].get("SOCKET_STREAM_CODEX_MODEL", "")))
+                provider_fields()
+
+            saved_profiles.connect("changed", load_profile)
+            profile_header.set_sensitive(self.proc is None and not self._starting)
+            alive = [True]
+            fetch_generation = [0]
+
+            def refresh_saved():
+                saved_profiles.remove_all()
+                fallback_combo.remove_all()
+                for name in self.provider_book["profiles"]:
+                    saved_profiles.append(name, name)
+                    fallback_combo.append(name, name)
+                saved_profiles.set_active_id(self.provider_book["active_profile"])
+                fallback_combo.set_active_id(self.fallback_profile)
+
+            def new_profile(duplicate=False):
+                saved_profiles.set_active(-1)
+                profile_name.set_text((profile_name.get_text() + " copy") if duplicate else "")
+                if not duplicate:
+                    for key, entry in entries.items():
+                        entry.set_text({"SOCKET_STREAM_BASE_URL": "https://api.openai.com/v1",
+                                        "SOCKET_STREAM_OLLAMA_URL": "http://127.0.0.1:11434/v1"}.get(key, ""))
+                    codex_entry.set_text("")
+                fallback_enabled.set_active(False)
+                profile_name.grab_focus()
+                profile_message.set_text("New unsaved profile. Give it a unique name, choose a provider and model, then Save & use profile.")
+
+            def rename_profile():
+                old, new = saved_profiles.get_active_id(), profile_name.get_text().strip()
+                draft_entries = {key: entry.get_text() for key, entry in entries.items()}
+                draft_codex, draft_provider = codex_entry.get_text(), profile_provider.get_active()
+                try:
+                    rename_provider_profile(old, new)
+                    self.provider_book = load_provider_profiles()
+                    self.fallback_profile = self.provider_book["fallback_profile"]
+                    self.refresh_profile_choices()
+                    refresh_saved()
+                    saved_profiles.set_active_id(new)
+                    for key, value in draft_entries.items():
+                        entries[key].set_text(value)
+                    codex_entry.set_text(draft_codex)
+                    profile_provider.set_active(draft_provider)
+                    self.sync_panel_session()
+                    profile_message.set_text("Profile renamed. Credentials and model are unchanged; other edits still need Save.")
+                except (ValueError, OSError):
+                    profile_message.set_text("Enter a unique name, then Rename. Existing profiles were not changed.")
+
+            def delete_profile():
+                name = saved_profiles.get_active_id()
+                if not name or not self.confirmation("Delete selected provider profile?",
+                        "Only this saved profile is removed. Other profiles and official Codex login are unchanged."):
+                    return
+                try:
+                    delete_provider_profile(name)
+                    self.provider_book = load_provider_profiles()
+                    self.env.update({key: "" for key in PROVIDER_SETTING_KEYS})
+                    self.env.update(load_provider_settings())
+                    self.fallback_profile = self.provider_book["fallback_profile"]
+                    active = self.provider_book["profiles"].get(self.provider_book["active_profile"])
+                    if active:
+                        self.provider.set_active(("mock", "ollama", "codex", "openai-compatible").index(active["provider"]))
+                    else:
+                        self.provider.set_active(0)
+                    self.refresh_profile_choices()
+                    refresh_saved()
+                    if not active:
+                        new_profile()
+                    self.sync_provider_label()
+                    profile_message.set_text("Selected profile deleted. Other profiles are unchanged.")
+                except (OSError, ValueError):
+                    profile_message.set_text("Could not delete the profile safely. Existing profiles were preserved.")
+
+            def provider_fields(*_args):
+                fetch_generation[0] += 1
+                chosen = profile_provider.get_active_text()
+                keys = {"openai-compatible": {"SOCKET_STREAM_BASE_URL", "SOCKET_STREAM_MODEL", "SOCKET_STREAM_API_KEY"},
+                        "ollama": {"SOCKET_STREAM_OLLAMA_URL", "SOCKET_STREAM_OLLAMA_MODEL"}}.get(chosen, set())
+                for key, widgets in form_rows.items():
+                    for widget in widgets:
+                        widget.set_visible(key in keys)
+                        widget.set_no_show_all(key not in keys)
+                for widget in (codex_combo, codex_label):
+                    widget.set_visible(chosen == "codex")
+                    widget.set_no_show_all(chosen != "codex")
+                fetch_button.set_sensitive(chosen != "mock")
+                fetch_button.set_label("Fetch Codex models" if chosen == "codex" else "Fetch models")
+                model_note.set_text("Codex uses official ChatGPT login; no API key is needed here. Blank model uses the Codex default. Listing models does not prove inference access."
+                                    if chosen == "codex" else "Choose a model from Fetch models, or type its ID. Listing does not prove inference access or quota.")
+
+            profile_provider.connect("changed", provider_fields)
+
+            def fetch_models(_button):
+                from provider_catalog import fetch_models as catalog
+                chosen = profile_provider.get_active_text()
+                generation = fetch_generation[0]
+                draft = {key: entry.get_text().strip() for key, entry in entries.items()}
+                fetch_button.set_sensitive(False)
+                model_note.set_text("Fetching models… No inference is requested.")
+
+                def work():
+                    from codex_models import CodexModelsError
+                    try:
+                        models, failure = catalog(chosen, CLI, draft), None
+                    except CodexModelsError as exc:
+                        models, failure = [], str(exc)
+
+                    def deliver():
+                        if not alive[0] or self._exiting or generation != fetch_generation[0]:
+                            return False
+                        fetch_button.set_sensitive(True)
+                        if draft != {key: entry.get_text().strip() for key, entry in entries.items()}:
+                            model_note.set_text("Settings changed while fetching. Fetch again for the current endpoint and credentials.")
+                            return False
+                        if failure:
+                            model_note.set_text(failure + " Sign in/check Codex version, or enter a model ID manually.")
+                        else:
+                            key = {"codex": "SOCKET_STREAM_CODEX_MODEL", "ollama": "SOCKET_STREAM_OLLAMA_MODEL", "openai-compatible": "SOCKET_STREAM_MODEL"}[chosen]
+                            combo = model_combos[key]
+                            current = combo.get_child().get_text()
+                            combo.remove_all()
+                            for model in models:
+                                combo.append_text(model["id"])
+                            combo.get_child().set_text(current)
+                            model_note.set_text(f"Fetched {len(models)} models. Select one or enter an ID; listing does not prove model access or quota. Apply, then Test AI response.")
+                        return False
+
+                    GLib.idle_add(deliver)
+
+                threading.Thread(target=work, daemon=True).start()
+
+            fetch_button.connect("clicked", fetch_models)
+            settings_body.pack_start(grid, False, False, 0)
+            settings_scroll = Gtk.ScrolledWindow()
+            settings_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+            settings_scroll.add(settings_body)
+            settings_scroll.set_min_content_height(420)
+            dialog.get_content_area().pack_start(settings_scroll, True, True, 0)
+            dialog.set_default_size(800, 640)
+            dialog.show_all()
+            provider_fields()
+            test_requested = False
+            while True:
+                response = dialog.run()
+                if response not in (Gtk.ResponseType.OK, Gtk.ResponseType.APPLY, 1):
+                    break
+                from codex_models import validated_model
+                codex_model = codex_entry.get_text().strip()
+                try:
+                    chosen_provider = profile_provider.get_active_text() or self.selected_provider()
+                    draft = {key: control.get_text().strip() for key, control in entries.items()}
+                    draft["SOCKET_STREAM_CODEX_MODEL"] = validated_model(codex_model) if codex_model else ""
+                    draft["SOCKET_STREAM_PROVIDER"] = chosen_provider
+                    relevant = {"openai-compatible": {"SOCKET_STREAM_BASE_URL", "SOCKET_STREAM_MODEL", "SOCKET_STREAM_API_KEY"},
+                                "ollama": {"SOCKET_STREAM_OLLAMA_URL", "SOCKET_STREAM_OLLAMA_MODEL"},
+                                "codex": {"SOCKET_STREAM_CODEX_MODEL"}}.get(chosen_provider, set())
+                    draft = {key: (value if key in relevant or key == "SOCKET_STREAM_PROVIDER" else "")
+                             for key, value in draft.items()}
+                    for key in ("SOCKET_STREAM_MODEL", "SOCKET_STREAM_OLLAMA_MODEL"):
+                        if draft.get(key):
+                            draft[key] = validated_model(draft[key])
+                    name = profile_name.get_text().strip()
+                    fallback = (fallback_combo.get_active_id() or "") if fallback_enabled.get_active() else ""
+                    if fallback_enabled.get_active() and (not fallback or fallback == name):
+                        raise ValueError("Choose a different saved fallback profile, or disable fallback.")
+                    if chosen_provider == "openai-compatible" and (not draft.get("SOCKET_STREAM_BASE_URL") or not draft.get("SOCKET_STREAM_MODEL")):
+                        raise ValueError("Enter an API endpoint and model ID.")
+                    if chosen_provider == "ollama" and (not draft.get("SOCKET_STREAM_OLLAMA_URL") or not draft.get("SOCKET_STREAM_OLLAMA_MODEL")):
+                        raise ValueError("Enter an Ollama endpoint and model ID.")
+                    if persist.get_active():
+                        if name in self.provider_book["profiles"] and name != saved_profiles.get_active_id():
+                            if not self.confirmation("Replace existing provider profile?", "A saved profile already uses that name. Replace its credentials and model?"):
+                                continue
+                        save_provider_profile(name, chosen_provider, draft, fallback)
+                        self.provider_book = load_provider_profiles()
+                        self.refresh_profile_choices()
+                except ValueError as exc:
+                    self.feedback(profile_message, str(exc), error=True)
+                    continue
+                except OSError:
+                    self.feedback(profile_message, "Could not save safely. Check file permissions; existing settings are preserved.", error=True)
+                    continue
+                self.env.update({key: draft.get(key, "") for key in PROVIDER_SETTING_KEYS})
+                self.fallback_profile = fallback
+                self.provider.set_active(("mock", "ollama", "codex", "openai-compatible").index(chosen_provider))
+                self.sync_provider_label()
+                self.panel_feedback("Provider profile ready. Test AI response verifies inference; model listing alone does not.")
+                if response in (Gtk.ResponseType.OK, 1):
+                    test_requested = response == 1
+                    break
+                refresh_saved()
+                self.feedback(profile_message, "Profile saved. Add another with New profile, or select a saved profile to edit.")
+            alive[0] = False
+            dialog.destroy()
+            if test_requested:
+                self.provider_test(None)
+
+        def audio_options(self, _button=None):
+            """Choose the audio input and explicit speaker role for the single Start path."""
+            if self.proc is not None or self._starting:
+                self.panel_feedback("Stop before changing the audio source or output monitor.", True)
                 return
             dialog = Gtk.Dialog(title="Audio listening settings", transient_for=self, flags=0)
             style(dialog, "ss-dialog")
             dialog.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
-                               "Start listening", Gtk.ResponseType.OK)
+                               Gtk.STOCK_APPLY, Gtk.ResponseType.OK)
             grid = Gtk.Grid(column_spacing=10, row_spacing=9)
             grid.set_border_width(12)
             source = Gtk.ComboBoxText()
-            source.append_text("microphone")
-            source.append_text("system")
-            source.set_active(0)
-            device = Gtk.Entry()
-            device.set_text("default")
+            source.append("microphone", "Microphone · your voice")
+            source.append("system", "Internal playback · speakers / headphones")
+            source.set_active(0 if self.audio_source == "microphone" else 1)
+            device_combo = Gtk.ComboBoxText.new_with_entry()
+            device = device_combo.get_child()
+            device.set_text(self.audio_device)
+            device.get_accessible().set_name("Audio input or playback monitor")
+            device.set_width_chars(28)
             speaker_role = Gtk.ComboBoxText()
             for role_id, role_label in (
                     ("interviewee", "My answers · suppress automatic answers"),
@@ -1352,82 +2085,85 @@ def create_window():
                     ("unknown", "Mixed/unknown speakers · manual Send only"),
                     ("practice", "Solo practice · answer all finalized speech")):
                 speaker_role.append(role_id, role_label)
-            speaker_role.set_active_id("interviewee")
+            speaker_role.set_active_id(self.speaker_role)
             source.connect("changed", lambda widget: speaker_role.set_active_id(
-                "interviewer" if widget.get_active_text() == "system" else "interviewee"))
+                "interviewer" if widget.get_active_id() == "system" else "practice"))
             for row, (label, widget) in enumerate((
-                ("Audio source", source),
-                ("Linux input/monitor device", device),
-                ("Speech engine", Gtk.Label(label="Built-in Moonshine · English · offline")),
-            )):
+                    ("Audio source", source), ("Linux input/monitor device", device_combo),
+                    ("Speaker/source role", speaker_role))):
                 grid.attach(Gtk.Label(label=label), 0, row, 1, 1)
                 grid.attach(widget, 1, row, 1, 1)
-            hint = Gtk.Label(
-                label="microphone captures your voice; system captures audio the "
-                "machine plays (YouTube, videos, calls)."
-            )
-            hint.set_line_wrap(True)
-            hint.set_xalign(0)
-            grid.attach(hint, 0, 3, 2, 1)
-            # Parallel screen reading: while listening, a reader keeps the
-            # latest screen text (accessibility first, OCR fallback) so spoken
-            # and typed questions carry on-screen context.
-            read_screen = Gtk.CheckButton(label="Read the screen in parallel (context for answers)")
-            read_screen.set_active(bool(getattr(self, "read_screen_check", None)
-                                        and self.read_screen_check.get_active()))
-            read_screen.get_accessible().set_name("Parallel screen reading")
-            grid.attach(read_screen, 0, 4, 2, 1)
-            grid.attach(Gtk.Label(label="Speaker/source role"), 0, 5, 1, 1)
-            grid.attach(speaker_role, 1, 5, 1, 1)
-            role_note = Gtk.Label(label=(
-                "Roles are assigned by you, not voice recognition. Use system audio for "
-                "the other person; a mixed recording cannot identify speakers. Your answers "
-                "do not trigger replies. Use Send for a clarification or to rephrase a question."))
-            role_note.set_line_wrap(True)
-            role_note.set_max_width_chars(65)
-            grid.attach(role_note, 0, 6, 2, 1)
-            save_archive = Gtk.CheckButton(label="Save audio, transcript and answers locally")
-            grid.attach(save_archive, 0, 7, 2, 1)
+            guidance = Gtk.Label(label="Internal playback captures app/call audio directly, including headphones—not sound through the microphone. After changing the output device or these settings, Stop and Start to apply.")
+            guidance.set_line_wrap(True)
+            guidance.set_max_width_chars(65)
+            grid.attach(guidance, 0, 3, 2, 1)
+            refresh = Gtk.Button(label="Refresh audio devices")
+            inventory_note = Gtk.Label(label="Choose the output used by your call/video; default follows the output selected when Start is pressed.")
+            inventory_note.set_line_wrap(True)
+            inventory_note.set_max_width_chars(55)
+            grid.attach(refresh, 0, 4, 1, 1)
+            grid.attach(inventory_note, 1, 4, 1, 1)
+            alive = [True]
+            inventory_generation = [0]
+
+            def refresh_devices(*_args):
+                from audio_devices import list_audio_devices
+                generation = inventory_generation[0] = inventory_generation[0] + 1
+                selected_source = source.get_active_id()
+                refresh.set_sensitive(False)
+
+                def work():
+                    try:
+                        choices = list_audio_devices(selected_source)
+                    except (ValueError, OSError, subprocess.TimeoutExpired):
+                        choices = None
+
+                    def deliver():
+                        if not alive[0] or self._exiting or generation != inventory_generation[0]:
+                            return False
+                        refresh.set_sensitive(True)
+                        if choices is None:
+                            inventory_note.set_text("Could not list devices. Check the audio service, or type a Pulse/PipeWire source name.")
+                        else:
+                            current = device_combo.get_active_id() or device.get_text()
+                            device_combo.remove_all()
+                            for item in choices:
+                                device_combo.append(item["id"], item["label"])
+                            if current in {item["id"] for item in choices}:
+                                device_combo.set_active_id(current)
+                            else:
+                                device.set_text(current)
+                            inventory_note.set_text("Devices listed without recording. Choose the playback monitor for your speakers/headphones. Stop/Start after switching outputs.")
+                        return False
+
+                    GLib.idle_add(deliver)
+
+                threading.Thread(target=work, daemon=True).start()
+
+            def source_changed(*_args):
+                device_combo.set_active(-1)
+                device.set_text("default")
+                refresh_devices()
+
+            source.connect("changed", source_changed)
+            refresh.connect("clicked", refresh_devices)
             dialog.get_content_area().add(grid)
             dialog.show_all()
-            confirmed = dialog.run() == Gtk.ResponseType.OK
-            selection = (source.get_active_text(), device.get_text().strip(),
-                         read_screen.get_active(), speaker_role.get_active_id(), save_archive.get_active())
+            accepted = dialog.run() == Gtk.ResponseType.OK
+            selection = (source.get_active_id(), device_combo.get_active_id() or device.get_text().strip() or "default", speaker_role.get_active_id())
+            alive[0] = False
             dialog.destroy()
-            if not confirmed:
-                return
-            audio_source, device_name, parallel_screen, role, archive = selection
-            explanation = ("Stream the selected source through local Moonshine speech recognition. "
-                           "Finalized speech is sent to your selected AI provider for answers. "
-                           "Pause/Stop end capture immediately.")
-            if archive:
-                explanation += " Raw audio, finalized speech, questions and answers are saved locally. Only continue with everyone's consent."
-            else:
-                explanation += " No recording is saved."
-            if parallel_screen:
-                explanation += (" With parallel screen reading, the app also reads foreground "
-                                "accessibility text (local OCR fallback) as answer context; "
-                                "screenshots are only sent to vision-capable providers you configure.")
-            if not self.confirmation("Authorize audio practice listening?", explanation):
-                return
-            args = ["audio-live", "--authorized", "--source", audio_source,
-                    "--stt", "moonshine", "--speaker-role", role,
-                    "--provider", self.selected_provider()]
-            if archive:
-                folder = Gtk.FileChooserDialog(title="Choose a session archive folder", transient_for=self,
-                                               action=Gtk.FileChooserAction.SELECT_FOLDER)
-                folder.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Choose folder", Gtk.ResponseType.OK)
-                selected = folder.get_filename() if folder.run() == Gtk.ResponseType.OK else None
-                folder.destroy()
-                if not selected:
-                    return
-                args.extend(["--session-archive", selected])
-            if device_name:
-                args.extend(["--device", device_name])
-            if parallel_screen:
-                args.extend(["--read-screen", "--allow-ocr"])
-            if self.run_cli(args):
-                self.show_answer_panel()
+            if accepted:
+                self.audio_source, self.audio_device, self.speaker_role = selection
+                self.audio_source_hint.set_text("Internal playback · speakers / headphones" if self.audio_source == "system" else "Microphone · your voice")
+                self.sync_panel_session()
+                self.feedback(self.session_message, "Audio source updated. Stop and Start to apply to a running session.")
+
+        def listen_audio(self, _button):
+            """Legacy shortcut: select audio then use the unified Start action."""
+            self.audio_check.set_active(True)
+            self.navigate("session")
+            self.write("Audio selected. Press Start to review consent and begin.\n")
 
         def audio_practice(self, _button):
             if self.proc is not None:
@@ -1526,6 +2262,9 @@ def create_window():
             if self._exiting:
                 return
             self._exiting = True
+            for handler in getattr(self, "_theme_signals", []):
+                self._theme_settings.disconnect(handler)
+            self._theme_signals = []
             self.stop()
             self.stop_local_ai()
             if self.share_timeout is not None:

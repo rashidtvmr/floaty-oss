@@ -50,3 +50,38 @@ fidelity checks; measured OCR scope is in `EXTRACTION-BENCHMARK.md`. The manual
 vision regression proves PNG attachment with synthetic capture and a local HTTP
 provider. These results do not establish hardware-audio latency, real Linux
 portal-to-model capture, native Wayland input shaping or long-session reliability.
+
+Fixed-window/playback update (2026-11-16): explicit AT-SPI unique-bus/object-path
+selection reads only a user-selected window, never silently retargets after close,
+and disables all pixel/region-OCR/portal/vision fallback. Existing stale-background
+focus protection is retained. Independent review approved the capture boundary.
+Ubuntu real-desktop GTK fixture -> AT-SPI question -> completed mock answer and
+closed-target refusal passed, including forced OCR/portal options. Ubuntu passed
+8 synthetic speech/screen acceptance checks and 25 GTK checks (3 physical-input
+checks skipped). Rust fmt/Clippy and 197 tests passed; Python passed 646 tests
+(6 skipped); macOS acceptance passed 37 (7 skipped). A private Pulse null-sink
+test with real FFmpeg/Moonshine produced 5 transcript updates, a playback-source
+binary-search question and a completed mock answer without microphone/physical
+speakers/remote AI; default output was unchanged and fixtures removed. Hardware
+headphone/Bluetooth switching, arbitrary app routing, inaccessible application
+trees and native Wayland-only application behavior remain unverified.
+
+Panel-session/profile UX update (2026-11-16): Rust fmt/Clippy and 197 tests pass;
+Python passes 655 tests (6 skipped), and source acceptance passes 37 (7 skipped).
+Ubuntu GTK passes 35 checks (3 physical-input checks skipped), including restart
+from the answer panel after Stop, declined consent retaining history, per-profile
+model persistence, multiple saves without closing the manager, New clearing draft
+keys, rename retaining unsaved edits, validation failures preserving runtime/disk,
+late catalog rejection, both themes and compact answer reading space.
+An independent UI/capture review approved the explicit Use model gate: Start with
+an unapplied model neither saves settings nor reaches consent/preflight/capture.
+Independent storage/catalog review approved the credential-preserving mutations,
+empty-book handling, bounded model discovery and inventory-only audio listing;
+27 scoped synthetic tests passed without using user credentials or services.
+Actual saved compatible-provider discovery returned 69 model IDs without inference.
+The same saved compatible profile passed a fixed-prompt inference test in 3.9s,
+without fallback or screen/audio content. Real audio
+inventory exposed 5 playback monitors and 3 microphone inputs without recording.
+The official Codex default-model CLI independently retried transport and timed out;
+login/catalog success remains explicitly insufficient proof of inference access.
+See `PANEL-SESSION-PROFILES.md` for workflow and remaining hardware/platform limits.

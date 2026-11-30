@@ -1,10 +1,137 @@
 # Prompt caching, answer structure and speech turns
 
+## Unified Start and runtime diagnostics
+
+The answer reading surface now accepts mouse-wheel/trackpad input even with
+cursor blending enabled; only the surrounding background passes through.
+**Ctrl+Alt+Up / Ctrl+Alt+Down** scroll the answer by a page in the Linux control
+window or focused answer panel. These are configurable under Keyboard shortcuts.
+Out-of-focus use still requires user-managed desktop shortcut registration.
+
+Combined audio+screen sessions now detect screen questions independently of
+speech, using the same plausibility, stability and deduplication rules as
+screen-only mode. Previously automatic reads only supplied speech context.
+Identical screens are answered once, in-flight answers are not interrupted, and
+unreadable updates clear stale screen text/image context. OCR remains opt-in;
+unavailable accessibility does not silently enable screenshot capture.
+
+Live Ubuntu diagnosis also reproduced an accessibility helper stall beyond eight
+seconds. Helper reads are now bounded (Python AT-SPI call timeouts plus a four-
+second read deadline; Rust process/output limits of six seconds on Linux and
+fifteen on macOS). Failures surface in the panel rather than silently hanging.
+Foreground selection recognizes active child frames, reads only the selected
+window, and rejects ambiguous multi-window state instead of reading background
+windows. The user's OS accessibility settings/permissions are not changed. A
+visible question window must be focused; pixel-only content still requires
+explicitly enabled OCR and any OS screen chooser approval.
+
+The Session page now has an explicit **Use Codex** button; Configure also offers
+**Use Codex for answers when I Apply**. Fetching models alone does not change the
+active provider. Stop before switching a running session's provider.
+
+One small line in the answer panel shows the current stage/elapsed time, latest
+heard text and a bounded AI-input preview. Speech events report finalization and
+the actual request-gate outcome (including My answers suppression); `ai_input`
+reports the composed user prompt, including supplied screen/clarification context,
+immediately before dispatch. This is a text preview, not a full serialized request
+or a view of attached image pixels/system instructions. Content stays in memory
+and the live UI event pipe; it is not added to diagnostic logs. Pinned answers do
+not pin this live status line. No capture permissions or role defaults changed.
+
+The Linux Session page has **Listen to audio** and **Read the screen** checkboxes
+above one **Start** button. No selection disables Start. Audio options configures
+the device/source and explicit speaker role without opening capture. Combined
+sources use a single `audio-live --read-screen` process. Start opens the panel;
+consent refusal opens no sensors, and Stop invalidates pending readiness callbacks.
+
+After confirmation, bounded readiness probes check only the selected sources:
+PulseAudio/PipeWire inputs, bundled speech worker, AT-SPI imports and accessibility
+bus connectivity. These do not record audio, read foreground text or grant OS
+permissions. A later OS ScreenCast chooser must still be approved; OS permission
+revocation and actual portal denial/cancellation remain runtime cases, not proven
+by a device list. Probes have capped output and timeouts. Independent read-only
+review confirmed the no-capture/consent boundaries and bounded probe cleanup;
+real chooser-denial acceptance remains incomplete.
+
+At the top of the answer, stage/elapsed status distinguishes reading/listening,
+dispatch/waiting for AI output, receiving tokens, completion, pause and stop.
+**Details** displays stage, source, reported HTTP status/error category and token
+counts, not raw prompts or credentials. HTTP 401/403, 429 and 5xx are classified
+separately when reported. Unknown causes stay unknown. A timer is cleaned up when
+the panel is destroyed. No automatic paid retries are introduced.
+
+**Configure → Codex model (saved with profile)** offers a dropdown, manual model ID and
+**Fetch Codex models** using the official App Server initialize/model-list
+protocol, including bounded pagination. It never reads Codex's credential file or
+runs inference. This session's selection is passed through `SOCKET_STREAM_CODEX_MODEL`
+to the existing validated CLI `--model`; cloud and Ollama selections are separate.
+Unsupported/unauthenticated discovery reports a sanitized error and permits manual
+entry. Named profiles retain provider, endpoint credentials, preferred models and
+Codex selection across restarts. Legacy single-provider settings migrate without
+discarding their credentials. The settings file remains plaintext with mode 0600,
+not an encrypted keychain; no Codex OAuth credential file is read/copied by the app.
+Writes are bounded, locked and atomic; malformed or unsafe files are preserved.
+
+Fallback is disabled unless explicitly selected. A different saved profile can
+have its own endpoint, API key and model, including another compatible provider.
+The fallback configuration travels only in the child environment, not argv.
+Profile fallback produces a buffered, text-only answer so two providers' partial
+answers are not mixed. Captured text may be sent to the fallback and additional
+charges may apply. Model testing always tests the primary alone.
+
+Ubuntu diagnosis: official Codex login status reported ChatGPT authentication;
+normal inference stalled with connection retries. Isolated, temporary HTTP-only
+tests exposed model-not-found/account-support failures for tested model IDs.
+Global Codex configuration and credentials were not changed. Model listing is not
+proof of inference entitlement, quota or a successful answer; no working Codex
+model was verified by those tests. The app now distinguishes model-access,
+authentication, connection and quota failures without logging raw CLI output.
+
 ## Prompt design and evidence
+
+The v3 prompt defaults to a speakable 40–90-word answer, not a tutorial. Concepts
+use a few sentences, comparisons at most three table rows, and clarifications
+answer only the new distinction. Implementation tasks retain complete code with
+short prose; explicit requests for depth can expand. No output is forcibly cut
+mid-sentence or mid-function. Prompt adherence is model-dependent.
+Noisy technical terms get a context-supported conditional answer first, followed
+by one short confirmation (for example, “If you mean bubble sort, … Did you mean
+bubble sort?”), rather than a clarification-only refusal. Unsupported guesses
+must not be presented as facts.
+
+Final read-only independent review accepted the credential-store and capture-
+boundary fixes after preservation, private-mode, lock/clear and multi-window
+regressions were added. Required Rust gates passed (57 CLI + 140 core tests),
+Python ran 640 tests (6 skipped), acceptance ran 36 (6 skipped), and Ubuntu GTK
+ran 24 (3 physical-input checks skipped). Cancellation tests observed the old
+loopback HTTP connection close in both audio and screen modes. Real desktop
+metadata testing returned an explicit ambiguous-foreground result in 3.7 seconds,
+where the installed old helper had exceeded eight seconds. This does not prove
+arbitrary current-window extraction or Codex inference entitlement.
+
+Post-install real GTK text probing identified a separate PyGObject collision:
+`iface.get_text(start, end)` resolved to the zero-argument accessibility-interface
+getter and raised TypeError, silently leaving text empty despite a nonzero
+character count. The hotfix explicitly dispatches `Atspi.Text.get_text`, bounds
+reads, and preserves clipped whitespace/truncation metadata. Protected fields are
+still excluded before the text API is called. An owned synthetic GTK Entry
+confirmed the old TypeError and a corrected 38-character read recognizing bubble
+sort; no private window content was logged. Independent review approved the
+hotfix, with foreground/physical coverage limited to the diagnostic fixture.
+
+Linux answer controls are separate from capture Pause/Resume:
+- **Pause answer / Continue answer** freezes/unfreezes the displayed pair. The
+  bounded in-memory live model continues receiving output; providers may continue
+  generating/billing while the display is frozen. Continue catches up.
+- **Next question** aborts the local answer task and closes its HTTP stream or
+  drops its owned Codex child. Late events are ignored. A queued manual question
+  starts immediately; otherwise selected sources remain active for a new question.
+  Partial text stays in history as interrupted. Remote cancellation/billing cannot
+  be guaranteed. A standalone one-shot ask is stopped rather than kept alive.
 
 All HTTP chat requests (streaming, nonstreaming and screenshot-assisted), and the
 Codex stdin payload, start with the same versioned instructions embedded from
-`crates/socket_stream_core/prompts/practice-system-v2.md`. Questions, screenshots,
+`crates/socket_stream_core/prompts/practice-system-v3.md`. Questions, screenshots,
 previous-answer context and transcriptions come later. No dates, request IDs,
 speaker guesses or changing screen text are interpolated into the shared prefix.
 

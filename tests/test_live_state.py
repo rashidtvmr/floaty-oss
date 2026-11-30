@@ -23,6 +23,58 @@ def ev(typ, seq, rid=None, sid="demo", **extra):
 
 
 class LiveStateTests(unittest.TestCase):
+    def test_cancel_preserves_partial_answer_and_rejects_late_stream_events(self):
+        self.state.apply(ev("question_detected", 2, "q1", text="First question"))
+        self.state.apply(ev("answer_delta", 3, "q1", text="Partial answer"))
+        self.assertTrue(self.state.apply(ev("answer_cancelled", 4, "q1")))
+        self.assertEqual(self.state.snapshot()["answer"], "Partial answer")
+        self.assertIn("waiting for next question", self.state.progress_text())
+        self.assertEqual(self.state.history()[0]["status"], "interrupted")
+        self.assertFalse(self.state.apply(ev("answer_delta", 5, "q1", text="late")))
+        self.assertFalse(self.state.apply(ev("answer_completed", 6, "q1")))
+        self.assertTrue(self.state.apply(ev("question_detected", 7, "q2", text="Next question")))
+        self.assertTrue(self.state.apply(ev("answer_delta", 8, "q2", text="New answer")))
+        self.assertEqual(self.state.snapshot()["answer"], "New answer")
+    def test_screen_read_failure_is_visible_in_compact_flow(self):
+        self.state.apply(ev("screen_read", 2, status="unavailable", text="Enable accessibility or opt-in OCR"))
+        self.assertIn("Screen unavailable: Enable accessibility", self.state.flow_text())
+        self.state.apply(ev("screen_read", 3, status="ok", text="What is binary search?"))
+        self.assertNotIn("Screen unavailable", self.state.flow_text())
+
+    def test_live_flow_tracks_heard_gating_actual_input_and_waiting(self):
+        self.state.apply(ev("transcript_updated", 2, text="Explain\nbinary search"))
+        self.state.apply(ev("speech_status", 3, text="Not sent · My answers mode"))
+        self.assertIn("Heard: Explain binary search", self.state.flow_text())
+        self.assertIn("nothing sent", self.state.flow_text())
+        self.assertIn("Not sent", self.state.flow_text())
+        self.state.apply(ev("question_detected", 4, "q1", text="Explain binary search"), now=10)
+        self.state.apply(ev("ai_input", 5, "q1", text="Actual question plus screen context"))
+        self.state.apply(ev("answer_started", 6, "q1"))
+        self.state.tick(13)
+        self.assertIn("AI input: Actual question plus screen context", self.state.flow_text())
+        self.assertIn("Waiting for AI first token · 3s", self.state.flow_text())
+        self.assertNotIn("\n", self.state.flow_text())
+        self.assertNotIn("Actual question", self.state.diagnostic_text())
+        self.state.apply(ev("answer_completed", 7, "q1"))
+        self.assertFalse(self.state.apply(ev("ai_input", 8, "q1", text="late input")))
+
+    def test_real_progress_and_provider_error_category(self):
+        self.state.apply(ev("question_detected", 2, "q1", text="What is a closure?"), now=10)
+        self.state.apply(ev("api_request", 3, "q1", url="https://example.test/v1", model="test"), now=11)
+        self.assertTrue(self.state.tick(15))
+        self.assertIn("first token", self.state.progress_text())
+        self.assertIn("5s", self.state.progress_text())
+        self.state.apply(ev("answer_delta", 4, "q1", text="A closure"), now=16)
+        self.assertEqual(self.state.snapshot()["stage"], "streaming")
+        self.state.apply(ev("api_response", 5, "q1", status=503))
+        self.state.apply(ev("error", 6, "q1", source="provider", message="Provider rejected request"))
+        self.assertEqual(self.state.snapshot()["error_kind"], "provider unavailable")
+        self.assertIn("HTTP 503", self.state.diagnostic_text())
+        self.assertNotIn("What is a closure", self.state.diagnostic_text())
+        self.assertFalse(self.state.tick(100))
+        self.state.stop()
+        self.assertEqual(self.state.snapshot()["stage"], "stopped")
+
     def test_usage_is_request_scoped_preserved_in_history_and_not_a_guarantee(self):
         self.assertEqual(self.state.snapshot()["token_usage"], "Cache usage not reported")
         self.state.apply(ev("question_detected", 2, "q1", text="Type vs interface?"))
@@ -107,7 +159,7 @@ class LiveStateTests(unittest.TestCase):
         self.assertEqual(set(snapshot), {
             "status", "session_id", "request_id", "question", "question_display",
             "answer", "source", "error", "transcript", "api_request", "api_response", "token_usage",
-            "screen",
+            "screen", "stage", "error_kind", "elapsed",
         })
         # Without a display field the panel falls back to the raw question.
         self.assertEqual(snapshot["question_display"], snapshot["question"])

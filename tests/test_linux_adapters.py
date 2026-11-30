@@ -21,6 +21,35 @@ GTK = load("gtk_shell", "apps/socket_stream_desktop/ui/linux-gtk.py")
 ATSPI = SimpleNamespace(StateType=SimpleNamespace(ACTIVE="ACTIVE", FOCUSED="FOCUSED", PROTECTED="PROTECTED"))
 
 
+class UnifiedStartTests(unittest.TestCase):
+    def test_source_routing_and_consent_use_one_pipeline(self):
+        build = GTK.live_start_args
+        with self.assertRaisesRegex(ValueError, "Select audio"):
+            build(False, False, "mock")
+        self.assertEqual(build(False, True, "mock")[:2], ["observe-live", "--authorized"])
+        audio = build(True, False, "codex", audio_source="system", speaker_role="interviewer")
+        self.assertEqual(audio[:7], ["audio-live", "--authorized", "--source", "system",
+                                     "--stt", "moonshine", "--speaker-role"])
+        self.assertIn("interviewer", audio)
+        combined = build(True, True, "mock")
+        self.assertEqual(combined[0], "audio-live")
+        self.assertIn("--read-screen", combined)
+        self.assertNotIn("observe-live", combined)
+        launches = []
+        self.assertFalse(GTK.start_if_consented(True, False, False, audio, launches.append))
+        self.assertEqual(launches, [])
+        self.assertTrue(GTK.start_if_consented(True, False, True, audio, lambda args: launches.append(args) or True))
+        self.assertEqual(launches, [audio])
+
+    def test_single_start_workspace_has_both_source_checkboxes_and_no_listen_button(self):
+        source = (ROOT / "apps/socket_stream_desktop/ui/workspace_ui.py").read_text()
+        self.assertIn('label="Listen to audio"', source)
+        self.assertIn('label="Read the screen"', source)
+        self.assertIn('("Start", app.start)', source)
+        self.assertNotIn('("Listen to audio", app.listen_audio)', source)
+        self.assertNotIn('("Start observation", app.start)', source)
+
+
 class LiveHandoffTests(unittest.TestCase):
     def setUp(self):
         tree = ast.parse((ROOT / "apps/socket_stream_desktop/ui/linux-gtk.py").read_text())
@@ -74,6 +103,9 @@ class LiveHandoffTests(unittest.TestCase):
         self.assertTrue(all(self.slots.acquire(blocking=False) for _ in range(32)))
 
 
+import os
+
+
 class Node:
     def __init__(self, role="application", text=None, states=(), kids=(), name="", pid=None):
         self.role, self.text, self.states, self.kids = role, text, set(states), list(kids)
@@ -105,6 +137,39 @@ class Node:
 
 
 class LinuxAdapterTests(unittest.TestCase):
+    def test_atspi_text_dispatch_avoids_accessible_interface_getter_collision(self):
+        value = "Explain the time complexity of bubble sort."
+
+        class Interface:
+            def get_character_count(self):
+                return len(value)
+
+            def get_text(self):
+                return self  # Accessible's same-named zero-argument getter
+
+        class TextNode(Node):
+            def get_text_iface(self):
+                return Interface()
+
+        reads = []
+
+        def explicit_read(iface, start, end):
+            reads.append(end)
+            return value[start:end]
+
+        atspi = SimpleNamespace(StateType=ATSPI.StateType, Text=SimpleNamespace(get_text=explicit_read))
+        node = TextNode("text", states=["FOCUSED"])
+        app = Node(states=["ACTIVE"], kids=[node])
+        self.assertEqual(ACCESS.extract(Node(kids=[app]), atspi), value)
+        self.assertEqual(ACCESS.safe_text(node, atspi, 7), value[:7])
+        self.assertEqual(reads[-1], 7)
+        tree = ACCESS.build_tree(app, atspi, 20, 10, 1000)
+        self.assertTrue(any(item["text"] == value for item in tree["nodes"]))
+        reads.clear()
+        protected = TextNode("password entry", states=["PROTECTED"])
+        ACCESS.build_tree(protected, atspi, 20, 10, 1000)
+        self.assertEqual(reads, [], "protected fields must never invoke the text API")
+
     def test_active_app_only(self):
         other = Node(kids=[Node("text", "other app")])
         active = Node(states=["ACTIVE"], kids=[Node("text", "foreground")])
@@ -114,6 +179,75 @@ class LinuxAdapterTests(unittest.TestCase):
         other = Node(kids=[Node("text", "other")])
         focus = Node(kids=[Node("text", "focused", states=["FOCUSED"])])
         self.assertEqual(ACCESS.extract(Node(kids=[other, focus]), ATSPI), "focused")
+
+    def test_active_frame_beats_stale_background_focus_and_excludes_other_windows(self):
+        stale = Node(kids=[Node("window", states=["FOCUSED"], kids=[Node("text", "background private text")])])
+        background = Node("frame", kids=[Node("text", "unrelated background question")])
+        active = Node("frame", states=["ACTIVE"], kids=[Node("text", "the actual question")])
+        browser = Node(kids=[background, active])
+        self.assertEqual(ACCESS.extract(Node(kids=[stale, browser]), ATSPI), "the actual question")
+
+    def test_ambiguous_active_frames_require_focus_instead_of_reading_background(self):
+        left = Node(kids=[Node("frame", states=["ACTIVE"], kids=[Node("text", "left private")])])
+        right = Node(kids=[Node("frame", states=["ACTIVE"], kids=[Node("text", "right private")])])
+        with self.assertRaisesRegex(RuntimeError, "Multiple accessible windows"):
+            ACCESS.select_foreground(Node(kids=[left, right]), ATSPI)
+        right.kids[0].kids[0].states.add("FOCUSED")
+        self.assertIs(ACCESS.select_foreground(Node(kids=[left, right]), ATSPI), right.kids[0])
+
+    def test_own_active_frame_is_never_captured_even_with_generic_application_name(self):
+        app = Node(name="python3", kids=[Node("frame", name="SocketStream — Practice Answer", states=["ACTIVE"])])
+        with self.assertRaises(ACCESS.OwnWindowError):
+            ACCESS.select_foreground(Node(kids=[app]), ATSPI)
+
+    def test_non_active_focus_does_not_override_ambiguous_active_windows(self):
+        stale = [Node(kids=[Node("frame", states=["ACTIVE"], kids=[Node("text", "background")])]) for _ in range(2)]
+        focused = Node("window", kids=[Node("text", "actual question", states=["FOCUSED"])])
+        desktop = Node(kids=[*stale, Node(kids=[focused])])
+        with self.assertRaisesRegex(RuntimeError, "Multiple accessible windows"):
+            ACCESS.select_foreground(desktop, ATSPI)
+
+    def test_explicit_window_is_scoped_and_never_retargeted(self):
+        chosen = Node("frame", kids=[Node("text", "chosen question")])
+        chosen.app, chosen.path = SimpleNamespace(bus_name=":1.99"), "/window/1"
+        other = Node("frame", states=["ACTIVE"], kids=[Node("text", "private background")])
+        desktop = Node(kids=[Node(kids=[chosen, other])])
+        from unittest.mock import patch
+        with patch.dict(os.environ, {"SOCKET_STREAM_ATSPI_TARGET": ACCESS.window_identity(chosen)}):
+            self.assertEqual(ACCESS.extract(desktop, ATSPI), "chosen question")
+            desktop.kids[0].kids.remove(chosen)
+            with self.assertRaisesRegex(RuntimeError, "Selected question window is unavailable"):
+                ACCESS.extract(desktop, ATSPI)
+        with patch.dict(os.environ, {"SOCKET_STREAM_ATSPI_TARGET": "malformed"}):
+            with self.assertRaisesRegex(RuntimeError, "Selected question window is unavailable"):
+                ACCESS.extract(desktop, ATSPI)
+        own = Node("frame", name="SocketStream — Practice Answer")
+        own.app, own.path = SimpleNamespace(bus_name=":1.97"), "/window/3"
+        with patch.dict(os.environ, {"SOCKET_STREAM_ATSPI_TARGET": ACCESS.window_identity(own)}):
+            with self.assertRaises(ACCESS.OwnWindowError):
+                ACCESS.extract(Node(kids=[Node(kids=[own])]), ATSPI)
+
+    def test_window_inventory_does_not_read_descendant_text(self):
+        frame = Node("frame", name="Practice fixture")
+        frame.app, frame.path = SimpleNamespace(bus_name=":1.98"), "/window/2"
+        frame.get_text_iface = lambda: self.fail("inventory read text")
+        frame.get_child_count = lambda: self.fail("inventory traversed descendants")
+        self.assertEqual(ACCESS.list_windows(Node(kids=[Node(kids=[frame])]), ATSPI),
+                         [{"id": ACCESS.window_identity(frame), "title": "Practice fixture", "application": ""}])
+        self.assertEqual(ACCESS.list_windows(Node(kids=[Node(name="gnome-shell", kids=[frame])]), ATSPI), [])
+        self.assertEqual(ACCESS.list_windows(Node(kids=[Node(name="mutter-x11-frames", kids=[frame])]), ATSPI), [])
+
+    def test_active_application_fallback_reads_only_its_focused_frame(self):
+        background = Node("frame", kids=[Node("text", "background private text")])
+        current = Node("frame", kids=[Node("text", "current question", states=["FOCUSED"])])
+        app = Node(states=["ACTIVE"], kids=[background, current])
+        self.assertEqual(ACCESS.extract(Node(kids=[app]), ATSPI), "current question")
+        app.states.clear()
+        self.assertEqual(ACCESS.extract(Node(kids=[app]), ATSPI), "current question")
+        current.kids[0].states.clear()
+        app.states.add("ACTIVE")
+        with self.assertRaisesRegex(RuntimeError, "Multiple application windows"):
+            ACCESS.extract(Node(kids=[app]), ATSPI)
 
     def test_no_foreground_returns_empty(self):
         self.assertEqual(ACCESS.extract(Node(kids=[Node(kids=[Node("text", "secret")])]), ATSPI), "")
@@ -219,6 +353,7 @@ class ManualQuestionDispatch(unittest.TestCase):
         sent, launched, shown, messages, confirmed = [], [], [], [], []
         fake = SimpleNamespace(
             proc=proc, _stdin_live=stdin_live,
+            question_window_target=None, question_window_title="",
             write=lambda text: messages.append(text),
             run_cli=lambda args: (launched.append(args) or True),
             selected_provider=lambda: "mock",
@@ -292,6 +427,16 @@ class ManualQuestionDispatch(unittest.TestCase):
         self._method("manual_capture")(fake)
         self.assertEqual(seen.launched, [])
         self.assertIn("status:Permission declined", seen.messages)
+
+    def test_selected_window_capture_consent_and_no_pixel_arguments(self):
+        fake, seen = self.controller()
+        fake.question_window_target = '[":1.99","/window/1"]'
+        fake.question_window_title = "Practice fixture"
+        self._method("manual_capture")(fake)
+        self.assertIn("Practice fixture", seen.confirmed[0][1])
+        self.assertIn("no screenshots", seen.confirmed[0][1])
+        self.assertNotIn("--allow-ocr", seen.launched[0])
+        self.assertIn("--no-vision", seen.launched[0])
 
 
 if __name__ == "__main__":

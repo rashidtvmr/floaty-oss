@@ -94,26 +94,50 @@ def build_workspace(app):
     app.provider = Gtk.ComboBoxText()
     for value in ("mock", "ollama", "codex", "openai-compatible"):
         app.provider.append_text(value)
-    app.provider.set_active(3 if app.env.get("SOCKET_STREAM_MODEL") else 1)
+    providers = ("mock", "ollama", "codex", "openai-compatible")
+    preferred = app.env.get("SOCKET_STREAM_PROVIDER")
+    app.provider.set_active(providers.index(preferred) if preferred in providers else (3 if app.env.get("SOCKET_STREAM_MODEL") else 1))
     app.provider.connect("changed", lambda *_: app.sync_provider_label())
     provider_row.pack_start(app.provider, True, True, 0)
     app.add_button(provider_row, "Configure", app.settings)
+    app.add_button(provider_row, "Test AI response", app.provider_test)
+    app.use_codex_button = app.add_button(provider_row, "Use Codex", app.use_codex)
+    app.use_codex_button.set_tooltip_text("Select Codex for answers. Stop an active session before switching providers.")
     app.provider_hint = label("")
     provider_card.pack_start(app.provider_hint, False, False, 0)
-    sources = Gtk.Box(spacing=14, homogeneous=True)
-    session.pack_start(sources, False, False, 0)
-    screen = card(sources, "Read the screen")
-    screen.pack_start(label("Accessible text first.\nLocal OCR when you enable it."), False, False, 0)
-    app.start_button = buttons(screen, [("Start observation", app.start)])[0]
+    profiles = Gtk.Box(spacing=8)
+    profiles.pack_start(label("Saved provider profile"), False, False, 0)
+    app.profile_select = Gtk.ComboBoxText()
+    app.profile_select.connect("changed", app.select_provider_profile)
+    profiles.pack_start(app.profile_select, True, True, 0)
+    provider_card.pack_start(profiles, False, False, 0)
+    app.refresh_profile_choices()
+    sources = card(session, "Choose what to start")
+    app.audio_check = Gtk.CheckButton(label="Listen to audio")
+    app.audio_check.set_tooltip_text("Default: internal app playback, including speakers/headphones. Choose Microphone in Audio options for your own voice.")
+    app.audio_check.get_accessible().set_name("Listen to audio")
+    app.audio_check.connect("toggled", app.update_start_button)
+    sources.pack_start(app.audio_check, False, False, 0)
+    app.screen_check = Gtk.CheckButton(label="Read the screen")
+    app.screen_check.set_tooltip_text(
+        "Prefer accessibility text; use local OCR only when enabled in Capture sources.")
+    app.screen_check.get_accessible().set_name("Read screen")
+    app.screen_check.connect("toggled", app.update_start_button)
+    sources.pack_start(app.screen_check, False, False, 0)
+    # Compatibility alias for existing integrations; this now selects screen capture.
+    app.read_screen_check = app.screen_check
+    source_options = Gtk.Box(spacing=8)
+    sources.pack_start(source_options, False, False, 0)
+    app.add_button(source_options, "Audio options", app.audio_options)
+    app.question_window_target = None
+    app.question_window_title = ""
+    app.add_button(source_options, "Choose question window", app.choose_question_window)
+    app.question_window_hint = label("Screen target: automatic foreground (fails closed if ambiguous)")
+    sources.pack_start(app.question_window_hint, False, False, 0)
+    app.audio_source_hint = label("Internal playback · speakers / headphones")
+    sources.pack_start(app.audio_source_hint, False, False, 0)
+    app.start_button = buttons(sources, [("Start", app.start)])[0]
     style(app.start_button, "ss-primary")
-    audio = card(sources, "Listen to audio")
-    audio.pack_start(label("Microphone or system audio.\nEnglish transcription on device."), False, False, 0)
-    app.read_screen_check = Gtk.CheckButton(label="Also read the screen in parallel")
-    app.read_screen_check.set_tooltip_text(
-        "While listening, keep the latest screen text as context for spoken and typed questions.")
-    app.read_screen_check.get_accessible().set_name("Parallel screen reading")
-    audio.pack_start(app.read_screen_check, False, False, 0)
-    app.listen_button = buttons(audio, [("Listen to audio", app.listen_audio)])[0]
     session_row = Gtk.Box(spacing=8)
     app.status = style(Gtk.Label(label="Stopped"), "ss-chip")
     session_row.pack_start(app.status, False, False, 0)
@@ -180,11 +204,20 @@ def build_workspace(app):
     app.share_status = label("Screen share: checking…")
     exclusion.pack_start(app.share_status, False, False, 0)
     speech = card(capture, "Audio transcription")
-    speech.pack_start(label("Bundled Moonshine · English · offline speech recognition. Choose microphone or system audio when you start listening."), False, False, 0)
-    buttons(speech, [("Audio devices", app.audio_devices), ("Listen to audio", app.listen_audio)])
+    speech.pack_start(label("Bundled Moonshine · English · offline speech recognition. Choose microphone or system audio in Audio options on the Session page."), False, False, 0)
+    buttons(speech, [("Audio devices", app.audio_devices)])
 
     appearance = page("appearance", "Make room for the answer", "Tune your floating panel. Changes preview immediately; Save keeps them for next time.")
     appearance_card = card(appearance, "Reading & transparency")
+    theme_row = Gtk.Box(spacing=14)
+    theme_row.pack_start(label("App & settings theme"), True, True, 0)
+    app.theme_select = Gtk.ComboBoxText()
+    app.theme_select.get_accessible().set_name("App theme")
+    for key, title in (("light", "Light"), ("dark", "Dark"), ("system", "System preference")):
+        app.theme_select.append(key, title)
+    app.theme_select.set_active_id(app.appearance.get("theme", "light"))
+    theme_row.pack_end(app.theme_select, False, False, 0)
+    appearance_card.pack_start(theme_row, False, False, 0)
     font_row = Gtk.Box(spacing=14)
     font_row.pack_start(label("Answer text size", "ss-small"), True, True, 0)
     app.font_size = Gtk.SpinButton.new_with_range(13, 22, 1)
@@ -207,7 +240,7 @@ def build_workspace(app):
     app.cursor_blending_check = Gtk.CheckButton(label="Cursor blending")
     app.cursor_blending_check.set_tooltip_text(
         "Let the answer panel's background pass hover and clicks through to the "
-        "window below (X11/XWayland). Turn off to select and scroll the whole panel.")
+        "window below (X11/XWayland). Answers always accept selection and scrolling.")
     app.cursor_blending_check.get_accessible().set_name("Cursor blending")
     app.cursor_blending_check.set_active(bool(getattr(app.floating, "cursor_blending", True)))
     app.cursor_blending_check.connect("toggled", app.on_cursor_blending_toggled)
@@ -216,7 +249,7 @@ def build_workspace(app):
     appearance_card.pack_start(app.cursor_blending_note, False, False, 0)
     if getattr(app.floating, "input_shape_supported", False):
         app.cursor_blending_note.set_text(
-            "On: the panel background passes hover and clicks through. "
+            "On: surrounding background passes through; answers stay scrollable. "
             "Off: the whole panel accepts selection and scrolling.")
     else:
         app.cursor_blending_check.set_sensitive(False)
@@ -226,6 +259,7 @@ def build_workspace(app):
     app.font_size.connect("value-changed", app.preview_appearance)
     app.opacity_scale.connect("value-changed", app.preview_appearance)
     app.reduced_motion.connect("toggled", app.preview_appearance)
+    app.theme_select.connect("changed", app.preview_appearance)
     save_appearance, _ = buttons(appearance, [("Save appearance", app.save_appearance), ("Preview answer panel", app.show_answer_panel)])
     style(save_appearance, "ss-primary")
     app.appearance_message = label("")

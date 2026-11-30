@@ -3,15 +3,19 @@
 //! discards pending speech; Resume starts a fresh audio stream. With
 //! --read-screen, a parallel reader keeps the latest screen text (and, for
 //! OpenAI-compatible providers, a screenshot for model vision) so spoken and
-//! manually typed questions are answered with on-screen context.
+//! manually typed questions are answered with on-screen context. New stable
+//! screen questions also dispatch independently, without interrupting answers.
 use crate::live_events::Emitter;
-use crate::live_observe::{ScreenReader, a11y_options, bound_context, compose_prompt};
+use crate::live_observe::{
+    ScreenReader, a11y_options, bound_context, compose_prompt, plausible_question,
+};
 use crate::turn_gate::{
     SpeechRole, SpokenTranscript, TurnGate, clean_spoken_segment_bounded, with_spoken_context,
 };
 use socket_stream_core::ai::{
     ApiEvent, MAX_IMAGE_BYTES, Provider, TokenUsage, stream_answer_with_meta_vision,
 };
+use socket_stream_core::context::Deduplicator;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -479,6 +483,7 @@ struct AnswerView {
     text: String,
     done: bool,
     failed: bool,
+    error: Option<String>,
     usage: Option<TokenUsage>,
 }
 
@@ -534,6 +539,10 @@ fn start_answer(
         tx.send_modify(|view| {
             view.done = true;
             view.failed = result.is_err();
+            view.error = result
+                .as_ref()
+                .err()
+                .map(|error| error.to_string().chars().take(500).collect());
         });
     });
     (AnswerTask(task), rx)
@@ -560,8 +569,10 @@ fn controls() -> mpsc::Receiver<String> {
             // Forward pause/resume/stop/read-screen and bounded "question …"
             // lines; anything else is ignored so stray input cannot kill the
             // session.
-            let recognized = matches!(line.as_str(), "pause" | "resume" | "stop" | "read-screen")
-                || line.starts_with("question ")
+            let recognized = matches!(
+                line.as_str(),
+                "pause" | "resume" | "stop" | "read-screen" | "next-question"
+            ) || line.starts_with("question ")
                 || line.starts_with("speaker ");
             if recognized && tx.blocking_send(line).is_err() {
                 break;
@@ -571,9 +582,7 @@ fn controls() -> mpsc::Receiver<String> {
     rx
 }
 
-/// Read the screen once and deliver the outcome. Automatic interval reads
-/// only carry context; manual reads (from the panel's Capture button) become
-/// questions in the session loop.
+/// Read the screen once for context and automatic/manual question detection.
 fn deliver_read(
     reader: &mut ScreenReader,
     updates: &tokio::sync::mpsc::UnboundedSender<ScreenUpdate>,
@@ -596,7 +605,7 @@ fn deliver_read(
             }
         }
         Reading::Nothing => ScreenUpdate {
-            display: String::new(),
+            display: "No focused readable question window. Focus the question window; enable accessibility or opt-in OCR if needed.".into(),
             context: String::new(),
             source: "system",
             status: "unavailable",
@@ -832,6 +841,20 @@ async fn run_session(
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|_| "Cannot install audio stop handler.")?;
     emitter.send("session_started", label, None, None)?;
+    let mut screen_dedup = Deduplicator::new(64);
+    emitter.send(
+        "speech_status",
+        label,
+        None,
+        Some(match turn_gate.role {
+            SpeechRole::Interviewee => {
+                "My answers mode · automatic replies suppressed; choose Solo practice"
+            }
+            SpeechRole::Unknown => "Mixed/unknown mode · manual Send only",
+            SpeechRole::Interviewer => "Question mode · waiting for finalized questions",
+            SpeechRole::Practice => "Solo practice · waiting for finalized speech",
+        }),
+    )?;
     // Start one manual request. A typed question gets the latest screen text
     // as context; a manual capture's read IS the question, so no extra
     // context is added. Vision frames are attached when the provider can use
@@ -854,6 +877,7 @@ async fn run_session(
                 question_prompt
             };
             let image = vision_frame(&provider, screen_frame.as_deref());
+            emitter.send("ai_input", $source, Some(&answer_id), Some(&prompt))?;
             let (task, rx) = start_answer(provider.clone(), prompt, image);
             answer_task = Some(task);
             answer_rx = rx;
@@ -915,6 +939,16 @@ async fn run_session(
                     Some("read-screen") => {
                         let _ = reader_signals.send(ReaderSignal::Read);
                     }
+                    Some("next-question") if !paused => {
+                        if answer_task.take().is_some() {
+                            emitter.send("answer_cancelled", label, Some(&answer_id), None)?;
+                        }
+                        if let Some(text) = manual_pending.take() {
+                            start_manual!(text, "manual", true);
+                        } else if !transcript.pending.is_empty() {
+                            due = Some(Instant::now());
+                        }
+                    }
                     Some(line) if line.starts_with("question ") => match control_line(line) {
                         Some(Ok(Control::Question(text))) => {
                             if text.chars().filter(|c| c.is_alphabetic()).count() < 3 {
@@ -957,10 +991,12 @@ async fn run_session(
                 if status == "ok" && !context.trim().is_empty() {
                     screen_context = context;
                     warned_screen = false;
+                } else {
+                    screen_context.clear();
                 }
-                if frame.is_some() {
-                    screen_frame = frame;
-                }
+                // Never retain a screenshot from an earlier read after a new
+                // text-only or failed read.
+                screen_frame = frame;
                 if status == "ok" {
                     emitter.send_screen_read(source, "ok", &display)?;
                 } else if manual || !warned_screen {
@@ -968,6 +1004,17 @@ async fn run_session(
                     warned_screen = true;
                     if manual {
                         emitter.send("error", "system", None, Some(&display))?;
+                    }
+                }
+                // Selected screen capture must work independently of speech.
+                // Learn volatility while busy, but never replace an active
+                // answer or consume the signature until dispatch is possible.
+                if !manual && status == "ok" && plausible_question(&screen_context) {
+                    let (signature, stable) = screen_dedup.observe(&screen_context);
+                    if stable && screen_dedup.is_new(signature) && answer_task.is_none() && !paused {
+                        screen_dedup.remember(signature);
+                        let text = screen_context.clone();
+                        start_manual!(text, source, false);
                     }
                 }
                 // A manual capture becomes a question: the read itself is the
@@ -993,6 +1040,7 @@ async fn run_session(
                             due = Some(speech_due(first, Instant::now()));
                         }
                         emitter.send("transcript_updated", label, None, Some(&transcript.display(&text)))?;
+                        emitter.send("speech_status", label, None, Some("Transcribing · waiting for a speech pause"))?;
                     }
                     SpeechEvent::Final(text) => {
                         if export_segments && !text.trim().is_empty() {
@@ -1003,6 +1051,7 @@ async fn run_session(
                             let first = *first_final.get_or_insert(now);
                             if !checkpoint { due = Some(speech_due(first, now)); }
                             emitter.send("transcript_updated", label, None, Some(&transcript.display("")))?;
+                            emitter.send("speech_status", label, None, Some("Final speech received · checking request gate"))?;
                         }
                     }
                     SpeechEvent::Checkpoint => {
@@ -1023,21 +1072,26 @@ async fn run_session(
                     || first_final.is_some_and(|first| Instant::now() >= first + SPEECH_MAX_WAIT);
                 let received = first_final.take().unwrap_or_else(Instant::now);
                 due = None;
-                if prompt.chars().filter(|c| c.is_alphabetic()).count() < 3 { continue; }
+                if prompt.chars().filter(|c| c.is_alphabetic()).count() < 3 {
+                    emitter.send("speech_status", label, None, Some("Not sent · speech too short"))?;
+                    continue;
+                }
                 // Turn/gate decisions use the raw utterance only. The ordered
                 // finalized transcript is attached afterwards as untrusted,
                 // labeled context so follow-ups resolve across segments and
                 // pause boundaries instead of being treated as isolated snippets.
                 let continuation = provisional_until.take().is_some_and(|until| received <= until);
-                let (permitted_prompt, refined) = if continuation {
-                    if let Some(refinement) = turn_gate.continuation(&prompt) {
-                        (refinement, true)
-                    } else if let Some(new_task) = turn_gate.speech(&prompt) {
-                        (new_task, false)
-                    } else { continue; }
-                } else if let Some(new_task) = turn_gate.speech(&prompt) {
-                    (new_task, false)
-                } else { continue; };
+                let refinement = if continuation { turn_gate.continuation(&prompt) } else { None };
+                let refined = refinement.is_some();
+                let Some(permitted_prompt) = refinement.or_else(|| turn_gate.speech(&prompt)) else {
+                    let reason = match turn_gate.role {
+                        SpeechRole::Interviewee => "Not sent · My answers mode; choose Solo practice to answer your speech",
+                        SpeechRole::Unknown => "Not sent · Mixed/unknown mode; use manual Send",
+                        _ => "Not sent · no new question detected",
+                    };
+                    emitter.send("speech_status", label, None, Some(reason))?;
+                    continue;
+                };
                 if forced { provisional_until = Some(Instant::now() + Duration::from_secs(15)); }
                 let permitted_prompt =
                     with_spoken_context(&permitted_prompt, transcript.context());
@@ -1048,6 +1102,7 @@ async fn run_session(
                 emitter.send("answer_started", label, Some(&answer_id), None)?;
                 let context_prompt = compose_prompt(&permitted_prompt, Some(&screen_context));
                 let image = vision_frame(&provider, screen_frame.as_deref());
+                emitter.send("ai_input", label, Some(&answer_id), Some(&context_prompt))?;
                 let (task, rx) = start_answer(provider.clone(), context_prompt, image);
                 answer_task = Some(task);
                 answer_rx = rx;
@@ -1071,7 +1126,7 @@ async fn run_session(
                         // never be recorded as new speech or trigger a reply.
                         transcript.remember_answer(&view.text);
                     }
-                    if view.failed { emitter.send("error", "provider", Some(&answer_id), Some("AI provider failed; check endpoint, credentials and model."))?; }
+                    if view.failed { emitter.send("error", "provider", Some(&answer_id), Some(view.error.as_deref().unwrap_or("AI provider failed; check endpoint, credentials and model.")))?; }
                     else { emitter.send("answer_completed", label, Some(&answer_id), None)?; }
                     answer_task = None;
                     // Start a queued manual request once the current answer
