@@ -468,8 +468,9 @@ class DesktopProbeIntegrationTests(unittest.TestCase):
         launched = self.prepare_start(app)
         checked = threading.Event()
 
-        def preflight(*_args):
+        def preflight(*_args, **kwargs):
             self.assertNotEqual(threading.get_ident(), self.dispatch.thread)
+            self.assertFalse(kwargs["ocr"])
             checked.set()
             return [], ["synthetic readiness passed"]
 
@@ -515,7 +516,8 @@ class DesktopProbeIntegrationTests(unittest.TestCase):
         entered, release = threading.Event(), threading.Event()
         self.addCleanup(release.set)
 
-        def preflight(*_args):
+        def preflight(*_args, **kwargs):
+            self.assertFalse(kwargs["ocr"])
             entered.set()
             self.assertTrue(release.wait(2))
             return [], []
