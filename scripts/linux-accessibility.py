@@ -436,7 +436,7 @@ def selected_app_name(node):
     inspected.
     """
     try:
-        app = node.app
+        app = node.get_application()
     except Exception:
         return None
     if app is None:

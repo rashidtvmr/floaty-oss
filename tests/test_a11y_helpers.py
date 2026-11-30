@@ -1200,7 +1200,10 @@ class LazyAccessibilityActivationTests(unittest.TestCase):
         doc = FakeNode("document web", children=[])
         toolbar = [FakeNode("push button", name=f"tool {index}") for index in range(5)]
         frame = LazyActivationNode("frame", states=("ACTIVE",), children=[*toolbar, doc])
-        frame.app = FakeNode("application", name="chrome")
+        # GI exposes connection metadata via .app. Only get_application()
+        # returns the accessible object carrying the application's name.
+        frame.app = types.SimpleNamespace(bus_name=":1.42")
+        frame.get_application = lambda: FakeNode("application", name="Google Chrome")
         tree = helper.extract_tree(self.desktop_with_selected(frame), FakeAtspi,
                                    helper.parse_args([]))
         self.assertEqual(tree["node_count"], 7)
@@ -1213,7 +1216,7 @@ class LazyAccessibilityActivationTests(unittest.TestCase):
     def test_readiness_scan_miss_keeps_a_complete_document_tree_complete(self):
         doc = FakeNode("document web", children=[FakeNode("paragraph", text="question")])
         frame = LazyActivationNode("frame", states=("ACTIVE",), children=[doc])
-        frame.app = FakeNode("application", name="chrome")
+        frame.get_application = lambda: FakeNode("application", name="chrome")
         with mock.patch.object(helper, "document_readiness", return_value="none"), \
                 mock.patch.object(helper, "wait_for_renderer", return_value=False):
             tree = helper.extract_tree(self.desktop_with_selected(frame), FakeAtspi,
@@ -1224,7 +1227,7 @@ class LazyAccessibilityActivationTests(unittest.TestCase):
     def test_short_chromium_document_is_ready_without_a_settle(self):
         doc = FakeNode("document web", children=[FakeNode("paragraph", text="Hi")])
         frame = LazyActivationNode("frame", states=("ACTIVE",), children=[doc])
-        frame.app = FakeNode("application", name="chrome")
+        frame.get_application = lambda: FakeNode("application", name="chrome")
         tree = helper.extract_tree(self.desktop_with_selected(frame), FakeAtspi,
                                    helper.parse_args([]))
         self.assertIn("Hi", json.dumps(tree))
