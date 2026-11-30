@@ -98,6 +98,29 @@ impl Deduplicator {
         (signature, stable)
     }
 
+    /// Screen-sampling variant of [`Self::observe`], used by automatic capture.
+    ///
+    /// A hand-written string is read once, so short text keeps exact dedup.
+    /// A screen is read on a timer and usually carries self-updating chrome,
+    /// so every reading after the first must repeat before it is answered, and
+    /// the signature is always content-based: a countdown that lives on a short
+    /// line cannot make the same question look new on every tick.
+    pub fn observe_screen(&mut self, text: &str) -> (u64, bool) {
+        let normalized = normalize_text(text);
+        let lines: Vec<&str> = normalized.lines().collect();
+        let volatile = self.track(&lines);
+        let signature = content_signature(&lines, &volatile);
+        let stable = match self.last_signature {
+            // The first reading of a session has nothing to compare against;
+            // keep the previous long/short split so a cold, half-rendered page
+            // is not answered before it settles.
+            None => lines.len() < VOLATILE_MIN_LINES,
+            Some(previous) => previous == signature,
+        };
+        self.last_signature = Some(signature);
+        (signature, stable)
+    }
+
     /// Whether this signature has not been answered yet.
     pub fn is_new(&self, signature: u64) -> bool {
         !self.answered.contains(&signature)
@@ -274,6 +297,77 @@ mod tests {
         let mut d = Deduplicator::new(8);
         assert!(d.should_process("What is 2 + 2?"));
         assert!(!d.should_process("What is 2 + 2? "));
+        assert!(d.should_process("What is 3 + 3?"));
+    }
+
+    /// Compact quiz page: the readable lines are far fewer than the 40-line
+    /// threshold, which is exactly the shape of a native quiz or a small SPA.
+    fn compact_question(clock: &str, question: &str) -> String {
+        format!(
+            "frame\n  label {clock}\n  paragraph {question}\n  \
+             paragraph Which option below is the best answer for this task?\n  \
+             radio button First option\n  radio button Second option\n  \
+             push button Submit answer"
+        )
+    }
+
+    #[test]
+    fn a_short_question_with_a_countdown_is_answered_once() {
+        let mut d = Deduplicator::new(8);
+        let first = compact_question("Time remaining: 04:59", "Search a sorted array for a key.");
+        let second = compact_question("Time remaining: 04:58", "Search a sorted array for a key.");
+        let third = compact_question("Time remaining: 04:57", "Search a sorted array for a key.");
+        let (signature, stable) = d.observe_screen(&first);
+        assert!(stable, "a short reading can be answered immediately");
+        assert!(d.is_new(signature));
+        d.remember(signature);
+        for reading in [&second, &third] {
+            let (again, stable) = d.observe_screen(reading);
+            assert_eq!(signature, again, "a countdown is not new question content");
+            assert!(stable);
+            assert!(
+                !d.is_new(again),
+                "the same question must not be answered again while the clock ticks"
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_short_question_is_answered_once_after_settling() {
+        let mut d = Deduplicator::new(8);
+        let first = compact_question("Time remaining: 04:59", "Search a sorted array for a key.");
+        let (signature, _) = d.observe_screen(&first);
+        d.remember(signature);
+        let changed =
+            compact_question("Time remaining: 04:50", "Explain why a hash map is faster.");
+        let (next, stable) = d.observe_screen(&changed);
+        assert_ne!(signature, next, "a new question is new content");
+        assert!(
+            !stable,
+            "a changed reading must settle before it is answered"
+        );
+        assert!(d.is_new(next));
+        let (again, stable) = d.observe_screen(&changed);
+        assert_eq!(next, again);
+        assert!(stable);
+        assert!(d.is_new(again));
+    }
+
+    #[test]
+    fn a_cold_long_reading_still_settles_before_it_is_answered() {
+        let mut d = Deduplicator::new(8);
+        let (_, stable) = d.observe_screen(&tree_with("Hint one", "What is binary search?"));
+        assert!(
+            !stable,
+            "a long first reading must not be answered as it loads"
+        );
+    }
+
+    #[test]
+    fn observe_screen_does_not_change_hand_written_short_dedup() {
+        let mut d = Deduplicator::new(8);
+        assert!(d.should_process("What is 2 + 2?"));
+        assert!(!d.should_process("What is 2 + 2?"));
         assert!(d.should_process("What is 3 + 3?"));
     }
 }

@@ -11,6 +11,54 @@ pub const A11Y_SCHEMA: u32 = 1;
 /// Roles that carry no user-visible content on their own.
 const STRUCTURAL_ROLES: [&str; 5] = ["panel", "filler", "separator", "scroll pane", "unknown"];
 
+/// Roles whose text can carry a task, question, code sample or answer choice.
+/// Browser chrome and interactive controls are deliberately absent: a toolbar,
+/// tab strip, address bar, navigation link or button row must never look like
+/// a question on its own.
+const CONTENT_ROLES: [&str; 22] = [
+    "article",
+    "blockquote",
+    "canvas",
+    "caption",
+    "cell",
+    "code",
+    "definition",
+    "description",
+    "gridcell",
+    "heading",
+    "image",
+    "img",
+    "label",
+    "list item",
+    "listitem",
+    "math",
+    "paragraph",
+    "pre",
+    "static text",
+    "statictext",
+    "term",
+    "text",
+];
+
+/// Whether this node's own text can stand in for a question. A bare control
+/// label ("Google", "Search") is chrome; a label needs sentence-like text to
+/// count as content, while prose roles are trusted directly.
+fn role_text_is_content(role: &str, text: &str) -> bool {
+    let role = role.trim().to_ascii_lowercase();
+    let text = text.trim();
+    if text.is_empty() || !CONTENT_ROLES.contains(&role.as_str()) {
+        return false;
+    }
+    if role == "label" {
+        return text
+            .split_whitespace()
+            .filter(|word| word.chars().any(char::is_alphanumeric))
+            .count()
+            >= 3;
+    }
+    true
+}
+
 /// Upper bound on the dedup set so a hostile tree cannot grow memory without limit.
 const DEDUP_CAPACITY: usize = 512;
 
@@ -98,6 +146,10 @@ pub struct A11yReading {
     /// Role-free rendering for the practice panel. Equals `text` unless the
     /// rendered form carries accessibility role labels worth stripping.
     pub display: String,
+    /// Role-free text of nodes that can carry a question or task, with browser
+    /// chrome and interactive controls removed. Coverage decisions use this so
+    /// a toolbar, tab strip or button row alone never looks like a question.
+    pub content: String,
     /// Image/graphic nodes worth OCR, largest first, bounded by the budget.
     pub image_regions: Vec<ImageRegion>,
     /// The role of the focused node, when known.
@@ -367,6 +419,7 @@ impl A11yTree {
         A11yReading {
             text,
             display,
+            content: self.content_text(budget),
             image_regions: self.image_regions(budget),
             focused_role: self
                 .nodes
@@ -384,6 +437,37 @@ impl A11yTree {
     /// question text rather than the shape of the accessibility tree.
     fn render_display(&self, budget: TokenBudget) -> String {
         self.render_flat(budget).0
+    }
+
+    /// Role-free text from content-bearing nodes, in document order. This is
+    /// the coverage surface: chrome leaves (tabs, buttons, links, entries) and
+    /// bare control labels are excluded, so they cannot satisfy the check that
+    /// a reading actually contains a task or question.
+    pub fn content_text(&self, budget: TokenBudget) -> String {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut used_chars = 0usize;
+        let mut used_nodes = 0usize;
+        let mut out = Vec::new();
+        for node in &self.nodes {
+            if node.protected {
+                continue;
+            }
+            let label = label_of(node).trim();
+            if !role_text_is_content(&node.role, label) {
+                continue;
+            }
+            if used_nodes >= budget.max_nodes || !seen.insert(label.to_owned()) {
+                continue;
+            }
+            let line_chars = label.chars().count();
+            if used_chars + line_chars > budget.max_chars {
+                break;
+            }
+            used_chars += line_chars + 1;
+            used_nodes += 1;
+            out.push(label.to_owned());
+        }
+        out.join("\n")
     }
 
     /// Image/graphic nodes worth OCR, largest first, bounded by `max_nodes`.
@@ -996,5 +1080,66 @@ mod tests {
         let reading = tree.render_question(ReadMode::Text, TokenBudget::default());
         assert_eq!(reading.text, "Explain binary search.");
         assert!(reading.image_regions.is_empty());
+    }
+
+    #[test]
+    fn content_surface_ignores_browser_chrome_leaves() {
+        let tree = A11yTree::parse(
+            r#"{"schema":1,"source":"ax","nodes":[
+            {"id":1,"parent":null,"role":"frame"},
+            {"id":2,"parent":1,"role":"page tab list","text":"New Tab"},
+            {"id":3,"parent":1,"role":"toolbar","text":"Search Google or type a URL"},
+            {"id":4,"parent":3,"role":"entry","text":"Search Google or type a URL"},
+            {"id":5,"parent":1,"role":"push button","text":"Reload this page"},
+            {"id":6,"parent":1,"role":"link","text":"Most visited sites"},
+            {"id":7,"parent":1,"role":"generic","text":"Footer links: Privacy Terms Settings Help About"},
+            {"id":8,"parent":1,"role":"label","text":"Google"}
+        ]}"#,
+        )
+        .unwrap();
+        let reading = tree.render_question(ReadMode::Tree, TokenBudget::default());
+        assert_eq!(reading.content, "");
+        assert!(
+            !reading.display.is_empty(),
+            "the panel still shows what was on screen"
+        );
+    }
+
+    #[test]
+    fn content_surface_keeps_question_prose_and_ignores_a_lone_label() {
+        let tree = A11yTree::parse(
+            r#"{"schema":1,"source":"atspi","nodes":[
+            {"id":1,"parent":null,"role":"frame"},
+            {"id":2,"parent":1,"role":"label","text":"Sign in"},
+            {"id":3,"parent":1,"role":"paragraph","text":"Which algorithm searches a sorted array?"},
+            {"id":4,"parent":1,"role":"statictext","text":"Binary search"},
+            {"id":5,"parent":1,"role":"push button","text":"Submit"}
+        ]}"#,
+        )
+        .unwrap();
+        let reading = tree.render_question(ReadMode::Tree, TokenBudget::default());
+        assert!(
+            reading
+                .content
+                .contains("Which algorithm searches a sorted array?")
+        );
+        assert!(reading.content.contains("Binary search"));
+        assert!(!reading.content.contains("Submit"));
+        assert!(!reading.content.contains("Sign in"));
+    }
+
+    #[test]
+    fn content_surface_keeps_text_alternatives_for_images() {
+        let tree = A11yTree::parse(
+            r#"{"schema":1,"source":"ax","nodes":[
+            {"id":1,"parent":null,"role":"frame"},
+            {"id":2,"parent":1,"role":"img","image":true,"bounds":[0,0,720,160],
+             "name":"What is 6 x 7?"}
+        ]}"#,
+        )
+        .unwrap();
+        let reading = tree.render_question(ReadMode::Tree, TokenBudget::default());
+        assert_eq!(reading.content, "What is 6 x 7?");
+        assert_eq!(reading.image_regions.len(), 1);
     }
 }

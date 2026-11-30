@@ -405,7 +405,7 @@ fn plan_tree_reading(
         return ReadingPlan::TryRegionOcr;
     }
     plan_reading(
-        &AccessibilityOutcome::Text(reading.display.clone()),
+        &AccessibilityOutcome::Text(reading.content.clone()),
         allow_ocr,
         force_ocr,
     )
@@ -765,7 +765,7 @@ impl ScreenReader {
                             };
                             return Reading::Question(text, display, "ocr");
                         }
-                        Ok(_) | Err(_) if !needs_ocr(Some(&rendered.display)) => {
+                        Ok(_) | Err(_) if !needs_ocr(Some(&rendered.content)) => {
                             self.record("ocr_result", "ocr", Some("empty_fallback"), &[]);
                             // A decorative image or unavailable region engine
                             // must not discard useful accessible question text.
@@ -802,7 +802,7 @@ impl ScreenReader {
                         }
                     }
                 }
-                AccessibilityOutcome::Text(rendered.display)
+                AccessibilityOutcome::Text(rendered.content)
             }
             Err(AccessibilityError::OwnWindow) => AccessibilityOutcome::OwnWindow,
             Err(AccessibilityError::Empty) => AccessibilityOutcome::Empty,
@@ -1024,7 +1024,7 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
                         // ever completed. Observe every tick so the volatile
                         // lines are learned even while a call is pending, and
                         // answer only once the screen has settled and is new.
-                        let (signature, stable) = dedup.observe(&text);
+                        let (signature, stable) = dedup.observe_screen(&text);
                         if pending.is_none() && stable && dedup.is_new(signature) {
                             dedup.remember(signature);
                             request_number += 1;
@@ -1360,6 +1360,52 @@ mod tests {
             plan_tree_reading(&rendered, &options, false, false),
             ReadingPlan::UseAccessible
         );
+    }
+
+    #[test]
+    fn browser_chrome_alone_is_not_reported_as_a_question() {
+        let options = A11yOptions {
+            mode: ReadMode::Tree,
+            budget: TokenBudget::default(),
+            region_ocr: false,
+            ocr_config: OcrConfig::default(),
+        };
+        let mut reader = ScreenReader::start(false, false, false, false, options, 4).unwrap();
+        let chrome = A11yTree::parse(
+            r#"{"schema":1,"source":"atspi","app":"Chrome","pid":7,"nodes":[
+            {"id":1,"parent":null,"role":"frame"},
+            {"id":2,"parent":1,"role":"page tab list","text":"New Tab"},
+            {"id":3,"parent":1,"role":"toolbar","text":"Search Google or type a URL"},
+            {"id":4,"parent":3,"role":"entry","text":"Search Google or type a URL"},
+            {"id":5,"parent":1,"role":"push button","text":"Reload this page"},
+            {"id":6,"parent":1,"role":"generic","text":"Most visited sites"},
+            {"id":7,"parent":1,"role":"link","text":"YouTube"},
+            {"id":8,"parent":1,"role":"label","text":"Google"}
+        ]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            reader.read_tree_result(Ok(chrome)),
+            Reading::Insufficient
+        ));
+        assert!(reader.last_tree().is_none());
+
+        let page = A11yTree::parse(
+            r#"{"schema":1,"source":"atspi","app":"Chrome","pid":7,"nodes":[
+            {"id":1,"parent":null,"role":"frame"},
+            {"id":2,"parent":1,"role":"page tab list","text":"New Tab"},
+            {"id":3,"parent":1,"role":"paragraph",
+             "text":"Which algorithm searches a sorted array in logarithmic time?"},
+            {"id":4,"parent":1,"role":"radio button","text":"Binary search"},
+            {"id":5,"parent":1,"role":"radio button","text":"Linear search"}
+        ]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            reader.read_tree_result(Ok(page)),
+            Reading::Question(..)
+        ));
+        assert!(reader.last_tree().is_some());
     }
 
     #[test]
