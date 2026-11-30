@@ -46,6 +46,7 @@ from provider_settings import (  # noqa: E402  (path set just above)
     load_provider_profiles,
     save_provider_profile,
 )
+from diagnostics import DiagnosticJournal  # noqa: E402
 
 
 def capture_status(proc, stopping=False):
@@ -242,6 +243,7 @@ def create_window():
             self.speaker_role = "interviewer"
             self._starting = False
             self.live_state = LiveState()
+            self.diagnostics = DiagnosticJournal(session_id="ui")
             self.share_timeout = None
             self.share_polls = 0
             self.capture_exclusion = capture_exclusion
@@ -1180,11 +1182,22 @@ def create_window():
                 return False
             if not self.live_state.apply(event):
                 return False
-            if event.get("type") == "session_started":
+            session_id = event.get("session_id")
+            if isinstance(session_id, str):
+                self.diagnostics.set_session(session_id)
+            kind = event.get("type")
+            if kind in ("session_started", "session_paused", "session_resumed", "session_stopped"):
+                self.diagnostics.record(
+                    kind, source=event.get("source", ""), request_id=event.get("request_id", ""))
+            elif kind == "error":
+                self.diagnostics.record_error(
+                    event.get("message", ""), source=event.get("source", "system"),
+                    request_id=event.get("request_id", ""))
+            if kind == "session_started":
                 self.pause_supported = self.proc is not None and self.proc.stdin is not None
-            elif event.get("type") == "session_stopped":
+            elif kind == "session_stopped":
                 self.pause_supported = False
-            if event.get("type") in ("session_started", "session_paused", "session_resumed", "session_stopped", "error"):
+            if kind in ("session_started", "session_paused", "session_resumed", "session_stopped", "error"):
                 self._pause_pending = False
             self.floating.render_state(self.active_provider)
             self.refresh_session()
@@ -1226,6 +1239,7 @@ def create_window():
             except OSError as exc:
                 self.pause_supported = False
                 self._set_pause_controls(sensitive=False)
+                self.diagnostics.record_error(f"CLI launch failed: {exc}", source="ui")
                 self.write(f"CLI launch failed: {exc}\n")
                 self.set_status("Launch failed")
                 return False
@@ -1277,6 +1291,8 @@ def create_window():
                             try:
                                 event = json.loads(line)
                             except (ValueError, TypeError):
+                                self.diagnostics.record(
+                                    "ui_invalid_event", source="ui", reason="invalid_json")
                                 if not deliver(self.write, "Invalid live event received.\n"):
                                     break
                                 continue
@@ -1288,6 +1304,7 @@ def create_window():
                     returncode = proc.wait()
                 except Exception as exc:
                     returncode = -1
+                    self.diagnostics.record_error(f"Output reader error: {exc}", source="ui")
                     deliver(self.write, f"Output reader error: {exc}\n")
                     terminate_tree(proc)
                     try:
@@ -1326,6 +1343,9 @@ def create_window():
                     if self._exiting:
                         return False
                     self.set_status()
+                    self.diagnostics.record(
+                        "ui_process_exit", source="ui",
+                        status=returncode if isinstance(returncode, int) else None)
                     self.write(f"\nCommand exited with status {returncode}.\n")
                     if arguments[0] == "provider-test":
                         message = ("Mock test complete; no AI inference was requested." if self.selected_provider() == "mock"

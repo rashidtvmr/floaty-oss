@@ -148,5 +148,7 @@ The next changes need their own implementation and runtime evidence:
 ## Privacy
 - No background persistence or login-item auto-start.
 - No disguised process names.
-- Redact user secrets if adding structured diagnostics.
+- Structured diagnostics are local, bounded and metadata-only; they exclude
+  captured text, prompts, answers, URLs, credentials and media. See
+  [DIAGNOSTICS.md](DIAGNOSTICS.md).
 - Mac AX and Linux AT-SPI exclude recognized secure controls and avoid reading the app's own window. Further privacy review and an application allowlist are required before general use.

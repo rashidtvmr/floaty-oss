@@ -1,6 +1,9 @@
 //! Versioned JSONL events consumed by the live practice UI.
-//! This module does not write question text to stderr or persist media.
+//! This module does not write question text to stderr or persist media. A
+//! metadata-only diagnostic journal shares the same session ID; see
+//! [`socket_stream_core::diagnostics`].
 use serde_json::{Value, json};
+use socket_stream_core::diagnostics::{DiagnosticLog, classify_error, utc_timestamp};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -8,35 +11,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MAX_EVENT_BYTES: usize = 128 * 1024;
 const MAX_REPLAY_BYTES: u64 = 2 * 1024 * 1024;
 
-fn utc_timestamp() -> String {
-    // Gregorian calendar conversion; no external process or clock libraries.
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let day = (seconds / 86_400) as i64;
-    let z = day + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let date = doy - (153 * mp + 2) / 5 + 1;
-    let month = mp + if mp < 10 { 3 } else { -9 };
-    year += i64::from(month <= 2);
-    let time = seconds % 86_400;
-    format!(
-        "{year:04}-{month:02}-{date:02}T{:02}:{:02}:{:02}Z",
-        time / 3_600,
-        (time % 3_600) / 60,
-        time % 60
-    )
-}
-
 pub struct Emitter {
     pub session_id: String,
     sequence: u64,
+    diagnostics: Option<DiagnosticLog>,
 }
 
 impl Emitter {
@@ -44,9 +22,31 @@ impl Emitter {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
+        let session_id = format!("practice-{}", now.as_nanos());
+        let diagnostics = DiagnosticLog::for_session(&session_id);
         Self {
-            session_id: format!("practice-{}", now.as_nanos()),
+            session_id,
             sequence: 0,
+            diagnostics,
+        }
+    }
+
+    /// Share the journal with the screen reader so capture/OCR decisions use
+    /// the same session ID as the live event stream.
+    pub fn diagnostics(&self) -> Option<DiagnosticLog> {
+        self.diagnostics.clone()
+    }
+
+    fn log_event(
+        &self,
+        event: &str,
+        source: &str,
+        request: Option<&str>,
+        status: Option<u16>,
+        reason: Option<&str>,
+    ) {
+        if let Some(log) = &self.diagnostics {
+            log.record_event(event, source, request, status, reason);
         }
     }
 
@@ -69,7 +69,20 @@ impl Emitter {
             // UI event channel is bounded; never persist raw capture.
             event[if kind == "error" { "message" } else { "text" }] = json!(bounded_text(text));
         }
-        self.write(&event)
+        self.write(&event)?;
+        match kind {
+            "error" => {
+                let (reason, status) = classify_error(content.unwrap_or_default(), source);
+                self.log_event(kind, source, request, status, Some(reason));
+            }
+            "session_started" | "session_paused" | "session_resumed" | "session_stopped"
+            | "question_detected" | "answer_started" | "answer_completed" | "answer_cancelled"
+            | "token_usage" | "speech_status" => {
+                self.log_event(kind, source, request, None, None);
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// A detected question carries two renderings of the same read: `text`, the
@@ -92,7 +105,9 @@ impl Emitter {
             text,
             display,
         );
-        self.write(&event)
+        self.write(&event)?;
+        self.log_event("question_detected", source, Some(request), None, None);
+        Ok(())
     }
 
     /// The provider request shown in the practice panel's API area. `prompt` is
@@ -107,7 +122,9 @@ impl Emitter {
     ) -> Result<(), String> {
         self.sequence += 1;
         let event = api_request_event(&self.session_id, self.sequence, request, url, model, prompt);
-        self.write(&event)
+        self.write(&event)?;
+        self.log_event("api_request", "provider", Some(request), None, None);
+        Ok(())
     }
 
     /// The provider response summary. `status` is absent for local providers
@@ -120,7 +137,9 @@ impl Emitter {
     ) -> Result<(), String> {
         self.sequence += 1;
         let event = api_response_event(&self.session_id, self.sequence, request, status, text);
-        self.write(&event)
+        self.write(&event)?;
+        self.log_event("api_response", "provider", Some(request), status, None);
+        Ok(())
     }
 
     /// A screen reading outcome for the practice panel: what was read and from
@@ -134,7 +153,10 @@ impl Emitter {
     ) -> Result<(), String> {
         self.sequence += 1;
         let event = screen_read_event(&self.session_id, self.sequence, source, status, text);
-        self.write(&event)
+        self.write(&event)?;
+        let normalized = if status == "ok" { "ok" } else { "unavailable" };
+        self.log_event("screen_read", source, None, None, Some(normalized));
+        Ok(())
     }
 
     fn write(&self, event: &Value) -> Result<(), String> {
@@ -293,6 +315,59 @@ mod tests {
     #[test]
     fn versioned_emitter_produces_unique_session_id() {
         assert!(Emitter::new().session_id.starts_with("practice-"));
+    }
+
+    #[test]
+    fn emitter_diagnostics_keep_metadata_only() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut emitter = Emitter::new();
+        emitter.diagnostics = DiagnosticLog::for_session_in(&emitter.session_id, directory.path());
+        emitter
+            .send("session_started", "system", None, None)
+            .expect("session");
+        emitter
+            .send_question(
+                "ocr",
+                "q1",
+                "private captured question",
+                "private captured question",
+            )
+            .expect("question");
+        emitter
+            .send_api_request(
+                "q1",
+                "https://private.example/v1/chat/completions",
+                "private-model",
+                "private prompt",
+            )
+            .expect("request");
+        emitter
+            .send_api_response("q1", Some(503), "private response body")
+            .expect("response");
+        emitter
+            .send(
+                "error",
+                "provider",
+                Some("q1"),
+                Some("provider temporarily unavailable (HTTP 503)"),
+            )
+            .expect("error");
+        let line = std::fs::read_to_string(directory.path().join("engine-diagnostics.jsonl"))
+            .expect("read diagnostics");
+        assert!(line.contains("\"event\":\"session_started\""));
+        assert!(line.contains("\"event\":\"question_detected\""));
+        assert!(line.contains("\"event\":\"api_response\""));
+        assert!(line.contains("\"status\":503"));
+        assert!(line.contains("\"reason\":\"provider_unavailable\""));
+        for forbidden in [
+            "private captured question",
+            "private.example",
+            "private-model",
+            "private prompt",
+            "private response body",
+        ] {
+            assert!(!line.contains(forbidden), "diagnostics leaked {forbidden}");
+        }
     }
 
     #[test]

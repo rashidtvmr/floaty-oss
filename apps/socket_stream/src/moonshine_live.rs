@@ -14,6 +14,7 @@ use socket_stream_core::ai::{
     ApiEvent, MAX_IMAGE_BYTES, Provider, TokenUsage, stream_answer_with_meta_vision,
 };
 use socket_stream_core::context::Deduplicator;
+use socket_stream_core::diagnostics::DiagnosticLog;
 use std::collections::VecDeque;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
@@ -543,6 +544,7 @@ fn deliver_read(
 /// Dropping the returned signal sender stops the thread.
 fn start_screen_reader(
     args: &[String],
+    diagnostics: Option<DiagnosticLog>,
 ) -> (
     tokio::sync::mpsc::UnboundedReceiver<ScreenUpdate>,
     std::sync::mpsc::Sender<ReaderSignal>,
@@ -585,6 +587,7 @@ fn start_screen_reader(
                 return;
             }
         };
+        reader.set_diagnostics(diagnostics);
         // One immediate read so context exists before the first interval.
         deliver_read(&mut reader, &updates_tx, false);
         loop {
@@ -676,7 +679,7 @@ async fn run_session(
     let mut control = controls();
     let (tx, mut events) = mpsc::channel(32);
     let (mut screen_updates, reader_signals) = if read_screen {
-        start_screen_reader(args)
+        start_screen_reader(args, emitter.diagnostics())
     } else {
         let (updates_tx, updates_rx) = tokio::sync::mpsc::unbounded_channel::<ScreenUpdate>();
         let (signals_tx, signals_rx) = std::sync::mpsc::channel::<ReaderSignal>();

@@ -30,6 +30,7 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 from live_state import LiveState  # noqa: E402  (path set above)
+from diagnostics import DiagnosticJournal  # noqa: E402  (path set above)
 from answer_format import answer_parts, conversation_turn_runs  # noqa: E402
 from ui_theme import install_theme, style  # noqa: E402
 from capture_rules import PANEL_APP_ID, PANEL_WM_CLASS  # noqa: E402  (path set above)
@@ -51,6 +52,7 @@ ANSWER_LIMIT = 64_000
 DEFAULT_PANEL_OPACITY = 0.90
 PANEL_SIZE = (720, 620)
 COMPACT_PANEL_SIZE = (560, 456)
+JOURNAL = DiagnosticJournal(session_id="overlay")
 
 
 def parse_opacity(value):
@@ -2012,10 +2014,11 @@ def _stream_lines(stream, deliver):
             try:
                 event = json.loads(line)
             except (ValueError, TypeError):
+                JOURNAL.record("overlay_invalid_event", source="ui", reason="invalid_json")
                 continue
             deliver(event)
-    except Exception:  # noqa: BLE001 - reader thread must not crash the UI
-        pass
+    except Exception as exc:  # noqa: BLE001 - reader thread must not crash the UI
+        JOURNAL.record_error(f"Overlay reader error: {exc}", source="ui")
 
 
 def main(argv=None):
@@ -2050,6 +2053,14 @@ def main(argv=None):
     )
 
     def deliver(event):
+        if isinstance(event, dict):
+            session_id = event.get("session_id")
+            if isinstance(session_id, str):
+                JOURNAL.set_session(session_id)
+            if event.get("type") == "error":
+                JOURNAL.record_error(
+                    event.get("message", ""), source=event.get("source", "system"),
+                    request_id=event.get("request_id", ""))
         overlay.feed_event(event)
         return False
 
@@ -2079,6 +2090,7 @@ def main(argv=None):
                 start_new_session=True,
             )
         except OSError as exc:
+            JOURNAL.record_error(f"Could not start observation: {exc}", source="ui")
             print(f"Could not start observation: {exc}", file=sys.stderr)
             return 2
         overlay.attach_child(child)

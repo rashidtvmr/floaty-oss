@@ -1,12 +1,14 @@
 //! User-authorized, accessibility-first observation with JSONL UI events.
 //! OCR is never invoked without an explicit OCR flag or config opt-in.
 use crate::live_events::Emitter;
+use serde_json::json;
 use socket_stream_core::a11y::{A11yReading, A11yTree, ReadMode, TokenBudget};
 use socket_stream_core::accessibility::{AccessibilityError, needs_ocr, read_foreground_tree};
 use socket_stream_core::ai::{AiError, ApiEvent, Provider, list_models, stream_answer_with_meta};
 use socket_stream_core::capture::{PortalFrameSource, capture_to, requires_linux_portal};
 use socket_stream_core::config::{Config, OcrConfig};
 use socket_stream_core::context::Deduplicator;
+use socket_stream_core::diagnostics::DiagnosticLog;
 use socket_stream_core::ocr::{extract_regions_text, extract_text};
 use socket_stream_core::session::PracticeSession;
 use std::path::{Path, PathBuf};
@@ -325,7 +327,7 @@ enum AccessibilityOutcome {
 }
 
 /// What the accessibility-first policy wants to do next. Pure and testable.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum ReadingPlan {
     UseAccessible,
     TryRegionOcr,
@@ -333,6 +335,26 @@ enum ReadingPlan {
     ReportAccessibility,
     Insufficient,
     Nothing,
+}
+
+fn outcome_code(outcome: &AccessibilityOutcome) -> &'static str {
+    match outcome {
+        AccessibilityOutcome::Text(_) => "text",
+        AccessibilityOutcome::Empty => "empty",
+        AccessibilityOutcome::Backend(_) => "backend",
+        AccessibilityOutcome::OwnWindow => "own_window",
+    }
+}
+
+fn plan_code(plan: ReadingPlan) -> &'static str {
+    match plan {
+        ReadingPlan::UseAccessible => "use_accessible",
+        ReadingPlan::TryRegionOcr => "try_region_ocr",
+        ReadingPlan::TryOcr => "try_ocr",
+        ReadingPlan::ReportAccessibility => "report_accessibility",
+        ReadingPlan::Insufficient => "insufficient",
+        ReadingPlan::Nothing => "nothing",
+    }
 }
 
 /// Accessibility first; local OCR only when the user explicitly allowed it.
@@ -449,6 +471,8 @@ pub(crate) struct ScreenReader {
     frame_toggle: bool,
     last_frame: Option<PathBuf>,
     fixed_window: bool,
+    diagnostics: Option<DiagnosticLog>,
+    last_decision: Option<(ReadingPlan, &'static str)>,
 }
 
 impl ScreenReader {
@@ -492,7 +516,84 @@ impl ScreenReader {
             frame_toggle: false,
             last_frame: None,
             fixed_window,
+            diagnostics: None,
+            last_decision: None,
         })
+    }
+
+    /// Attach the session journal and record the effective capture policy.
+    /// Called immediately after start so no decision is missing a session ID.
+    pub(crate) fn set_diagnostics(&mut self, diagnostics: Option<DiagnosticLog>) {
+        self.diagnostics = diagnostics;
+        self.record(
+            "capture_session_started",
+            "capture",
+            None,
+            &[
+                ("allow_ocr", json!(self.allow_ocr)),
+                ("force_ocr", json!(self.force_ocr)),
+                ("fixed_window", json!(self.fixed_window)),
+                ("portal", json!(self.portal_required)),
+                ("keep_frames", json!(self.keep_frames)),
+                ("region_ocr", json!(self.options.region_ocr)),
+                (
+                    "a11y_mode",
+                    json!(format!("{:?}", self.options.mode).to_ascii_lowercase()),
+                ),
+            ],
+        );
+    }
+
+    fn record(
+        &self,
+        event: &str,
+        source: &str,
+        reason: Option<&str>,
+        fields: &[(&str, serde_json::Value)],
+    ) {
+        let Some(log) = &self.diagnostics else {
+            return;
+        };
+        let mut all = vec![("source", json!(source))];
+        if let Some(reason) = reason {
+            all.push(("reason", json!(reason)));
+        }
+        all.extend_from_slice(fields);
+        let _ = log.record(event, &all);
+    }
+
+    fn capture_error(&self, message: &'static str) -> &'static str {
+        let reason = match message {
+            "Selected-window mode does not permit screenshots" => "fixed_window",
+            "Could not start approved ScreenCast source" => "portal_start",
+            "ScreenCast unavailable" => "portal_unavailable",
+            "ScreenCast permission revoked or session closed" => "portal_closed",
+            "No approved ScreenCast frame" => "portal_frame_timeout",
+            "Local screenshot capture unavailable" => "screenshot_unavailable",
+            _ => "capture_error",
+        };
+        self.record("capture_error", "capture", Some(reason), &[]);
+        message
+    }
+
+    fn record_decision(&mut self, plan: ReadingPlan, outcome: &'static str) {
+        if self.last_decision == Some((plan, outcome)) {
+            return;
+        }
+        self.last_decision = Some((plan, outcome));
+        self.record(
+            "capture_decision",
+            "accessibility",
+            Some(plan_code(plan)),
+            &[
+                ("plan", json!(plan_code(plan))),
+                ("outcome", json!(outcome)),
+                ("allow_ocr", json!(self.allow_ocr)),
+                ("force_ocr", json!(self.force_ocr)),
+                ("fixed_window", json!(self.fixed_window)),
+                ("region_ocr", json!(self.options.region_ocr)),
+            ],
+        );
     }
 
     /// The most recent retained screenshot, if any. Only meaningful when the
@@ -518,7 +619,7 @@ impl ScreenReader {
 
     fn capture_frame(&mut self) -> Result<PathBuf, &'static str> {
         if self.fixed_window {
-            return Err("Selected-window mode does not permit screenshots");
+            return Err(self.capture_error("Selected-window mode does not permit screenshots"));
         }
         let path = if self.keep_frames && !self.portal_required {
             // Alternate between two files so a vision read never races the
@@ -534,29 +635,54 @@ impl ScreenReader {
         };
         let captured = if self.portal_required {
             if self.portal.is_none() {
-                self.portal = Some(
-                    PortalFrameSource::start(&self.session, path, self.interval)
-                        .map_err(|_| "Could not start approved ScreenCast source")?,
-                );
-            }
-            let stream = self.portal.as_mut().ok_or("ScreenCast unavailable")?;
-            if stream.finished().unwrap_or(true) {
-                return Err("ScreenCast permission revoked or session closed");
-            }
-            let mut found = None;
-            for _ in 0..40 {
-                if stream.path().exists() {
-                    found = Some(stream.path().to_path_buf());
-                    break;
+                match PortalFrameSource::start(&self.session, path, self.interval) {
+                    Ok(source) => self.portal = Some(source),
+                    Err(_) => {
+                        return Err(
+                            self.capture_error("Could not start approved ScreenCast source")
+                        );
+                    }
                 }
-                if stream.finished().unwrap_or(true) {
-                    return Err("ScreenCast permission revoked or session closed");
-                }
-                std::thread::sleep(Duration::from_millis(250));
             }
-            found.ok_or("No approved ScreenCast frame")?
+            enum PortalRead {
+                Frame(PathBuf),
+                Failed(&'static str),
+            }
+            let read = match self.portal.as_mut() {
+                None => PortalRead::Failed("ScreenCast unavailable"),
+                Some(stream) => {
+                    if stream.finished().unwrap_or(true) {
+                        PortalRead::Failed("ScreenCast permission revoked or session closed")
+                    } else {
+                        let mut found = None;
+                        let mut failure = None;
+                        for _ in 0..40 {
+                            if stream.path().exists() {
+                                found = Some(stream.path().to_path_buf());
+                                break;
+                            }
+                            if stream.finished().unwrap_or(true) {
+                                failure = Some("ScreenCast permission revoked or session closed");
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(250));
+                        }
+                        match (found, failure) {
+                            (Some(path), _) => PortalRead::Frame(path),
+                            (None, Some(reason)) => PortalRead::Failed(reason),
+                            (None, None) => PortalRead::Failed("No approved ScreenCast frame"),
+                        }
+                    }
+                }
+            };
+            match read {
+                PortalRead::Frame(path) => path,
+                PortalRead::Failed(reason) => return Err(self.capture_error(reason)),
+            }
         } else {
-            capture_to(&self.session, &path).map_err(|_| "Local screenshot capture unavailable")?;
+            if capture_to(&self.session, &path).is_err() {
+                return Err(self.capture_error("Local screenshot capture unavailable"));
+            }
             path
         };
         self.last_frame = Some(captured.clone());
@@ -564,13 +690,20 @@ impl ScreenReader {
     }
 
     fn ocr_captured_frame(&self, screenshot: &Path, remove_after: bool) -> Reading {
+        self.record("ocr_attempt", "ocr", Some("frame"), &[]);
         let text = extract_text(screenshot);
         if remove_after {
             let _ = std::fs::remove_file(screenshot);
         }
         match text {
-            Ok(text) => Reading::Question(text.clone(), text, "ocr"),
-            Err(_) => Reading::OcrFailed("Local OCR failed"),
+            Ok(text) => {
+                self.record("ocr_result", "ocr", Some("ok"), &[]);
+                Reading::Question(text.clone(), text, "ocr")
+            }
+            Err(_) => {
+                self.record("ocr_result", "ocr", Some("failed"), &[]);
+                Reading::OcrFailed("Local OCR failed")
+            }
         }
     }
 
@@ -595,11 +728,13 @@ impl ScreenReader {
                 let rendered = tree.render_question(self.options.mode, self.options.budget);
                 let plan =
                     plan_tree_reading(&rendered, &self.options, self.allow_ocr, self.force_ocr);
+                self.record_decision(plan, "text");
                 if plan == ReadingPlan::UseAccessible {
                     return Reading::Question(rendered.text, rendered.display, "accessibility");
                 }
 
                 if plan == ReadingPlan::TryRegionOcr {
+                    self.record("ocr_attempt", "ocr", Some("region"), &[]);
                     let screenshot = match self.capture_frame() {
                         Ok(path) => path,
                         Err(message) => return Reading::OcrFailed(message),
@@ -614,6 +749,7 @@ impl ScreenReader {
                     );
                     match region_result {
                         Ok(ocr_text) if !ocr_text.trim().is_empty() => {
+                            self.record("ocr_result", "ocr", Some("ok"), &[]);
                             if remove_after {
                                 let _ = std::fs::remove_file(&screenshot);
                             }
@@ -630,6 +766,7 @@ impl ScreenReader {
                             return Reading::Question(text, display, "ocr");
                         }
                         Ok(_) | Err(_) if !needs_ocr(Some(&rendered.display)) => {
+                            self.record("ocr_result", "ocr", Some("empty_fallback"), &[]);
                             // A decorative image or unavailable region engine
                             // must not discard useful accessible question text.
                             if remove_after {
@@ -642,18 +779,22 @@ impl ScreenReader {
                             );
                         }
                         Ok(_) if self.allow_ocr => {
+                            self.record("ocr_result", "ocr", Some("empty"), &[]);
                             return self.ocr_captured_frame(&screenshot, remove_after);
                         }
                         Ok(_) => {
+                            self.record("ocr_result", "ocr", Some("empty"), &[]);
                             if remove_after {
                                 let _ = std::fs::remove_file(&screenshot);
                             }
                             return Reading::Insufficient;
                         }
                         Err(_) if self.allow_ocr => {
+                            self.record("ocr_result", "ocr", Some("region_failed"), &[]);
                             return self.ocr_captured_frame(&screenshot, remove_after);
                         }
                         Err(_) => {
+                            self.record("ocr_result", "ocr", Some("failed"), &[]);
                             if remove_after {
                                 let _ = std::fs::remove_file(&screenshot);
                             }
@@ -667,7 +808,9 @@ impl ScreenReader {
             Err(AccessibilityError::Empty) => AccessibilityOutcome::Empty,
             Err(AccessibilityError::Backend(reason)) => AccessibilityOutcome::Backend(reason),
         };
-        match plan_reading(&outcome, self.allow_ocr, self.force_ocr) {
+        let plan = plan_reading(&outcome, self.allow_ocr, self.force_ocr);
+        self.record_decision(plan, outcome_code(&outcome));
+        match plan {
             ReadingPlan::Nothing => Reading::Nothing,
             ReadingPlan::Insufficient => Reading::Insufficient,
             ReadingPlan::ReportAccessibility => {
@@ -684,6 +827,7 @@ impl ScreenReader {
                 _ => Reading::Nothing,
             },
             ReadingPlan::TryOcr | ReadingPlan::TryRegionOcr => {
+                self.record("ocr_attempt", "ocr", Some("frame"), &[]);
                 let screenshot = match self.capture_frame() {
                     Ok(path) => path,
                     Err(message) => return Reading::OcrFailed(message),
@@ -717,6 +861,7 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
         options,
         interval,
     )?;
+    reader.set_diagnostics(events.diagnostics());
     if let Err(error) = events.send("session_started", "system", None, None) {
         reader.stop();
         return Err(error);
@@ -1078,6 +1223,33 @@ mod tests {
             "payload trims away, leaving bare 'question'"
         );
         assert_eq!(control_command("questions about things"), None);
+    }
+
+    #[test]
+    fn capture_decision_diagnostics_are_metadata_only_and_deduplicated() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let options = A11yOptions {
+            mode: ReadMode::Auto,
+            budget: TokenBudget::default(),
+            region_ocr: false,
+            ocr_config: OcrConfig::default(),
+        };
+        let mut reader =
+            ScreenReader::start(false, false, false, false, options, 4).expect("reader");
+        reader.set_diagnostics(DiagnosticLog::for_session_in(
+            "practice-diagnostics",
+            directory.path(),
+        ));
+        reader.record_decision(ReadingPlan::UseAccessible, "text");
+        reader.record_decision(ReadingPlan::UseAccessible, "text");
+        reader.record_decision(ReadingPlan::TryOcr, "empty");
+        let lines = std::fs::read_to_string(directory.path().join("engine-diagnostics.jsonl"))
+            .expect("read diagnostics");
+        assert_eq!(lines.lines().count(), 3, "start + two changed decisions");
+        assert!(lines.contains("\"event\":\"capture_session_started\""));
+        assert!(lines.contains("\"plan\":\"use_accessible\""));
+        assert!(lines.contains("\"plan\":\"try_ocr\""));
+        assert!(!lines.contains("question"));
     }
 
     #[test]
