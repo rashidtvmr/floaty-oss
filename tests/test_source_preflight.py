@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps/socket_stream_desktop/ui"))
-from source_preflight import check_sources, _probe
+from source_preflight import check_sources, x11_capture_backend, _probe
 
 
 class SourcePreflightTests(unittest.TestCase):
@@ -51,7 +51,8 @@ class SourcePreflightTests(unittest.TestCase):
 
     def test_unselected_audio_dependencies_do_not_block_screen(self):
         errors, _ = check_sources(False, True, "microphone", "default", self.root,
-                                  run=self.probe, which=lambda _: None)
+                                  run=self.probe, which=lambda _: None,
+                                  env={"WAYLAND_DISPLAY": "wayland-0"})
         self.assertEqual(errors, [])
         self.assertEqual(len(self.calls), 1)
         self.assertNotIn("getDesktop", " ".join(self.calls[0]))
@@ -111,13 +112,44 @@ class SourcePreflightTests(unittest.TestCase):
     def test_screen_checks_use_the_same_distro_python_as_the_capture_helper(self):
         with mock.patch("source_preflight.Path.is_file", return_value=True):
             errors, _ = check_sources(False, True, "microphone", "default", self.root,
-                                      run=self.probe, which=lambda _: None)
+                                      run=self.probe, which=lambda _: None,
+                                      env={"WAYLAND_DISPLAY": "wayland-0"})
         self.assertEqual(errors, [])
         self.assertEqual(self.calls[0][0], "/usr/bin/python3")
         with mock.patch("source_preflight.Path.is_file", return_value=False):
             check_sources(False, True, "microphone", "default", self.root,
-                          run=self.probe, which=lambda _: None)
+                          run=self.probe, which=lambda _: None,
+                          env={"WAYLAND_DISPLAY": "wayland-0"})
         self.assertEqual(self.calls[-1][0], sys.executable)
+
+    def test_x11_capture_backend_mirrors_import_then_ffmpeg(self):
+        both = lambda name: "/fixture" if name in ("import", "ffmpeg") else None
+        self.assertEqual(x11_capture_backend({"DISPLAY": ":1"}, both), "import")
+        only_ffmpeg = lambda name: "/fixture" if name == "ffmpeg" else None
+        self.assertEqual(x11_capture_backend({"DISPLAY": ":1"}, only_ffmpeg), "ffmpeg")
+        self.assertEqual(x11_capture_backend({"DISPLAY": ":1"}, lambda _: None), "unavailable")
+        self.assertIsNone(x11_capture_backend(
+            {"DISPLAY": ":1", "WAYLAND_DISPLAY": "wayland-0"}, both))
+        self.assertIsNone(x11_capture_backend({}, both))
+
+    def test_x11_ffmpeg_fallback_is_a_note_not_a_blocker(self):
+        which = lambda name: "/fixture" if name == "ffmpeg" else None
+        errors, notes = check_sources(False, True, "microphone", "default", self.root,
+                                      run=self.probe, which=which, env={"DISPLAY": ":1"})
+        self.assertEqual(errors, [])
+        self.assertTrue(any("ffmpeg x11grab" in note for note in notes))
+
+    def test_x11_import_backend_adds_no_fallback_note(self):
+        errors, notes = check_sources(False, True, "microphone", "default", self.root,
+                                      run=self.probe, which=lambda _: "/fixture",
+                                      env={"DISPLAY": ":1"})
+        self.assertEqual(errors, [])
+        self.assertFalse(any("ffmpeg x11grab" in note for note in notes))
+
+    def test_x11_without_import_or_ffmpeg_blocks_with_both_options(self):
+        errors, _ = check_sources(False, True, "microphone", "default", self.root,
+                                  run=self.probe, which=lambda _: None, env={"DISPLAY": ":1"})
+        self.assertTrue(any("X11 screen capture" in error for error in errors))
 
     def test_disabled_toolkit_status_explains_fix_without_changing_settings(self):
         def disabled(args, **kwargs):
