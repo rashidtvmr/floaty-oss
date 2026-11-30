@@ -12,18 +12,27 @@ pub const A11Y_SCHEMA: u32 = 1;
 const STRUCTURAL_ROLES: [&str; 5] = ["panel", "filler", "separator", "scroll pane", "unknown"];
 
 /// Roles whose text can carry a task, question, code sample or answer choice.
-/// Browser chrome and interactive controls are deliberately absent: a toolbar,
-/// tab strip, address bar, navigation link or button row must never look like
-/// a question on its own.
-const CONTENT_ROLES: [&str; 22] = [
+/// Names are the values both helpers actually emit: the Linux helper reports
+/// `Atspi.role_get_name` strings ("static", "table cell", "block quote"),
+/// while the macOS helper strips the "AX" prefix of `kAXRoleAttribute` and
+/// lowercases it ("statictext", "cell", "blockquote"). Browser chrome and
+/// interactive controls are deliberately absent: a toolbar, tab strip, address
+/// bar, navigation link or button row must never look like a question.
+const CONTENT_ROLES: [&str; 35] = [
     "article",
+    "block quote",
     "blockquote",
     "canvas",
     "caption",
     "cell",
     "code",
+    "column header",
+    "comment",
     "definition",
     "description",
+    "description term",
+    "description value",
+    "footnote",
     "gridcell",
     "heading",
     "image",
@@ -31,18 +40,26 @@ const CONTENT_ROLES: [&str; 22] = [
     "label",
     "list item",
     "listitem",
+    "mark",
     "math",
     "paragraph",
     "pre",
+    "row header",
+    "static",
     "static text",
     "statictext",
+    "table cell",
+    "table column header",
+    "table row header",
     "term",
     "text",
+    "tree item",
 ];
 
 /// Whether this node's own text can stand in for a question. A bare control
-/// label ("Google", "Search") is chrome; a label needs sentence-like text to
-/// count as content, while prose roles are trusted directly.
+/// label ("Google", "Search") is chrome even when a toolkit exposes it as a
+/// label/static node; a control label needs sentence-like text to count as
+/// content, while prose roles are trusted directly.
 fn role_text_is_content(role: &str, text: &str) -> bool {
     let role = role.trim().to_ascii_lowercase();
     let text = text.trim();
@@ -1126,6 +1143,64 @@ mod tests {
         assert!(reading.content.contains("Binary search"));
         assert!(!reading.content.contains("Submit"));
         assert!(!reading.content.contains("Sign in"));
+    }
+
+    #[test]
+    fn content_surface_recognizes_canonical_atspi_text_roles() {
+        // Names are the real `Atspi.role_get_name` values a Linux helper emits.
+        let tree = A11yTree::parse(
+            r#"{"schema":1,"source":"atspi","nodes":[
+            {"id":1,"parent":null,"role":"frame"},
+            {"id":2,"parent":1,"role":"static","text":"Which option below answers the question?"},
+            {"id":3,"parent":1,"role":"block quote","text":"Caching reduces repeated model work."},
+            {"id":4,"parent":1,"role":"table cell","text":"Dynamic programming"},
+            {"id":5,"parent":1,"role":"column header","text":"Approach"},
+            {"id":6,"parent":1,"role":"tree item","text":"Chapter two"},
+            {"id":7,"parent":1,"role":"description value","text":"O(log n) lookup"},
+            {"id":8,"parent":1,"role":"footnote","text":"Assume the array is already sorted."}
+        ]}"#,
+        )
+        .unwrap();
+        let content = tree
+            .render_question(ReadMode::Tree, TokenBudget::default())
+            .content;
+        for expected in [
+            "Which option below answers the question?",
+            "Caching reduces repeated model work.",
+            "Dynamic programming",
+            "Approach",
+            "Chapter two",
+            "O(log n) lookup",
+            "Assume the array is already sorted.",
+        ] {
+            assert!(
+                content.contains(expected),
+                "missing {expected:?} in {content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn content_surface_ignores_real_chrome_role_names() {
+        // The Linux helper reports "tool bar"/"button"/"page tab list"; the
+        // macOS helper reports "toolbar"/"button"/"tab list". A static node
+        // inside chrome must stay chrome even though static is a content role.
+        let tree = A11yTree::parse(
+            r#"{"schema":1,"source":"atspi","nodes":[
+            {"id":1,"parent":null,"role":"frame"},
+            {"id":2,"parent":1,"role":"page tab list","text":"New Tab"},
+            {"id":3,"parent":1,"role":"tool bar","text":"Search Google or type a URL"},
+            {"id":4,"parent":3,"role":"static","text":"Search Google or type a URL"},
+            {"id":5,"parent":3,"role":"entry","text":"Search Google or type a URL"},
+            {"id":6,"parent":1,"role":"button","text":"Reload this page"},
+            {"id":7,"parent":1,"role":"link","text":"Most visited sites"},
+            {"id":8,"parent":1,"role":"label","text":"Google"}
+        ]}"#,
+        )
+        .unwrap();
+        let reading = tree.render_question(ReadMode::Tree, TokenBudget::default());
+        assert_eq!(reading.content, "");
+        assert!(!reading.display.is_empty());
     }
 
     #[test]

@@ -76,16 +76,31 @@ def browser_chrome():
     return [
         node(1, None, "frame"),
         node(2, 1, "page tab list", "New Tab"),
-        node(3, 1, "toolbar", "Search Google or type a URL"),
-        node(4, 3, "entry", "Search Google or type a URL"),
-        node(5, 1, "push button", "Reload this page"),
-        node(6, 1, "push button", "Back"),
-        node(7, 1, "generic", "Most visited sites"),
-        node(8, 7, "link", "YouTube"),
-        node(9, 7, "link", "Gmail"),
-        node(10, 1, "push button", "Customize Chrome"),
-        node(11, 1, "label", "Google"),
-        node(12, 1, "generic", "Footer links: Privacy Terms Settings Help About"),
+        node(3, 1, "tool bar", "Search Google or type a URL"),
+        node(4, 3, "static", "Search Google or type a URL"),
+        node(5, 3, "entry", "Search Google or type a URL"),
+        node(6, 1, "button", "Reload this page"),
+        node(7, 1, "button", "Back"),
+        node(8, 1, "generic", "Most visited sites"),
+        node(9, 8, "link", "YouTube"),
+        node(10, 8, "link", "Gmail"),
+        node(11, 1, "button", "Customize Chrome"),
+        node(12, 1, "label", "Google"),
+        node(13, 1, "generic", "Footer links: Privacy Terms Settings Help About"),
+    ]
+
+
+def native_static_question():
+    # Canonical Linux AT-SPI role names: prose lives in `static`, options in
+    # `table cell`; no paragraph role is present.
+    return [
+        node(1, None, "frame"),
+        node(2, 1, "static",
+             "A sorted array of one million integers must be searched for a key value."),
+        node(3, 1, "static",
+             "Which algorithm has the best worst-case time complexity for this task?"),
+        node(4, 1, "table cell", "Binary search"),
+        node(5, 1, "table cell", "Linear search"),
     ]
 
 
@@ -98,7 +113,7 @@ def compact_question(question):
         node(4, 1, "paragraph", question),
         node(5, 1, "radio button", "Binary search"),
         node(6, 1, "radio button", "Linear search"),
-        node(7, 1, "push button", "Submit answer"),
+        node(7, 1, "button", "Submit answer"),
     ]
 
 
@@ -175,6 +190,15 @@ class QuestionDetectionE2E(unittest.TestCase):
         self.assertTrue(
             any(event["type"] == "error" for event in events),
             "an unreadable screen should be reported, not guessed")
+
+    def test_native_static_and_table_cell_text_is_recognized(self):
+        self.scene(native_static_question(), clock=False)
+        events = self.observe(captures=2)
+        self.assertEqual(len(self.detected(events)), 1, self.detected(events))
+        self.assertEqual(len(self.provider.requests), 1)
+        prompt = self.prompts()[0]
+        self.assertIn("best worst-case time complexity", prompt)
+        self.assertIn("Binary search", prompt)
 
     def test_compact_question_with_a_countdown_is_answered_once(self):
         self.scene(compact_question(

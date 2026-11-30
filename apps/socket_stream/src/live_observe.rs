@@ -1457,12 +1457,13 @@ mod tests {
             r#"{"schema":1,"source":"atspi","app":"Chrome","pid":7,"nodes":[
             {"id":1,"parent":null,"role":"frame"},
             {"id":2,"parent":1,"role":"page tab list","text":"New Tab"},
-            {"id":3,"parent":1,"role":"toolbar","text":"Search Google or type a URL"},
-            {"id":4,"parent":3,"role":"entry","text":"Search Google or type a URL"},
-            {"id":5,"parent":1,"role":"push button","text":"Reload this page"},
-            {"id":6,"parent":1,"role":"generic","text":"Most visited sites"},
-            {"id":7,"parent":1,"role":"link","text":"YouTube"},
-            {"id":8,"parent":1,"role":"label","text":"Google"}
+            {"id":3,"parent":1,"role":"tool bar","text":"Search Google or type a URL"},
+            {"id":4,"parent":3,"role":"static","text":"Search Google or type a URL"},
+            {"id":5,"parent":3,"role":"entry","text":"Search Google or type a URL"},
+            {"id":6,"parent":1,"role":"button","text":"Reload this page"},
+            {"id":7,"parent":1,"role":"generic","text":"Most visited sites"},
+            {"id":8,"parent":1,"role":"link","text":"YouTube"},
+            {"id":9,"parent":1,"role":"label","text":"Google"}
         ]}"#,
         )
         .unwrap();
@@ -1476,10 +1477,10 @@ mod tests {
             r#"{"schema":1,"source":"atspi","app":"Chrome","pid":7,"nodes":[
             {"id":1,"parent":null,"role":"frame"},
             {"id":2,"parent":1,"role":"page tab list","text":"New Tab"},
-            {"id":3,"parent":1,"role":"paragraph",
+            {"id":3,"parent":1,"role":"static",
              "text":"Which algorithm searches a sorted array in logarithmic time?"},
-            {"id":4,"parent":1,"role":"radio button","text":"Binary search"},
-            {"id":5,"parent":1,"role":"radio button","text":"Linear search"}
+            {"id":4,"parent":1,"role":"table cell","text":"Binary search"},
+            {"id":5,"parent":1,"role":"static","text":"Linear search"}
         ]}"#,
         )
         .unwrap();
