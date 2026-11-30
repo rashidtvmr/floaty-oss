@@ -26,6 +26,7 @@ impl SpeechRole {
 pub(crate) struct TurnGate {
     pub role: SpeechRole,
     question: String,
+    answer: String,
 }
 
 fn bounded(text: &str, size: usize) -> String {
@@ -101,6 +102,7 @@ impl TurnGate {
         Self {
             role,
             question: String::new(),
+            answer: String::new(),
         }
     }
 
@@ -146,6 +148,10 @@ impl TurnGate {
             self.question = bounded(text, 8000);
             text.to_owned()
         }
+    }
+
+    pub(crate) fn completed(&mut self, answer: &str) {
+        self.answer = bounded(answer, 8000);
     }
 }
 
