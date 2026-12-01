@@ -334,8 +334,15 @@ def select_foreground(desktop, atspi):
         if len(candidates) != 1:
             raise RuntimeError("Selected question window is unavailable. Stop and choose the window again; no other window was read.")
     elif active_frames:
-        with_focus = [(app, frame) for app, frame in active_frames if focused(frame)]
-        candidates = with_focus or active_frames
+        # ACTIVE is authoritative when exactly one application frame reports it.
+        # Do not recursively walk its entire tree merely to rediscover focus;
+        # that walk can issue hundreds of synchronous calls on a cold browser.
+        # Focus arbitration remains for the ambiguous multi-frame case, where
+        # stale ACTIVE flags must still not select an arbitrary window.
+        candidates = (active_frames if len(active_frames) == 1 else
+                      [(app, frame) for app, frame in active_frames if focused(frame)])
+        if len(active_frames) > 1 and not candidates:
+            candidates = active_frames
     else:
         eligible = active_applications
         if not eligible:

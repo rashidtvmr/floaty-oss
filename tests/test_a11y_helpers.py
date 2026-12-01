@@ -599,6 +599,17 @@ class WaylandForegroundTests(unittest.TestCase):
             self.assertIs(helper.select_foreground(desktop, FakeAtspi), target)
         other.get_state_set.assert_not_called()
 
+    def test_single_active_frame_does_not_walk_content_to_recheck_focus(self):
+        active = native_node("frame", "/window/active", states=("ACTIVE",),
+                             children=[FakeNode("panel", children=[
+                                 FakeNode("entry", states=("FOCUSED",), text="question")])])
+        active.get_child_count = mock.Mock(wraps=active.get_child_count)
+        active.get_child_at_index = mock.Mock(wraps=active.get_child_at_index)
+        desktop = FakeNode("desktop", children=[FakeNode("application", children=[active])])
+        self.assertIs(helper.select_foreground(desktop, FakeAtspi), active)
+        self.assertEqual(active.get_child_count.call_count, 0)
+        active.get_child_at_index.assert_not_called()
+
     def test_pinned_read_rejects_malformed_identity_without_scanning_apps(self):
         unrelated = native_node("application", "/app", bus=":1.999")
         unrelated.get_state_set = mock.Mock(side_effect=RuntimeError("unresponsive client"))
