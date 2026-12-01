@@ -199,7 +199,7 @@ class Widget:
         self.calls.append((name, args))
 
     def __getattr__(self, name):
-        if name.startswith(("set_", "show", "hide", "connect", "apply_", "bind_", "render_")):
+        if name.startswith(("set_", "show", "hide", "reveal", "connect", "apply_", "bind_", "render_")):
             return lambda *args, **_kwargs: self._record(name, *args)
         widget = Widget(owner=self.owner)
         setattr(self, name, widget)
@@ -221,7 +221,7 @@ def controller_class(scope):
         "_render_capture_status", "_apply_capture_plan", "_run_capture_action", "poll_share_state",
         "_read_share_state", "_share_state_ready", "report_capabilities", "_gnome_capture_text",
         "show_capture_details", "on_exit",
-        "start", "show_answer_panel",
+        "start", "show_answer_panel", "reveal_answer_panel",
     }
     factory.body = [node for node in factory.body if not isinstance(node, (ast.Import, ast.ImportFrom, ast.Try))]
     controller = next(node for node in factory.body if isinstance(node, ast.ClassDef))
@@ -478,11 +478,60 @@ class DesktopProbeIntegrationTests(unittest.TestCase):
             app.start()
             self.assertTrue(checked.wait(1))
             self.assertTrue(app._starting)
-            self.assertIn(("show", ()), app.floating.calls)
+            self.assertIn(("reveal", ()), app.floating.calls)
             self.drain_until(lambda: not app._starting)
         self.assertFalse(self.release.is_set())
         self.assertEqual(launched, [["observe-live", "--authorized", "--interval", "5",
                                     "--max-captures", "1000", "--provider", "mock"]])
+
+    def test_close_during_pending_startup_is_not_undone_by_completion(self):
+        self.release.clear()
+        app = self.create()
+        self.assertTrue(self.entered.wait(1))
+        launched = self.prepare_start(app)
+        # Record the presentation calls the controller actually makes instead
+        # of the synthetic widget's generic recorder.
+        actions = []
+        app.floating.show = lambda: actions.append("show") or True
+        app.floating.reveal = lambda: actions.append("reveal") or False
+        app.floating.hide = lambda: actions.append("hide")
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def preflight(*_args, **kwargs):
+            self.assertFalse(kwargs["ocr"])
+            entered.set()
+            self.assertTrue(release.wait(2))
+            return [], ["synthetic readiness passed"]
+
+        with patch.dict(sys.modules, source_preflight=SimpleNamespace(check_sources=preflight)):
+            app.start()
+            self.assertTrue(entered.wait(1))
+            self.assertEqual(actions, ["reveal"])
+            app.floating.hide()  # Close clicked while the readiness check runs
+            release.set()
+            self.drain_until(lambda: not app._starting)
+
+        self.assertEqual(launched, [["observe-live", "--authorized", "--interval", "5",
+                                    "--max-captures", "1000", "--provider", "mock"]])
+        # Startup completion asks for an automatic reveal, never an explicit
+        # show, so the Close that happened mid-startup keeps the panel closed.
+        self.assertEqual(actions, ["reveal", "hide", "reveal"])
+        self.assertNotIn("show", actions)
+
+    def test_panel_presentation_separates_explicit_show_from_automatic_reveal(self):
+        app = self.create()
+        self.drain_until(lambda: not app._capture_status_pending)
+        shown, revealed = [], []
+        app.floating = SimpleNamespace(
+            show=lambda: shown.append(True) or True,
+            reveal=lambda: revealed.append(True) or False,
+        )
+        app.show_answer_panel()          # workspace "Open answer panel"
+        app.show_answer_panel(object())  # GTK passes the clicked button
+        app.reveal_answer_panel()        # Start/Ask/capture completion
+        self.assertEqual(shown, [True, True])
+        self.assertEqual(revealed, [True])
 
     def test_unexpected_source_readiness_error_completes_without_launch(self):
         app = self.create()

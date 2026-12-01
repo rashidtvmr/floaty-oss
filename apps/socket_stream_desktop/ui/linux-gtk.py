@@ -1244,9 +1244,22 @@ def create_window():
             return False
 
         def show_answer_panel(self, _button=None):
+            """Explicit request to see the panel (Open answer panel, Preview).
+
+            An explicit show clears a previous Close, so it must stay in force
+            for new answers and later starts until the user closes it again.
+            """
             # Focus and share state never hide the panel; full-screen captures
             # may include it because Linux exclusion is only best effort.
             self.floating.show()
+
+        def reveal_answer_panel(self):
+            """Automatic presentation for Start, Ask, capture and answers.
+
+            The panel's own Close control wins: a startup that finishes later
+            must not pop the panel back over a Close clicked while it ran.
+            """
+            self.floating.reveal()
 
         def replay_demo(self, _button=None):
             fixture = ROOT / "tests/fixtures/live_practice/events.jsonl"
@@ -1480,7 +1493,7 @@ def create_window():
                 return
             if self.run_cli(["ask", "--question", question,
                              "--provider", self.selected_provider()]):
-                self.show_answer_panel()
+                self.reveal_answer_panel()
 
         def next_question(self):
             proc = self.proc
@@ -1533,7 +1546,7 @@ def create_window():
                 args.remove("--allow-ocr")
                 args.append("--no-vision")
             if self.run_cli(args):
-                self.show_answer_panel()
+                self.reveal_answer_panel()
 
         def confirmation(self, title, explanation):
             dialog = Gtk.MessageDialog(
@@ -1588,7 +1601,9 @@ def create_window():
             self.live_state.startup()
             self.floating.bind_state(self.live_state)
             self.update_start_button()
-            self.show_answer_panel()
+            # Automatic reveal: an explicit Close during the readiness check
+            # below must survive this start and its completion.
+            self.reveal_answer_panel()
             self.floating.set_status("Checking selected sources")
             self.control_stop_button.set_sensitive(True)
             self.floating.stop_button.set_sensitive(True)
@@ -1621,7 +1636,9 @@ def create_window():
                     else:
                         self.write("Readiness checks passed. " + " ".join(notes) + "\n")
                         if start_if_consented(audio, screen, accepted, args, self.run_cli):
-                            self.show_answer_panel()
+                            # Same automatic path: never undo a Close clicked
+                            # while the readiness check was still running.
+                            self.reveal_answer_panel()
                     return False
 
                 GLib.idle_add(ready)

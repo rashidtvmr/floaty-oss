@@ -1527,6 +1527,11 @@ class FloatingOverlay:
             self._show_window()
 
     def show(self):
+        """Explicitly show the panel and clear the user's Close intent.
+
+        This is the deliberate Open/Show path: the **Open answer panel**
+        button and the show shortcuts. ``reveal()`` is the automatic path.
+        """
         was_visible = self.is_visible()
         was_shown = self._ever_shown
         self._user_hidden = False
@@ -1545,6 +1550,18 @@ class FloatingOverlay:
             if not was_visible and getattr(self, "_motion_enabled", False):
                 self._fade_in()
         return self.is_visible()
+
+    def reveal(self):
+        """Map the panel for an automatic event unless the user closed it.
+
+        Start, Ask, capture and answer updates call this instead of ``show()``
+        so an asynchronous startup completing after an explicit Close cannot
+        resurrect the panel. Close stays in force for new answers and later
+        starts until the user asks for the panel again with ``show()``.
+        """
+        if self._user_hidden:
+            return False
+        return self.show()
 
     def hide(self):
         self._user_hidden = True

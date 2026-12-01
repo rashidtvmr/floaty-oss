@@ -359,6 +359,13 @@ Focus changes and detected shares do not change panel visibility. Only clicking 
 panel's **Close panel** control or window-close control hides it; show shortcuts can
 restore it. Full-screen capture may include the visible panel.
 
+A Close is remembered. Automatic presentation (Start, a standalone Ask, a manual
+capture, a new answer) uses `FloatingOverlay.reveal()`, which maps the panel only when
+the user has not closed it, so a readiness check or provider startup that finishes
+after a Close cannot reopen the panel. Only **Open answer panel** or a show shortcut
+(`FloatingOverlay.show()`) clears that Close. The first Start of a fresh app still maps
+the panel, because no Close is in force yet.
+
 Wayland has no client-controlled always-on-top or skip-taskbar hint; GTK3's
 `set_keep_above` and `set_skip_taskbar_hint` are no-ops on the Wayland backend. On GNOME
 Wayland SocketStream therefore starts with `GDK_BACKEND=x11` and applies the X11 dock plan,

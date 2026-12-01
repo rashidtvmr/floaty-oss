@@ -354,18 +354,18 @@ class ManualQuestionDispatch(unittest.TestCase):
         return scope[name]
 
     def controller(self, proc=None, stdin_live=False):
-        sent, launched, shown, messages, confirmed = [], [], [], [], []
+        sent, launched, revealed, messages, confirmed = [], [], [], [], []
         fake = SimpleNamespace(
             proc=proc, _stdin_live=stdin_live,
             question_window_target=None, question_window_title="",
             write=lambda text: messages.append(text),
             run_cli=lambda args: (launched.append(args) or True),
             selected_provider=lambda: "mock",
-            show_answer_panel=lambda: shown.append(True),
+            reveal_answer_panel=lambda: revealed.append(True),
             confirmation=lambda title, text: confirmed.append((title, text)) or self.confirm_result,
             set_status=lambda status: messages.append(f"status:{status}"),
         )
-        return fake, SimpleNamespace(sent=sent, launched=launched, shown=shown,
+        return fake, SimpleNamespace(sent=sent, launched=launched, revealed=revealed,
                                      messages=messages, confirmed=confirmed)
 
     class RecordingStdin:
@@ -399,7 +399,7 @@ class ManualQuestionDispatch(unittest.TestCase):
         self._method("send_manual_question")(fake, "explain binary search")
         self.assertEqual(seen.launched,
                          [["ask", "--question", "explain binary search", "--provider", "mock"]])
-        self.assertEqual(seen.shown, [True])
+        self.assertEqual(seen.revealed, [True])
 
     def test_question_is_blocked_while_a_non_live_operation_runs(self):
         proc = SimpleNamespace(poll=lambda: None, stdin=None)
@@ -423,7 +423,7 @@ class ManualQuestionDispatch(unittest.TestCase):
         self.assertEqual(seen.launched,
                          [["ask", "--read-screen", "--authorized", "--allow-ocr",
                            "--provider", "mock"]])
-        self.assertEqual(seen.shown, [True])
+        self.assertEqual(seen.revealed, [True])
 
     def test_standalone_capture_respects_declined_consent(self):
         self.confirm_result = False

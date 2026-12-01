@@ -47,6 +47,9 @@ provider through **Session → AI provider → Configure**.
 - Closing the main workspace keeps the session in the background.
 - **Close panel** hides the panel without stopping inference. **Open answer panel**
   restores it. Focus changes and detected screen sharing never hide it.
+- **Close panel** is remembered: a new answer, a later Start or a standalone Ask
+  keeps the panel closed. Only **Open answer panel** or a show shortcut clears
+  that Close.
 - Linux overlay shortcuts retain show-only/reminder behavior; they do not close
   the panel. On other platforms, `hide_overlay` can be an explicit hide action.
 - **Quit SocketStream** stops owned processes and exits.

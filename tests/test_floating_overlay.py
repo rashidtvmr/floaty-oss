@@ -230,6 +230,48 @@ class VisibilityControls(unittest.TestCase):
         self.assertTrue(panel.show())
         self.assertTrue(panel.window.get_visible())
 
+    def test_automatic_reveal_maps_the_panel_on_a_default_first_start(self):
+        panel = self.make_overlay(visible=False)
+        panel._ever_shown = False
+
+        self.assertTrue(panel.reveal())
+
+        self.assertTrue(panel.window.get_visible())
+        self.assertFalse(panel._user_hidden)
+        self.assertTrue(panel._ever_shown)
+
+    def test_automatic_reveal_does_not_undo_an_explicit_hide(self):
+        panel = self.make_overlay(visible=True)
+        panel.hide()
+
+        self.assertFalse(panel.reveal())
+
+        self.assertFalse(panel.window.get_visible())
+        self.assertTrue(panel._user_hidden)
+
+    def test_close_stays_in_force_across_new_answers_until_explicit_show(self):
+        panel = self.make_overlay()
+        panel.hide()
+
+        # A new answer/start would arrive through reveal(); none of it reopens.
+        for _ in range(3):
+            self.assertFalse(panel.reveal())
+            self.assertFalse(panel.window.get_visible())
+
+        # Only an explicit Open/Show clears the Close intent.
+        self.assertTrue(panel.show())
+        self.assertTrue(panel.window.get_visible())
+        self.assertFalse(panel._user_hidden)
+        self.assertTrue(panel.reveal())
+
+    def test_reveal_after_explicit_show_then_close_hides_again(self):
+        panel = self.make_overlay()
+        self.assertTrue(panel.show())
+        panel.hide()
+
+        self.assertFalse(panel.reveal())
+        self.assertFalse(panel.window.get_visible())
+
     def test_explicitly_hidden_panel_stays_hidden_during_share_state_updates(self):
         panel = self.make_overlay(user_hidden=True, visible=False)
         panel.apply_share_state(True)
