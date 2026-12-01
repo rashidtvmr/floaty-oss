@@ -3,7 +3,7 @@
 use crate::live_context::{LiveContext, LiveTurn, SCREEN_QUESTION, ScreenInput};
 use crate::live_events::Emitter;
 use serde_json::json;
-use socket_stream_core::a11y::{A11yReading, A11yTree, ReadMode, TokenBudget};
+use socket_stream_core::a11y::{A11yReading, A11yTree, ImageRegion, ReadMode, TokenBudget};
 use socket_stream_core::accessibility::{AccessibilityError, needs_ocr, read_foreground_tree};
 use socket_stream_core::ai::{
     AiError, ApiEvent, Provider, list_models, stream_answer_with_history,
@@ -474,6 +474,74 @@ pub(crate) fn compose_prompt(question: &str, screen: Option<&str>) -> String {
     }
 }
 
+/// Largest frame hashed for the session OCR cache. A bounded, streaming read
+/// keeps a hostile or unexpectedly large frame from becoming a memory spike;
+/// such a frame is still OCR'd, it just is not cached.
+const MAX_HASHED_FRAME_BYTES: u64 = 64 * 1024 * 1024;
+/// Number of recent session OCR results retained. Separate whole-frame and
+/// region entries coexist without unbounded growth or cross-session reuse.
+const OCR_CACHE_ENTRIES: usize = 4;
+
+/// One remembered OCR result. `digest`/`len` come from the encoded frame bytes;
+/// the signature pins the capture source, region list, PSM and OCR binary so a
+/// configuration change cannot reuse an old result.
+#[derive(Debug, Clone)]
+struct OcrCacheEntry {
+    digest: u64,
+    len: u64,
+    signature: String,
+    text: String,
+}
+
+/// Hash a bounded frame in fixed-size chunks. Returns `None` for a missing,
+/// empty or oversized file so the caller falls back to a real OCR attempt.
+/// Byte equality is deliberately conservative: any re-encoded frame misses and
+/// is OCR'd again rather than risk stale text.
+fn frame_digest(path: &Path) -> Option<(u64, u64)> {
+    use std::io::Read;
+    let len = std::fs::metadata(path).ok()?.len();
+    if len == 0 || len > MAX_HASHED_FRAME_BYTES {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut read = 0u64;
+    let mut buffer = [0u8; 8192];
+    loop {
+        let count = file.read(&mut buffer).ok()?;
+        if count == 0 {
+            break;
+        }
+        read += count as u64;
+        for byte in &buffer[..count] {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    (read == len).then_some((hash, len))
+}
+
+/// Combine a fresh OCR reading with the current role-free accessible text.
+/// Only the OCR result is cached, so changed accessible text is never skipped.
+fn combine_region_ocr(rendered: &A11yReading, ocr_text: String) -> (String, String) {
+    let text = if rendered.text.trim().is_empty() {
+        ocr_text.clone()
+    } else {
+        format!("{}\n{}", rendered.text.trim_end(), ocr_text.trim_end())
+    };
+    let display = if rendered.display.trim().is_empty() {
+        ocr_text
+    } else {
+        format!("{}\n{}", rendered.display.trim_end(), ocr_text.trim_end())
+    };
+    (text, display)
+}
+
+/// Test-only stand-in for the local OCR engine: returns the frame's text or an
+/// error, so cache behavior can be checked without spawning Tesseract.
+#[cfg(test)]
+type OcrHook = std::sync::Arc<dyn Fn(&Path) -> Result<String, String> + Send + Sync>;
+
 /// Reusable screen-reading core shared by observe-live, audio-live parallel
 /// reading and the one-shot ask command: accessibility first, local OCR only
 /// when allowed, with an optional retained frame for model vision.
@@ -493,6 +561,12 @@ pub(crate) struct ScreenReader {
     fixed_window: bool,
     diagnostics: Option<DiagnosticLog>,
     last_decision: Option<(ReadingPlan, &'static str)>,
+    /// Per-session OCR reuse for unchanged pixels. Never persisted.
+    ocr_cache: Vec<OcrCacheEntry>,
+    /// Test-only stand-in for the local OCR engine so the cache contract can be
+    /// checked without spawning Tesseract or mutating process environment.
+    #[cfg(test)]
+    ocr_hook: Option<OcrHook>,
 }
 
 impl ScreenReader {
@@ -539,6 +613,9 @@ impl ScreenReader {
             fixed_window,
             diagnostics: None,
             last_decision: None,
+            ocr_cache: Vec::new(),
+            #[cfg(test)]
+            ocr_hook: None,
         })
     }
 
@@ -642,6 +719,7 @@ impl ScreenReader {
         self.portal.take();
         self.last_frame = None;
         self.last_tree = None;
+        self.clear_ocr_cache();
     }
 
     pub(crate) fn resume(&mut self) {
@@ -653,6 +731,87 @@ impl ScreenReader {
         self.portal = None;
         self.last_tree = None;
         self.last_frame = None;
+        self.clear_ocr_cache();
+    }
+
+    /// Capture source is part of the OCR cache signature: a switch between the
+    /// approved portal and the local backend cannot reuse an old result.
+    fn capture_source(&self) -> &'static str {
+        if self.portal_required {
+            "portal"
+        } else {
+            "local"
+        }
+    }
+
+    fn frame_ocr_signature(&self) -> String {
+        let binary = socket_stream_core::ocr::tesseract_binary();
+        format!(
+            "frame|source={}|binary={}|env_psm={}|psm={}",
+            self.capture_source(),
+            binary.to_string_lossy(),
+            std::env::var("SOCKET_STREAM_TESSERACT_PSM").unwrap_or_default(),
+            self.options.ocr_config.tesseract_psm,
+        )
+    }
+
+    fn region_ocr_signature(&self, regions: &[ImageRegion]) -> String {
+        let binary = socket_stream_core::ocr::tesseract_binary();
+        let mut signature = format!(
+            "region|source={}|binary={}|psm={}|max={}|min={}",
+            self.capture_source(),
+            binary.to_string_lossy(),
+            self.options.ocr_config.tesseract_psm,
+            self.options.ocr_config.max_regions,
+            self.options.ocr_config.min_region_pixels,
+        );
+        for region in regions {
+            signature.push_str(&format!(
+                "|{},{},{},{}",
+                region.x, region.y, region.width, region.height
+            ));
+        }
+        signature
+    }
+
+    fn clear_ocr_cache(&mut self) {
+        self.ocr_cache.clear();
+    }
+
+    /// Reuse only when the encoded pixels and the complete OCR request match.
+    /// A changed frame, region list, PSM, binary or capture source misses.
+    fn cached_ocr_text(&self, screenshot: &Path, signature: &str) -> Option<String> {
+        let (digest, len) = frame_digest(screenshot)?;
+        self.ocr_cache
+            .iter()
+            .rev()
+            .find(|entry| {
+                entry.digest == digest && entry.len == len && entry.signature == signature
+            })
+            .map(|entry| entry.text.clone())
+    }
+
+    /// Remember successful OCR only. Failed or empty reads are never cached,
+    /// so a transient crop/engine error cannot become a stale answer.
+    fn remember_ocr_text(&mut self, screenshot: &Path, signature: &str, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let Some((digest, len)) = frame_digest(screenshot) else {
+            return;
+        };
+        self.ocr_cache.retain(|entry| {
+            !(entry.digest == digest && entry.len == len && entry.signature == signature)
+        });
+        self.ocr_cache.push(OcrCacheEntry {
+            digest,
+            len,
+            signature: signature.to_owned(),
+            text: text.to_owned(),
+        });
+        if self.ocr_cache.len() > OCR_CACHE_ENTRIES {
+            self.ocr_cache.remove(0);
+        }
     }
 
     fn capture_frame(&mut self) -> Result<PathBuf, &'static str> {
@@ -729,21 +888,47 @@ impl ScreenReader {
         Ok(captured)
     }
 
-    fn ocr_captured_frame(&self, screenshot: &Path, remove_after: bool) -> Reading {
+    /// Run the local OCR engine for one frame. Tests can substitute a counting
+    /// hook without changing production behavior or process-wide state.
+    fn frame_ocr(&self, screenshot: &Path) -> Result<String, String> {
+        #[cfg(test)]
+        if let Some(hook) = &self.ocr_hook {
+            return hook(screenshot);
+        }
+        extract_text(screenshot).map_err(|error| error.to_string())
+    }
+
+    fn ocr_captured_frame(&mut self, screenshot: &Path, remove_after: bool) -> Reading {
         self.record("ocr_attempt", "ocr", Some("frame"), &[]);
-        let text = extract_text(screenshot);
+        let signature = self.frame_ocr_signature();
+        // The frame was captured fresh; unchanged pixels reuse the prior local
+        // OCR result, changed pixels fall through to a real Tesseract run.
+        let text = match self.cached_ocr_text(screenshot, &signature) {
+            Some(cached) => {
+                self.record("ocr_result", "ocr", Some("cached"), &[]);
+                Ok(cached)
+            }
+            None => {
+                let result = self.frame_ocr(screenshot);
+                match &result {
+                    Ok(text) => {
+                        self.remember_ocr_text(screenshot, &signature, text);
+                        self.record("ocr_result", "ocr", Some("ok"), &[]);
+                    }
+                    Err(_) => {
+                        self.clear_ocr_cache();
+                        self.record("ocr_result", "ocr", Some("failed"), &[]);
+                    }
+                }
+                result
+            }
+        };
         if remove_after {
             let _ = std::fs::remove_file(screenshot);
         }
         match text {
-            Ok(text) => {
-                self.record("ocr_result", "ocr", Some("ok"), &[]);
-                Reading::Question(text.clone(), text, "ocr")
-            }
-            Err(_) => {
-                self.record("ocr_result", "ocr", Some("failed"), &[]);
-                Reading::OcrFailed("Local OCR failed")
-            }
+            Ok(text) => Reading::Question(text.clone(), text, "ocr"),
+            Err(_) => Reading::OcrFailed("Local OCR failed"),
         }
     }
 
@@ -752,6 +937,8 @@ impl ScreenReader {
         if !self.session.may_capture() {
             self.last_tree = None;
             self.last_frame = None;
+            // Permission loss or Stop must not leave a reusable pixel result.
+            self.clear_ocr_cache();
             return Reading::Nothing;
         }
         let root = socket_stream_core::paths::project_root();
@@ -796,9 +983,25 @@ impl ScreenReader {
                     self.record("ocr_attempt", "ocr", Some("region"), &[]);
                     let screenshot = match self.capture_frame() {
                         Ok(path) => path,
-                        Err(message) => return Reading::OcrFailed(message),
+                        Err(message) => {
+                            // A capture/permission failure must not leave an old
+                            // pixel result available for the next read.
+                            self.clear_ocr_cache();
+                            return Reading::OcrFailed(message);
+                        }
                     };
                     let remove_after = !self.portal_required && !self.keep_frames;
+                    let signature = self.region_ocr_signature(&rendered.image_regions);
+                    if let Some(ocr_text) = self.cached_ocr_text(&screenshot, &signature) {
+                        self.record("ocr_result", "ocr", Some("cached"), &[]);
+                        if remove_after {
+                            let _ = std::fs::remove_file(&screenshot);
+                        }
+                        // Only the OCR part is reused; changed accessible text
+                        // is recomposed from this read's rendering.
+                        let (text, display) = combine_region_ocr(&rendered, ocr_text);
+                        return Reading::Question(text, display, "ocr");
+                    }
                     let region_result = extract_regions_text(
                         &screenshot,
                         &rendered.image_regions,
@@ -808,23 +1011,16 @@ impl ScreenReader {
                     );
                     match region_result {
                         Ok(ocr_text) if !ocr_text.trim().is_empty() => {
+                            self.remember_ocr_text(&screenshot, &signature, &ocr_text);
                             self.record("ocr_result", "ocr", Some("ok"), &[]);
                             if remove_after {
                                 let _ = std::fs::remove_file(&screenshot);
                             }
-                            let text = if rendered.text.trim().is_empty() {
-                                ocr_text.clone()
-                            } else {
-                                format!("{}\n{}", rendered.text.trim_end(), ocr_text.trim_end())
-                            };
-                            let display = if rendered.display.trim().is_empty() {
-                                ocr_text
-                            } else {
-                                format!("{}\n{}", rendered.display.trim_end(), ocr_text.trim_end())
-                            };
+                            let (text, display) = combine_region_ocr(&rendered, ocr_text);
                             return Reading::Question(text, display, "ocr");
                         }
                         Ok(_) | Err(_) if !needs_ocr(Some(&rendered.content)) => {
+                            self.clear_ocr_cache();
                             self.record("ocr_result", "ocr", Some("empty_fallback"), &[]);
                             // A decorative image or unavailable region engine
                             // must not discard useful accessible question text.
@@ -843,6 +1039,7 @@ impl ScreenReader {
                             return self.ocr_captured_frame(&screenshot, remove_after);
                         }
                         Ok(_) => {
+                            self.clear_ocr_cache();
                             self.record("ocr_result", "ocr", Some("empty"), &[]);
                             if remove_after {
                                 let _ = std::fs::remove_file(&screenshot);
@@ -850,10 +1047,12 @@ impl ScreenReader {
                             return Reading::Insufficient;
                         }
                         Err(_) if self.allow_ocr => {
+                            self.clear_ocr_cache();
                             self.record("ocr_result", "ocr", Some("region_failed"), &[]);
                             return self.ocr_captured_frame(&screenshot, remove_after);
                         }
                         Err(_) => {
+                            self.clear_ocr_cache();
                             self.record("ocr_result", "ocr", Some("failed"), &[]);
                             if remove_after {
                                 let _ = std::fs::remove_file(&screenshot);
@@ -871,26 +1070,42 @@ impl ScreenReader {
         let plan = plan_reading(&outcome, self.allow_ocr, self.force_ocr);
         self.record_decision(plan, outcome_code(&outcome));
         match plan {
-            ReadingPlan::Nothing => Reading::Nothing,
-            ReadingPlan::Insufficient => Reading::Insufficient,
+            ReadingPlan::Nothing => {
+                // Own window or another refusal: no pixels and no cached text.
+                self.clear_ocr_cache();
+                Reading::Nothing
+            }
+            ReadingPlan::Insufficient => {
+                self.clear_ocr_cache();
+                Reading::Insufficient
+            }
             ReadingPlan::ReportAccessibility => {
+                self.clear_ocr_cache();
                 let reason = match &outcome {
                     AccessibilityOutcome::Backend(detail) => sanitize_reason(detail),
                     _ => String::new(),
                 };
                 Reading::AccessibilityUnavailable(reason)
             }
-            ReadingPlan::UseAccessible => match outcome {
-                AccessibilityOutcome::Text(text) => {
-                    Reading::Question(text.clone(), text, "accessibility")
+            ReadingPlan::UseAccessible => {
+                // The read source changed away from pixels; do not carry an
+                // OCR result into a later unrelated read.
+                self.clear_ocr_cache();
+                match outcome {
+                    AccessibilityOutcome::Text(text) => {
+                        Reading::Question(text.clone(), text, "accessibility")
+                    }
+                    _ => Reading::Nothing,
                 }
-                _ => Reading::Nothing,
-            },
+            }
             ReadingPlan::TryOcr | ReadingPlan::TryRegionOcr => {
                 self.record("ocr_attempt", "ocr", Some("frame"), &[]);
                 let screenshot = match self.capture_frame() {
                     Ok(path) => path,
-                    Err(message) => return Reading::OcrFailed(message),
+                    Err(message) => {
+                        self.clear_ocr_cache();
+                        return Reading::OcrFailed(message);
+                    }
                 };
                 self.ocr_captured_frame(&screenshot, !self.portal_required && !self.keep_frames)
             }
@@ -1622,6 +1837,241 @@ mod tests {
             "AT-SPIunavailable"
         );
         assert_eq!(sanitize_reason(&"x".repeat(500)).len(), 200);
+    }
+
+    fn cache_options() -> A11yOptions {
+        A11yOptions {
+            mode: ReadMode::Tree,
+            budget: TokenBudget::default(),
+            region_ocr: false,
+            ocr_config: OcrConfig::default(),
+        }
+    }
+
+    #[test]
+    fn frame_digest_changes_only_when_encoded_pixels_change() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("latest.png");
+        std::fs::write(&path, b"pixels-one").expect("write");
+        let first = frame_digest(&path).expect("digest");
+        std::fs::write(&path, b"pixels-one").expect("rewrite");
+        assert_eq!(
+            frame_digest(&path),
+            Some(first),
+            "identical bytes must match"
+        );
+        std::fs::write(&path, b"pixels-two").expect("change");
+        assert_ne!(
+            frame_digest(&path).map(|(digest, _)| digest),
+            Some(first.0),
+            "changed bytes must not reuse a result"
+        );
+        std::fs::write(&path, b"").expect("empty");
+        assert_eq!(frame_digest(&path), None, "empty frames are not cached");
+        assert_eq!(
+            frame_digest(&directory.path().join("absent.png")),
+            None,
+            "missing frames are not cached"
+        );
+    }
+
+    #[test]
+    fn static_pixels_reuse_one_ocr_result_and_changed_pixels_miss() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("latest.png");
+        std::fs::write(&path, b"static-frame").expect("write");
+        let mut reader =
+            ScreenReader::start(true, false, false, false, cache_options(), 4).expect("reader");
+        let signature = reader.frame_ocr_signature();
+        assert!(reader.cached_ocr_text(&path, &signature).is_none());
+        reader.remember_ocr_text(&path, &signature, "What is 17 + 25?");
+        for _ in 0..5 {
+            assert_eq!(
+                reader.cached_ocr_text(&path, &signature).as_deref(),
+                Some("What is 17 + 25?"),
+                "five static reads must share one remembered result"
+            );
+        }
+        std::fs::write(&path, b"changed-frame").expect("change");
+        assert!(
+            reader.cached_ocr_text(&path, &signature).is_none(),
+            "changed pixels must fall through to a real OCR run"
+        );
+    }
+
+    #[test]
+    fn cached_frame_ocr_serves_the_static_result_without_the_engine() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("latest.png");
+        std::fs::write(&path, b"static-frame").expect("write");
+        let mut reader =
+            ScreenReader::start(true, false, false, false, cache_options(), 4).expect("reader");
+        let signature = reader.frame_ocr_signature();
+        reader.remember_ocr_text(&path, &signature, "17 + 25 = 42");
+        match reader.ocr_captured_frame(&path, false) {
+            Reading::Question(text, display, source) => {
+                assert_eq!(text, "17 + 25 = 42");
+                assert_eq!(display, text);
+                assert_eq!(source, "ocr");
+            }
+            _ => panic!("a matching cached frame must not run the OCR engine"),
+        }
+    }
+
+    #[test]
+    fn ocr_cache_invalidates_source_region_and_config_changes() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("latest.png");
+        std::fs::write(&path, b"static-frame").expect("write");
+        let mut reader =
+            ScreenReader::start(true, false, false, false, cache_options(), 4).expect("reader");
+        reader.remember_ocr_text(&path, &reader.frame_ocr_signature(), "cached text");
+
+        let before = reader.frame_ocr_signature();
+        reader.options.ocr_config.tesseract_psm = "11".into();
+        let after = reader.frame_ocr_signature();
+        assert_ne!(before, after, "PSM is part of the request key");
+        assert!(reader.cached_ocr_text(&path, &after).is_none());
+
+        let frame_key = reader.frame_ocr_signature();
+        reader.remember_ocr_text(&path, &frame_key, "cached text");
+        reader.portal_required = true;
+        let portal_key = reader.frame_ocr_signature();
+        assert_ne!(frame_key, portal_key, "capture source is part of the key");
+        assert!(reader.cached_ocr_text(&path, &portal_key).is_none());
+
+        let regions_a = [ImageRegion {
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 480,
+        }];
+        let regions_b = [ImageRegion {
+            x: 10,
+            y: 0,
+            width: 640,
+            height: 480,
+        }];
+        assert_ne!(
+            reader.region_ocr_signature(&regions_a),
+            reader.region_ocr_signature(&regions_b),
+            "region rectangle changes must miss"
+        );
+    }
+
+    #[test]
+    fn ocr_cache_is_discarded_on_pause_stop_and_permission_loss() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("latest.png");
+        std::fs::write(&path, b"static-frame").expect("write");
+        let mut reader =
+            ScreenReader::start(true, false, false, false, cache_options(), 4).expect("reader");
+        let signature = reader.frame_ocr_signature();
+
+        reader.remember_ocr_text(&path, &signature, "cached text");
+        reader.pause();
+        assert!(reader.cached_ocr_text(&path, &signature).is_none());
+
+        reader.remember_ocr_text(&path, &signature, "cached text");
+        reader.stop();
+        assert!(reader.cached_ocr_text(&path, &signature).is_none());
+
+        reader.remember_ocr_text(&path, &signature, "cached text");
+        reader.session.stop();
+        assert!(!reader.session.may_capture());
+        assert!(matches!(reader.read_once(), Reading::Nothing));
+        assert!(
+            reader.ocr_cache.is_empty(),
+            "permission loss clears the cache"
+        );
+    }
+
+    #[test]
+    fn region_ocr_cache_recomposes_changed_accessible_text() {
+        let mut rendered = A11yReading {
+            text: "Old prompt".into(),
+            display: "Old prompt".into(),
+            content: "Old prompt".into(),
+            image_regions: Vec::new(),
+            focused_role: None,
+            truncated: false,
+            source: "atspi".into(),
+        };
+        let (text, display) = combine_region_ocr(&rendered, "diagram answer".into());
+        assert_eq!(text, "Old prompt\ndiagram answer");
+        assert_eq!(display, "Old prompt\ndiagram answer");
+
+        rendered.text = "New prompt".into();
+        rendered.display = "New prompt".into();
+        let (text, display) = combine_region_ocr(&rendered, "diagram answer".into());
+        assert_eq!(text, "New prompt\ndiagram answer");
+        assert_eq!(display, "New prompt\ndiagram answer");
+    }
+
+    #[test]
+    fn ocr_cache_stays_bounded_across_distinct_frames() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("latest.png");
+        let mut reader =
+            ScreenReader::start(true, false, false, false, cache_options(), 4).expect("reader");
+        let signature = reader.frame_ocr_signature();
+        for index in 0..(OCR_CACHE_ENTRIES + 4) {
+            std::fs::write(&path, format!("frame-{index}")).expect("write");
+            reader.remember_ocr_text(&path, &signature, &format!("text-{index}"));
+        }
+        assert_eq!(reader.ocr_cache.len(), OCR_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn changed_pixels_invoke_the_ocr_engine_again_and_errors_are_not_cached() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("latest.png");
+        std::fs::write(&path, b"static-frame").expect("write");
+        let mut reader =
+            ScreenReader::start(true, false, false, false, cache_options(), 4).expect("reader");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls = calls.clone();
+        reader.ocr_hook = Some(Arc::new(move |frame: &Path| {
+            hook_calls.fetch_add(1, Ordering::SeqCst);
+            std::fs::read_to_string(frame).map_err(|error| error.to_string())
+        }));
+
+        for _ in 0..3 {
+            assert!(matches!(
+                reader.ocr_captured_frame(&path, false),
+                Reading::Question(_, _, "ocr")
+            ));
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "static frame: one engine run"
+        );
+
+        std::fs::write(&path, b"changed-frame").expect("change");
+        match reader.ocr_captured_frame(&path, false) {
+            Reading::Question(text, _, "ocr") => assert_eq!(text, "changed-frame"),
+            _ => panic!("changed pixels must produce a fresh OCR reading"),
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "changed frame: engine runs again"
+        );
+
+        // An engine error clears the cache instead of leaving old text behind.
+        std::fs::remove_file(&path).expect("remove");
+        assert!(matches!(
+            reader.ocr_captured_frame(&path, false),
+            Reading::OcrFailed(_)
+        ));
+        assert!(
+            reader.ocr_cache.is_empty(),
+            "a failed OCR attempt must not keep a stale result"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
