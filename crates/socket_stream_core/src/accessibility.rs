@@ -149,7 +149,9 @@ fn accessibility_command(helper_root: &Path) -> Result<Command, AccessibilityErr
         } else {
             let helper = helper_root.join("scripts/macos-accessibility.swift");
             let mut command = Command::new("swift");
-            command.arg(helper);
+            command
+                .args(["-D", "SOCKET_STREAM_ACCESSIBILITY_STANDALONE"])
+                .arg(helper);
             Ok(command)
         }
     } else if cfg!(target_os = "linux") {
@@ -343,6 +345,10 @@ mod tests {
         fn exit_four_is_own_window() {
             let dir = tempfile::tempdir().unwrap();
             fake_script(dir.path(), "exit 4", "import sys\nsys.exit(4)");
+            assert!(matches!(
+                read_foreground_text(dir.path()),
+                Err(AccessibilityError::OwnWindow)
+            ));
             assert!(matches!(
                 read_foreground_tree(dir.path(), 50, 4, 1000),
                 Err(AccessibilityError::OwnWindow)
