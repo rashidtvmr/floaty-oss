@@ -206,6 +206,27 @@ class Widget:
         return widget
 
 
+def synthetic_gio():
+    """Session-bus stand-in that completes portal startup without D-Bus.
+
+    A bus whose CreateSession succeeds keeps the real GlobalShortcutsPortal
+    path exercised while leaving no status callback to drain: an unavailable
+    portal would idle_add a message and disturb the queue ordering these
+    tests assert on.
+    """
+    bus = SimpleNamespace(
+        signal_subscribe=lambda *_args: 1,
+        signal_unsubscribe=lambda *_args: None,
+        call_sync=lambda *_args: SimpleNamespace(unpack=lambda: ("/synthetic/portal/request",)),
+    )
+    return SimpleNamespace(
+        BusType=SimpleNamespace(SESSION=0),
+        DBusSignalFlags=SimpleNamespace(NONE=0),
+        DBusCallFlags=SimpleNamespace(NONE=0),
+        bus_get_sync=lambda *_args: bus,
+    )
+
+
 def controller_class(scope):
     """Compile production constructor/adapters with synthetic widget bindings.
 
@@ -258,7 +279,11 @@ class DesktopProbeIntegrationTests(unittest.TestCase):
             Gtk=SimpleNamespace(Window=Widget, Settings=SimpleNamespace(get_default=lambda: None),
                                 main_level=lambda: 0),
             GLib=SimpleNamespace(idle_add=self.dispatch, timeout_add_seconds=lambda *_: 1,
-                                 timeout_add=lambda *_: 1, source_remove=lambda *_: None),
+                                 timeout_add=lambda *_: 1, source_remove=lambda *_: None,
+                                 Variant=lambda *_args: None),
+            # The constructor's Wayland branch registers the shortcut portal
+            # with the GI names the harness injects instead of importing.
+            Gio=synthetic_gio(),
             os=SimpleNamespace(environ={}), threading=threading, ROOT=ROOT,
             LiveState=lambda: SimpleNamespace(startup=lambda: None),
             RuleStatus=RuleStatus, CaptureExclusion=factory, CaptureRuleError=CaptureRuleError,
