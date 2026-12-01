@@ -30,7 +30,7 @@ PY
   then missing=1; fi
 fi
 if command -v gst-inspect-1.0 >/dev/null 2>&1; then
-  for name in pipewiresrc videoconvert videorate pngenc appsink; do
+  for name in pipewiresrc videoconvert pngenc appsink; do
     if gst-inspect-1.0 "$name" >/dev/null 2>&1; then echo "[OK] GStreamer $name"
     else echo "[MISSING] GStreamer $name"; missing=1; fi
   done

@@ -11,6 +11,7 @@ import os
 import signal
 import sys
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
@@ -34,6 +35,40 @@ def interval_to_fraction(seconds):
     return f"1/{seconds}"
 
 
+def pipeline_description(fd, node_id):
+    """Capture description without a rate filter.
+
+    `videorate` (with a fixed framerate capsfilter) holds the first buffer
+    until a second one arrives so it can decide drop/duplicate. A static
+    screen emits exactly one frame, so the pipeline stalled and the caller
+    hit the 60 s "No approved ScreenCast frame" timeout. Frame pacing is
+    enforced by FrameGate instead; the leaky queue keeps the pipeline from
+    buffering stale frames.
+    """
+    return (
+        f"pipewiresrc fd={fd} path={node_id} do-timestamp=true "
+        "! queue max-size-buffers=1 leaky=downstream "
+        "! videoconvert name=convert "
+        "! pngenc ! appsink name=frame_sink "
+        "emit-signals=true max-buffers=1 drop=true sync=false"
+    )
+
+
+class FrameGate:
+    """Deliver the first frame immediately, then at most one per interval."""
+
+    def __init__(self, seconds):
+        interval_to_fraction(seconds)  # validates 2..3600 s
+        self.seconds = seconds
+        self.last_emitted = None
+
+    def due(self, now):
+        if self.last_emitted is None or now - self.last_emitted >= self.seconds:
+            self.last_emitted = now
+            return True
+        return False
+
+
 def atomic_write(destination, content):
     destination = Path(destination)
     with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".frame-",
@@ -53,6 +88,7 @@ class PortalCapture:
     def __init__(self, destination, seconds, bus, dbus, GLib, Gst):
         self.destination = Path(destination)
         self.seconds = seconds
+        self.gate = FrameGate(seconds)
         self.bus = bus
         self.dbus = dbus
         self.GLib = GLib
@@ -93,7 +129,8 @@ class PortalCapture:
     def start(self):
         options = {"session_handle_token": self.dbus.String("cl" + uuid.uuid4().hex)}
         self.request("CreateSession", (), options, self.on_session_created)
-        print("Waiting for user-approved ScreenCast portal session...", flush=True)
+        print("Waiting for user-approved ScreenCast portal session...",
+              file=sys.stderr, flush=True)
         self.loop.run()
         self.close()
 
@@ -126,23 +163,29 @@ class PortalCapture:
             self.stop()
 
     def begin_pipeline(self, fd, node_id):
-        frequency = interval_to_fraction(self.seconds)
-        description = (
-            f"pipewiresrc fd={fd} path={node_id} do-timestamp=true "
-            "! queue max-size-buffers=1 leaky=downstream "
-            "! videoconvert ! videorate "
-            f"! video/x-raw,framerate={frequency} "
-            "! pngenc ! appsink name=frame_sink "
-            "emit-signals=true max-buffers=1 drop=true sync=false"
-        )
+        description = pipeline_description(fd, node_id)
         self.pipeline = self.Gst.parse_launch(description)
+        # Gate on the converter's sink pad: due frames pass immediately and
+        # everything else is dropped before videoconvert/pngenc, so a fast
+        # or animated source never pays per-frame encode cost.
+        converter = self.pipeline.get_by_name("convert")
+        converter.get_static_pad("sink").add_probe(
+            self.Gst.PadProbeType.BUFFER, self.on_buffer_probe)
         sink = self.pipeline.get_by_name("frame_sink")
         sink.connect("new-sample", self.on_sample)
         bus = self.pipeline.get_bus()
         bus.add_signal_watch()
         bus.connect("message", self.on_gst_message)
         self.pipeline.set_state(self.Gst.State.PLAYING)
-        print("Portal capture ACTIVE; use Ctrl+C or Stop to end.", flush=True)
+        print("Portal capture ACTIVE; use Ctrl+C or Stop to end.",
+              file=sys.stderr, flush=True)
+
+    def on_buffer_probe(self, _pad, _info):
+        if self.gate.due(time.monotonic()):
+            return self.Gst.PadProbeReturn.OK
+        # Bounded cadence: first frame passes immediately; later buffers are
+        # dropped before videoconvert/pngenc until the interval elapses.
+        return self.Gst.PadProbeReturn.DROP
 
     def on_sample(self, sink):
         sample = sink.emit("pull-sample")
