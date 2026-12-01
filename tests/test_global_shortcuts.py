@@ -105,6 +105,21 @@ def test_registration_uses_portal_v1_shapes_and_spec_triggers():
     assert status == ["Global shortcuts active"]
 
 
+def test_registration_uses_resolved_saved_mapping():
+    glib, gio, status, actions = GLib(), Gio(), [], []
+    accelerator = type("Accelerator", (), {
+        "ctrl": True, "alt": True, "shift": False, "meta": False, "key": "f8"
+    })()
+    saved = type("Saved", (), {
+        "accelerator_for": lambda self, action: accelerator
+    })()
+    portal = module.GlobalShortcutsPortal(glib, gio, actions.append, status.append, saved)
+    portal.start()
+    bind = next(call for call in gio.calls if call[2] == "BindShortcuts")
+    _session, shortcuts, _parent, _options = bind[3].unpack()
+    assert [item[1]["preferred_trigger"] for item in shortcuts] == ["CTRL+ALT+F8"] * 5
+
+
 def test_activation_filters_session_and_idle_is_one_shot():
     glib, gio, actions, status = GLib(), Gio(), [], []
     portal = module.GlobalShortcutsPortal(glib, gio, actions.append, status.append)

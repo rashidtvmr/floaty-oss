@@ -31,12 +31,47 @@ DEFAULT_GLOBAL_SHORTCUTS = (
 )
 
 
+def _portal_trigger(accelerator):
+    """Render shared shortcut model accelerator in portal trigger syntax."""
+    parts = []
+    if accelerator.ctrl:
+        parts.append("CTRL")
+    if accelerator.alt:
+        parts.append("ALT")
+    if accelerator.shift:
+        parts.append("SHIFT")
+    if accelerator.meta:
+        parts.append("META")
+    key = {
+        "pageup": "Page_Up",
+        "pagedown": "Page_Down",
+        "home": "HOME",
+        "end": "END",
+    }.get(accelerator.key, accelerator.key.upper())
+    parts.append(key)
+    return "+".join(parts)
+
+
+def global_shortcuts_for(shortcut_map):
+    """Build portal registrations from the resolved, saved shortcut map."""
+    defaults = {item.action: item for item in DEFAULT_GLOBAL_SHORTCUTS}
+    result = []
+    for action in (item.action for item in DEFAULT_GLOBAL_SHORTCUTS):
+        accelerator = shortcut_map.accelerator_for(action)
+        if accelerator is None:
+            continue
+        item = defaults[action]
+        result.append(GlobalShortcut(action, _portal_trigger(accelerator), item.description))
+    return tuple(result)
+
+
 class GlobalShortcutsPortal:
     """Small async portal client; no fallback grabs or permission bypasses."""
 
-    def __init__(self, GLib, Gio, on_activate, on_status):
+    def __init__(self, GLib, Gio, on_activate, on_status, shortcuts=None):
         self._GLib, self._Gio = GLib, Gio
         self._on_activate, self._on_status = on_activate, on_status
+        self._shortcuts = shortcuts
         self._bus = None
         self._session = None
         self._request_subscriptions = []
@@ -66,6 +101,13 @@ class GlobalShortcutsPortal:
         except Exception as exc:  # portal absence is a truthful, non-fatal state
             self._status(f"Global shortcuts unavailable: {exc}")
 
+    def update_shortcuts(self, shortcuts):
+        """Re-register portal bindings after the user saves shortcut settings."""
+        self.close()
+        self._closed = False
+        self._shortcuts = shortcuts
+        self.start()
+
     def _token(self):
         import secrets
         return "socketstream_" + secrets.token_hex(8)
@@ -92,9 +134,11 @@ class GlobalShortcutsPortal:
             PORTAL_BUS, PORTAL_IFACE, "Activated", PORTAL_PATH, None,
             self._Gio.DBusSignalFlags.NONE, self._activated,
         )
+        registrations = (global_shortcuts_for(self._shortcuts)
+                         if self._shortcuts is not None else DEFAULT_GLOBAL_SHORTCUTS)
         shortcuts = [(item.action, {"description": self._GLib.Variant("s", item.description),
                                      "preferred_trigger": self._GLib.Variant("s", item.trigger)})
-                     for item in DEFAULT_GLOBAL_SHORTCUTS]
+                     for item in registrations]
         try:
             result = self._bus.call_sync(
                 PORTAL_BUS, PORTAL_PATH, PORTAL_IFACE, "BindShortcuts",

@@ -314,7 +314,8 @@ def create_window():
             if session.session_type == "wayland":
                 from global_shortcuts import GlobalShortcutsPortal
                 self._global_shortcuts = GlobalShortcutsPortal(
-                    GLib, Gio, self._run_portal_shortcut, self._global_shortcut_status)
+                    GLib, Gio, self._run_portal_shortcut, self._global_shortcut_status,
+                    self.shortcuts)
                 self._global_shortcuts.start()
             self._fill_shortcut_form()
             self.preview_appearance()
@@ -834,6 +835,8 @@ def create_window():
                 self.feedback(self.shortcut_message, f"Could not save shortcuts: {exc}", error=True)
                 return
             self._install_shortcuts(shortcut_map, enabled)
+            if self._global_shortcuts is not None:
+                self._global_shortcuts.update_shortcuts(shortcut_map)
             self._fill_shortcut_form()
             self.feedback(self.shortcut_message, "Shortcuts saved and applied." if enabled else "Saved · Shortcuts disabled.")
 
