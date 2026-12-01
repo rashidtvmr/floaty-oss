@@ -22,4 +22,4 @@ def test_identified_launcher_uses_private_tmp_and_serializes_startup():
     assert 'export TMPDIR="$TMPROOT" TEMP="$TMPROOT" TMP="$TMPROOT"' in script
     assert 'exec 9>"$LOCKFILE"' in script
     assert "flock -n 9" in script
-    assert "--wait" in script
+    assert "--wait" not in script  # Scope commands run synchronously already.

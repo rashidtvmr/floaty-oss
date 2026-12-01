@@ -37,5 +37,5 @@ if ! command -v systemd-run >/dev/null 2>&1; then
 fi
 
 export TMPDIR="$TMPROOT" TEMP="$TMPROOT" TMP="$TMPROOT"
-exec systemd-run --user --scope --quiet --collect --wait --unit="$UNIT" \
+exec systemd-run --user --scope --quiet --collect --unit="$UNIT" \
     --working-directory="$ROOT" -- "$APPCTL" socket-stream start
