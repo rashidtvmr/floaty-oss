@@ -590,6 +590,23 @@ class WaylandForegroundTests(unittest.TestCase):
             self.assertIs(helper.select_foreground(desktop, FakeAtspi), target)
             self.assertEqual(helper.extract(desktop, FakeAtspi), "Explicitly selected question")
 
+    def test_pinned_read_skips_remote_state_on_unrelated_bus(self):
+        other = native_node("application", "/app", bus=":1.999")
+        other.get_state_set = mock.Mock(side_effect=RuntimeError("unresponsive client"))
+        target = native_node("frame", "/window/selected")
+        desktop = FakeNode("desktop", children=[other, FakeNode("application", children=[target])])
+        with mock.patch.dict(os.environ, {"SOCKET_STREAM_ATSPI_TARGET": helper.window_identity(target)}):
+            self.assertIs(helper.select_foreground(desktop, FakeAtspi), target)
+        other.get_state_set.assert_not_called()
+
+    def test_pinned_read_rejects_malformed_identity_without_scanning_apps(self):
+        unrelated = native_node("application", "/app", bus=":1.999")
+        unrelated.get_state_set = mock.Mock(side_effect=RuntimeError("unresponsive client"))
+        with mock.patch.dict(os.environ, {"SOCKET_STREAM_ATSPI_TARGET": "not-json"}):
+            with self.assertRaisesRegex(RuntimeError, "Selected question window is unavailable"):
+                helper.select_foreground(FakeNode("desktop", children=[unrelated]), FakeAtspi)
+        unrelated.get_state_set.assert_not_called()
+
     def test_unreadable_active_window_role_blocks_stale_background_focus(self):
         for mode in ("text", "tree"):
             for background_states in ((), ("ACTIVE",)):

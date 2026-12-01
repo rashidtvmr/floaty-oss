@@ -269,7 +269,24 @@ def select_foreground(desktop, atspi):
     # No X11 active-window query is needed.
     applications = []
     compositor_applications = []
+    target = os.environ.get("SOCKET_STREAM_ATSPI_TARGET")
+    pinned_bus = None
+    if target is not None:
+        try:
+            identity = json.loads(target)
+            pinned_bus = identity[0] if (isinstance(identity, list) and len(identity) == 2
+                                         and isinstance(identity[0], str)
+                                         and identity[0].startswith(":")) else None
+        except (TypeError, ValueError, IndexError):
+            pinned_bus = None
+        if pinned_bus is None:
+            raise RuntimeError("Selected question window is unavailable. Stop and choose the window again; no other window was read.")
     for app in children(desktop):
+        # Bus identity is local proxy metadata. Avoid remote state/name/child
+        # calls to unrelated applications when the caller pinned a window.
+        bus = getattr(getattr(app, "app", None), "bus_name", None)
+        if target is not None and bus and bus != pinned_bus:
+            continue
         if has_state(app, "DEFUNCT", atspi):
             continue
         if safe_name(app).lower() in COMPOSITOR_APPLICATIONS:
@@ -286,7 +303,6 @@ def select_foreground(desktop, atspi):
     top_level = [(app, node, safe_role(node, fallback=None)) for app in applications for node in children(app)
                  if not has_state(node, "DEFUNCT", atspi)]
     frames = [(app, node) for app, node, role in top_level if role in ("frame", "window", "dialog")]
-    target = os.environ.get("SOCKET_STREAM_ATSPI_TARGET")
     active_frames = [(app, frame) for app, frame in frames if has_state(frame, "ACTIVE", atspi)]
     active_applications = [app for app in applications if has_state(app, "ACTIVE", atspi)]
     if target is None:
