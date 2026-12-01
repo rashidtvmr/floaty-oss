@@ -1161,7 +1161,11 @@ impl ScreenReader {
                 }
             }
             ReadingPlan::TryOcr | ReadingPlan::TryRegionOcr => {
-                self.record("ocr_attempt", "ocr", Some("frame"), &[]);
+                // No `ocr_attempt` here: recording it before the capture runs
+                // emitted a duplicate alongside `ocr_captured_frame`, and a
+                // phantom attempt (with no matching `ocr_result`) whenever the
+                // approved capture failed. The attempt is recorded only once,
+                // when the OCR engine actually runs on a captured frame.
                 let screenshot = match self.capture_frame() {
                     Ok(path) => path,
                     Err(message) => {
@@ -1760,6 +1764,39 @@ mod tests {
         assert!(lines.contains("\"plan\":\"use_accessible\""));
         assert!(lines.contains("\"plan\":\"try_ocr\""));
         assert!(!lines.contains("question"));
+    }
+
+    #[test]
+    fn capture_failure_never_reports_a_phantom_ocr_attempt() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut reader =
+            ScreenReader::start(true, false, false, false, cache_options(), 4).expect("reader");
+        reader.set_diagnostics(DiagnosticLog::for_session_in(
+            "practice-diagnostics",
+            directory.path(),
+        ));
+        // Revoke capture so the approved capture source fails deterministically
+        // (PermissionDenied is checked before any platform capture backend).
+        reader.session.stop();
+        assert!(!reader.session.may_capture());
+        // A pixel-only plan (TryOcr) whose capture fails must not claim OCR ran.
+        let reading = reader.read_tree_result(Err(AccessibilityError::Backend(
+            "accessibility backend gone".into(),
+        )));
+        assert!(
+            matches!(reading, Reading::OcrFailed(_)),
+            "a failed capture surfaces as OcrFailed"
+        );
+        let lines = std::fs::read_to_string(directory.path().join("engine-diagnostics.jsonl"))
+            .expect("read diagnostics");
+        assert!(
+            !lines.contains("\"event\":\"ocr_attempt\""),
+            "OCR never ran, so no ocr_attempt may be recorded:\n{lines}"
+        );
+        assert!(
+            lines.contains("\"event\":\"capture_error\""),
+            "the capture failure itself is still recorded:\n{lines}"
+        );
     }
 
     #[test]
