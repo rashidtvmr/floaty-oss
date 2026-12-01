@@ -88,6 +88,8 @@ def live_start_args(audio, screen, provider, interval=5, force_ocr=False,
                 # Keep OCR local: do not attach captured pixels to provider
                 # requests. OCR text remains available for answering.
                 args.append("--no-vision")
+            if portal:
+                args.append("--portal")
         return args
     args = observe_args(provider, interval)
     args[0] = "observe-live"

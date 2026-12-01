@@ -35,6 +35,10 @@ class UnifiedStartTests(unittest.TestCase):
         self.assertEqual(combined[0], "audio-live")
         self.assertIn("--read-screen", combined)
         self.assertNotIn("observe-live", combined)
+        chosen = build(True, True, "mock", force_ocr=True, portal=True)
+        self.assertIn("--portal", chosen)
+        self.assertIn("--no-vision", chosen)
+        self.assertNotIn("--portal", build(True, False, "mock", portal=True))
         launches = []
         self.assertFalse(GTK.start_if_consented(True, False, False, audio, launches.append))
         self.assertEqual(launches, [])
