@@ -44,7 +44,7 @@ let defaultShortcutBindings: [String: String] = [
     "toggle_overlay": "ctrl+alt+o",
     "show_overlay": "ctrl+alt+shift+o",
     "hide_overlay": "ctrl+alt+h",
-    "copy_answer": "ctrl+alt+c",
+    "copy_answer": "ctrl+alt+shift+c",
     "compact_toggle": "ctrl+alt+m",
     "toggle_stealth": "ctrl+alt+k",
     "open_settings": "ctrl+alt+comma",

@@ -26,7 +26,7 @@ under Sources.
   the captured accessibility tree. Model content is never executed.
 - Answers follow the bottom during streaming only if the reader is already at
   the bottom. Reading higher in a long answer preserves that scroll position.
-  **Ctrl+Alt+Up** and **Ctrl+Alt+Down** move one readable page (80% of the
+  **Ctrl+Alt+PageUp** and **Ctrl+Alt+PageDown** move one readable page (80% of the
   viewport, at least 40 px) and clamp at both ends; a scroll taken while an
   answer streams is not undone by a pending render.
 - Background opacity defaults to **90%**, configurable **55–100%**. Text stays
@@ -52,7 +52,7 @@ under Sources.
 - Map fades are **140 ms**, stack/revealer transitions **160 ms**, and button
   transitions **120 ms**. Reduced motion and GTK's animation preference disable
   these effects. There is no perpetual typing animation.
-- All seventeen Linux shortcuts can be typed or recorded in-app. Their scope is
+- All twenty-two Linux shortcuts can be typed or recorded in-app. Their scope is
   the focused **control window**. Save applies immediately; Reset edits the form
   until saved. See [SHORTCUTS.md](SHORTCUTS.md) for defaults and persistence.
 
@@ -89,8 +89,8 @@ uses the existing XWayland dock path.
 
 1. CSS/layout, all workspace pages and compact reading space.
 2. Shared pin/history state, new-question counts, transcript and copied Markdown.
-3. Long-answer scroll retention, horizontal code access, both Ctrl+Alt arrow
-   shortcuts on the panel and control window, page-step math, top/bottom
+3. Long-answer scroll retention, horizontal code access, Ctrl+Alt+PageUp/Down
+   and Ctrl+Alt+Home/End on the panel and control window, page-step math, top/bottom
    boundaries, focus in the answer/prompt, disable and rebinding, and the
    stream-restore race that could undo a keyboard scroll.
 4. Appearance preview, Save, reduced motion and GTK animation preference.

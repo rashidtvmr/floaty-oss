@@ -6,7 +6,7 @@ A permission-based, lightweight screen-text and audio assistant for **coding pra
 
 **Status:** Rust CLI, native macOS GUI and offline Ollama/Whisper tests pass. Linux
 GTK now has a light workspace, translucent reading panel, pinned Q&A history and
-seventeen editable **in-app** shortcuts. The native GTK layout and process flows
+twenty-two editable **in-app** shortcuts. The native GTK layout and process flows
 are tested on Ubuntu GNOME/XWayland and Xvfb; see
 [the UI design and verification record](docs/READABLE-ANSWER-UI.md). The private
 GNOME capture runtime is active and the user confirmed working sharing exclusion;

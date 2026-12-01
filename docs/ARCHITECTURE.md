@@ -28,7 +28,7 @@ Low-overhead Rust desktop assistant for coding practice, accessibility assistanc
   are preserved. The role-free display is used to assess text coverage.
 - `A11yTree::image_regions` returns image/graphic nodes worth OCR, largest first and bounded by the budget. This is what makes region OCR resource-efficient: instead of OCR-ing a whole frame, `ocr.rs` crops only those rectangles (`sips`/`magick`/`convert`) and runs Tesseract on them, with a small bounded cache keyed by screenshot path and region. If no crop tool exists it returns an error rather than silently OCR-ing the whole screen. OCR remains opt-in.
 - `crates/socket_stream_core/src/config.rs` reads a JSON config from `$SOCKET_STREAM_CONFIG`, else `$XDG_CONFIG_HOME/socket_stream/config.json`, else `~/.config/socket_stream/config.json`. It controls the a11y mode and budget, the OCR policy, the shortcut bindings and the overlay defaults. A missing file means defaults; a malformed file is reported, never silently ignored. CLI flags override the file, which overrides the defaults.
-- `crates/socket_stream_core/src/shortcuts.rs` holds seventeen stable action names and their accelerators (Linux set includes five Q&A actions; macOS currently implements 12), parses and validates bindings, and reports platform notes. The desktop shells register them with their own toolkits; out-of-focus global grabs require the desktop's own hotkey tool and the app never installs a grab silently. Every shortcut is also reachable from the UI without a keyboard.
+- `crates/socket_stream_core/src/shortcuts.rs` holds twenty-two stable action names and their accelerators (Linux set includes five Q&A actions; macOS currently implements 12), parses and validates bindings, and reports platform notes. The desktop shells register them with their own toolkits; out-of-focus global grabs require the desktop's own hotkey tool and the app never installs a grab silently. Every shortcut is also reachable from the UI without a keyboard.
 - Linux shortcut/appearance saves and Rust shortcut resets share a POSIX `flock`
   on `<config>.lock`, no-follow regular-file reads and atomic `0600` replacement.
   They merge against the current JSON under the lock, retaining unrelated and
@@ -118,7 +118,7 @@ The next changes need their own implementation and runtime evidence:
   turn gate suppresses interviewee answers before model dispatch and retains
   bounded question/answer context for explicit clarification. Mixed-source
   diarization and simultaneous microphone/playback capture are not implemented.
-- `Gtk.AccelGroup` registers all seventeen actions on the control window only.
+- `Gtk.AccelGroup` registers all twenty-two actions on the control window only.
   The shortcut editor suppresses dispatch during recording/entry edits, validates
   duplicates and applies changes on Save. Appearance previews are immediate and
   become persistent on Save. See [READABLE-ANSWER-UI.md](READABLE-ANSWER-UI.md).

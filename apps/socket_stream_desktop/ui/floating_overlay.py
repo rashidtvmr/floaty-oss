@@ -1572,6 +1572,13 @@ class FloatingOverlay:
         self.window.hide()
         return False
 
+    def set_capture_hint(self, accelerator=None):
+        """Name the resolved Capture shortcut in the Capture button tooltip."""
+        hint = f" · shortcut {accelerator}" if accelerator else ""
+        self.capture_button.set_tooltip_text(
+            "Read the screen now and answer what is on it "
+            f"(accessibility first, screenshot fallback){hint}")
+
     def _cancel_fade(self):
         if getattr(self, "_fade_tick", None) is not None:
             self.window.remove_tick_callback(self._fade_tick)
@@ -1942,14 +1949,34 @@ class FloatingOverlay:
         """Scroll one readable page without changing the selected answer.
 
         Uses 80% of the visible page (minimum 40 px) and clamps to the real
-        bounds. Both directions are exposed as ``Ctrl+Alt+Up``
-        (``scroll_answer_up``) and ``Ctrl+Alt+Down`` (``scroll_answer_down``).
+        bounds. Exposed as ``Ctrl+Alt+PageUp`` (``scroll_answer_up``) and
+        ``Ctrl+Alt+PageDown`` (``scroll_answer_down``).
         """
         adjustment = self.answer_scroll.get_vadjustment()
         self._scroll_epoch += 1
         step = max(40.0, adjustment.get_page_size() * 0.8)
-        maximum = max(adjustment.get_lower(), adjustment.get_upper() - adjustment.get_page_size())
+        maximum = self._answer_scroll_bottom(adjustment)
         adjustment.set_value(max(adjustment.get_lower(), min(maximum, adjustment.get_value() + direction * step)))
+        return True
+
+    @staticmethod
+    def _answer_scroll_bottom(adjustment):
+        """Real last readable position: upper minus the visible page."""
+        return max(adjustment.get_lower(),
+                   adjustment.get_upper() - adjustment.get_page_size())
+
+    def scroll_answer_to_top(self):
+        """``Ctrl+Alt+Home``: jump to the first readable line."""
+        adjustment = self.answer_scroll.get_vadjustment()
+        self._scroll_epoch += 1
+        adjustment.set_value(adjustment.get_lower())
+        return True
+
+    def scroll_answer_to_bottom(self):
+        """``Ctrl+Alt+End``: jump to the last readable line."""
+        adjustment = self.answer_scroll.get_vadjustment()
+        self._scroll_epoch += 1
+        adjustment.set_value(self._answer_scroll_bottom(adjustment))
         return True
 
     def _on_compact(self, button):

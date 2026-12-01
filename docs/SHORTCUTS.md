@@ -2,18 +2,25 @@
 
 **Ticket:** `HOTKEYS-008` · **Contract:** [A11Y-TREE-SHORTCUTS.md](A11Y-TREE-SHORTCUTS.md), section 3
 
-Linux GTK implements **nineteen editable in-app actions**. They work while the
-control window or answer panel is focused. macOS retains twelve Swift actions. See
-[UI verification](READABLE-ANSWER-UI.md) for the exact tested scope.
+Linux GTK implements **twenty-two editable in-app actions**. They work from the
+control window and from the answer panel once it holds keyboard focus. macOS
+retains twelve Swift actions. See [UI verification](READABLE-ANSWER-UI.md) for
+the exact tested scope.
 
-**Ctrl+Alt+Up** (`scroll_answer_up`) and **Ctrl+Alt+Down** (`scroll_answer_down`)
-scroll the Linux answer by a readable page: 80% of the visible page, at least
-40 px, clamped at the first and last page so neither direction can overscroll.
-Both can be rebound in Keyboard shortcuts. Scrolling never changes the selected
-question. Mouse wheel/trackpad scrolling works over the answer even with cursor
-blending on. Out-of-focus use requires user-managed desktop shortcut bindings;
-the app installs no global key grab. Native macOS does not yet implement these
-two actions.
+**Ctrl+Alt+PageUp** (`scroll_answer_up`) and **Ctrl+Alt+PageDown**
+(`scroll_answer_down`) scroll the Linux answer by a readable page: 80% of the
+visible page, at least 40 px, clamped at the first and last page so neither
+direction can overscroll. **Ctrl+Alt+Home** (`scroll_answer_top`) and
+**Ctrl+Alt+End** (`scroll_answer_bottom`) jump to the real first and last
+readable line. **Ctrl+Alt+C** (`capture_screen`) is the existing **Capture**
+button: it reads the screen once under the same consent prompt and starts no
+session. `copy_answer` moved to **Ctrl+Alt+Shift+C**.
+
+All of these can be rebound in Keyboard shortcuts. Scrolling never changes the
+selected question. Mouse wheel/trackpad scrolling works over the answer even
+with cursor blending on. Out-of-focus use requires user-managed desktop shortcut
+bindings or a compositor/portal global binding; this build registers only in-app
+accelerators. Native macOS does not yet implement the scroll or capture actions.
 
 ## Actions and defaults
 
@@ -25,7 +32,7 @@ two actions.
 | `toggle_overlay` | `Ctrl+Alt+O` | Show the panel (legacy show-only behavior) | **Open answer panel** |
 | `show_overlay` | `Ctrl+Alt+Shift+O` | Show the answer panel | **Open answer panel** |
 | `hide_overlay` | `Ctrl+Alt+H` | Remind the user to close the panel explicitly | **Close panel** icon performs the close |
-| `copy_answer` | `Ctrl+Alt+C` | Copy the displayed answer, including Markdown | **Copy answer** icon |
+| `copy_answer` | `Ctrl+Alt+Shift+C` | Copy the displayed answer, including Markdown | **Copy answer** icon |
 | `compact_toggle` | `Ctrl+Alt+M` | Toggle the compact reading layout | **Compact layout** icon |
 | `toggle_stealth` | `Ctrl+Alt+K` | Toggle keep-above/taskbar window hints; capture rules are separate | **Capture sources → Stealth overlay** |
 | `open_settings` | `Ctrl+Alt+Comma` | Open Appearance | **Appearance** / panel settings icon |
@@ -36,8 +43,17 @@ two actions.
 | `previous_question` | `Ctrl+Alt+Left` | Pin the preceding retained pair | Select an earlier history row |
 | `next_question` | `Ctrl+Alt+Right` | Pin the next retained pair | Select a later history row |
 | `follow_latest` | `Ctrl+Alt+L` | Unpin and follow the newest question | **Follow latest** / **N new · Latest** |
+| `scroll_answer_up` | `Ctrl+Alt+PageUp` | Scroll one readable page up | Scroll the answer |
+| `scroll_answer_down` | `Ctrl+Alt+PageDown` | Scroll one readable page down | Scroll the answer |
+| `scroll_answer_top` | `Ctrl+Alt+Home` | Jump to the first readable line | Scroll the answer |
+| `scroll_answer_bottom` | `Ctrl+Alt+End` | Jump to the last readable line | Scroll the answer |
 
-The five Q&A actions at the bottom of the table are Linux-only. On macOS,
+The ten Linux-only actions are `capture_screen`, `listen_audio`, `pin_question`,
+`previous_question`, `next_question`, `follow_latest`, and the four scroll
+actions. The scroll defaults
+avoid `Ctrl+Alt+Up`/`Ctrl+Alt+Down`: GNOME's workspace switching owns those (and
+`Ctrl+Alt+Left`/`Ctrl+Alt+Right`) and consumes them before an application sees
+the key, whether or not SocketStream is focused. On macOS,
 `open_settings` keeps its provider-settings behavior. On Linux, configure a
 provider through **Session → AI provider → Configure**.
 
@@ -100,8 +116,14 @@ Rules:
 - An accelerator is `modifier+...+key`, with exactly one key. Modifiers are
   `ctrl`/`control`, `alt`/`opt`/`option`, `shift`, and `meta`/`cmd`/`super`/`win`.
 - Linux/Rust keys: letters, digits, `f1`–`f24`, `left`, `right`, `up`, `down`,
-  `space`, `comma`, `period`, `slash`, `semicolon`, `apostrophe`, `minus`, `equals`,
-  `tab`, `enter`, `escape`, `backspace`. Arrow bindings are unsupported on Swift.
+  `pageup`/`page_up`, `pagedown`/`page_down`, `home`, `end`, `space`, `comma`,
+  `period`, `slash`, `semicolon`, `apostrophe`, `minus`, `equals`, `tab`,
+  `enter`, `escape`, `backspace`. Arrow, Page and Home/End bindings are
+  unsupported on Swift.
+- A saved value identical to an older default (`ctrl+alt+up`/`ctrl+alt+down` for
+  the scroll actions, `ctrl+alt+c` for `copy_answer`) is upgraded in memory when
+  the config loads and is written by the next Save. Any other custom value is
+  preserved. The config file is never rewritten silently.
 - On Linux, portable Meta/Cmd/Super/Win means the physical **Super** key.
 - Duplicates and invalid entries are rejected. The CLI reports malformed config;
   desktop shortcut loading falls back to defaults so the app remains usable.
@@ -145,7 +167,7 @@ refused. Correct the reported JSON error before saving again.
 
 `save_config_file(bindings, enabled=True)` writes a **full shortcut snapshot**:
 omitted actions take their defaults and the binding map is replaced. GTK passes
-all nineteen entries and the enable toggle. Rust `Config::save()` writes all
+all twenty-two entries and the enable toggle. Rust `Config::save()` writes all
 typed fields while retaining unknown fields recursively; its binding map is also
 a snapshot. `hotkeys init --force` only resets bindings and enables them.
 
@@ -187,18 +209,22 @@ that check, and native Wayland sessions cannot use this X11 grab path.
 ### Linux — Wayland
 
 Out-of-focus shortcuts need compositor settings or the
-`org.freedesktop.portal.GlobalShortcuts` portal. SocketStream does not register
-with that portal. In-app shortcuts operate while the control window is focused,
-or while the panel holds keyboard focus after an explicit click; GNOME uses the
-app's XWayland window. There is no IPC or CLI command that scrolls the answer, so
-the portal is the only honest route to out-of-focus scrolling, and native Wayland
-compositor-specific global registration remains unimplemented.
+`org.freedesktop.portal.GlobalShortcuts` portal. This build registers only
+in-app accelerators: Ctrl+Alt+C, the page/Home/End scroll keys and the rest work
+while the control window is focused or while the panel holds keyboard focus
+after an explicit click (GNOME runs the app through XWayland). The host portal is
+not a promise of availability: Ubuntu GNOME currently exposes
+`org.freedesktop.portal.GlobalShortcuts.CreateSession`, but a binding still needs
+the user's opt-in consent in the portal dialog, so no shortcut is delivered
+while Chrome is foreground until that global binding exists. There is no IPC or
+CLI command that scrolls the answer.
 
 ### macOS
 
 Swift exposes the original twelve actions through an `NSMenu` **Shortcuts** menu
-and one `NSEvent.addGlobalMonitorForEvents(matching: .keyDown)` monitor. The five
-Q&A actions and arrow-key bindings are not implemented there. Accessibility
+and one `NSEvent.addGlobalMonitorForEvents(matching: .keyDown)` monitor. The ten
+Linux-only actions (`capture_screen`, the scroll actions and the five Q&A
+actions) and their keys are not implemented there. Accessibility
 permission may be needed for the global monitor, which observes rather than
 consumes events. Physical out-of-focus verification remains platform-specific;
 the Linux UI checks do not establish macOS behavior.

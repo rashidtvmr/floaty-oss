@@ -4,8 +4,9 @@
 
 The answer reading surface now accepts mouse-wheel/trackpad input even with
 cursor blending enabled; only the surrounding background passes through.
-**Ctrl+Alt+Up / Ctrl+Alt+Down** scroll the answer by a page in the Linux control
-window or focused answer panel. These are configurable under Keyboard shortcuts.
+**Ctrl+Alt+PageUp / Ctrl+Alt+PageDown** scroll the answer by a page in the Linux
+control window or focused answer panel; **Ctrl+Alt+Home / Ctrl+Alt+End** jump to
+its top and bottom. These are configurable under Keyboard shortcuts.
 Out-of-focus use still requires user-managed desktop shortcut registration.
 
 Combined audio+screen sessions now detect screen questions independently of

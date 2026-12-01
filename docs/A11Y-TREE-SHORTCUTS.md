@@ -326,13 +326,13 @@ tool exists.
 
 ### 3.1 Actions (stable names, used in config and CLI)
 
-`start`, `stop`, `pause_resume`, `toggle_overlay`, `show_overlay`, `hide_overlay`,
+`start`, `stop`, `capture_screen`, `pause_resume`, `toggle_overlay`, `show_overlay`, `hide_overlay`,
 `copy_answer`, `compact_toggle`, `toggle_stealth`, `open_settings`, `refresh_question`, `quit`,
 `listen_audio`, `pin_question`, `previous_question`, `next_question`, `follow_latest`,
-`scroll_answer_up`, `scroll_answer_down`.
+`scroll_answer_up`, `scroll_answer_down`, `scroll_answer_top`, `scroll_answer_bottom`.
 
-The shared Rust/Python contract has nineteen actions; macOS Swift implements
-the original twelve. The seven Q&A/scroll actions and arrow-key bindings are Linux-only.
+The shared Rust/Python contract has twenty-two actions; macOS Swift implements
+the original twelve. The ten Q&A/scroll/capture actions and arrow-key bindings are Linux-only.
 
 `hide_overlay` is the "hide the app from screen" action. In the Linux GTK shell,
 the shortcut is intentionally show-only/reminder behavior: closing requires
@@ -342,7 +342,7 @@ Focus and screen-share state never automatically hide or restore it.
 ### 3.2 Rust contract — `crates/socket_stream_core/src/shortcuts.rs` (new)
 
 ```rust
-pub const ACTIONS: [&str; 19] = [ ... ]; // the names above, in order
+pub const ACTIONS: [&str; 22] = [ ... ]; // the names above, in order
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Accelerator {
@@ -392,11 +392,12 @@ Default bindings (also written to a fresh config file):
 |---|---|
 | start | `ctrl+alt+s` |
 | stop | `ctrl+alt+x` |
+| capture_screen | `ctrl+alt+c` |
 | pause_resume | `ctrl+alt+p` |
 | toggle_overlay | `ctrl+alt+o` |
 | show_overlay | `ctrl+alt+shift+o` |
 | hide_overlay | `ctrl+alt+h` |
-| copy_answer | `ctrl+alt+c` |
+| copy_answer | `ctrl+alt+shift+c` |
 | compact_toggle | `ctrl+alt+m` |
 | toggle_stealth | `ctrl+alt+k` |
 | open_settings | `ctrl+alt+comma` |
@@ -407,8 +408,18 @@ Default bindings (also written to a fresh config file):
 | previous_question | `ctrl+alt+left` |
 | next_question | `ctrl+alt+right` |
 | follow_latest | `ctrl+alt+l` |
-| scroll_answer_up | `ctrl+alt+up` |
-| scroll_answer_down | `ctrl+alt+down` |
+| scroll_answer_up | `ctrl+alt+pageup` |
+| scroll_answer_down | `ctrl+alt+pagedown` |
+| scroll_answer_top | `ctrl+alt+home` |
+| scroll_answer_bottom | `ctrl+alt+end` |
+
+`pageup`/`pagedown` also accept the `page_up`/`page_down` spellings; both
+collapse onto one key for duplicate checks. The scroll defaults deliberately
+avoid `Ctrl+Alt+Up`/`Ctrl+Alt+Down` because GNOME grabs those (and
+`Ctrl+Alt+Left`/`Ctrl+Alt+Right`) for workspace switching before an application
+sees them. A saved value identical to an older default (arrow scroll or
+`Ctrl+Alt+C` for copy) is upgraded in memory on load and written on the next
+Save; any other custom value is preserved.
 
 ### 3.3 CLI — `apps/socket_stream/src/hotkeys.rs` (new)
 
@@ -427,7 +438,7 @@ Default bindings (also written to a fresh config file):
 
 - `apps/socket_stream_desktop/ui/shortcuts.py` (new, pure stdlib): parse accelerators, hold the
   action -> callback map, and dispatch a key event. GTK-agnostic so it is unit testable.
-- `linux-gtk.py`: register nineteen GTK accelerators (`Gtk.AccelGroup`) on the
+- `linux-gtk.py`: register twenty-two GTK accelerators (`Gtk.AccelGroup`) on the
   control window and answer panel and provide a Shortcuts page with recording, validation,
   enable/disable, Save and Reset. Save applies immediately; Reset edits the form
   until saved. `open_settings` opens Appearance. `hide_overlay` retains its

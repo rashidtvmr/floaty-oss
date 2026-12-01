@@ -998,14 +998,25 @@ class WorkspaceChecks(unittest.TestCase):
     def test_scroll_shortcuts_both_directions_boundaries_and_focus(self):
         adjustment = self._long_scroll_answer()
         modifiers = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.MOD1_MASK
-        self.assertEqual(self.app.shortcuts.accelerator_for("scroll_answer_up").display(), "Ctrl+Alt+Up")
-        self.assertEqual(self.app.shortcuts.accelerator_for("scroll_answer_down").display(), "Ctrl+Alt+Down")
+        for action, display in (
+            ("scroll_answer_up", "Ctrl+Alt+PageUp"),
+            ("scroll_answer_down", "Ctrl+Alt+PageDown"),
+            ("scroll_answer_top", "Ctrl+Alt+Home"),
+            ("scroll_answer_bottom", "Ctrl+Alt+End"),
+        ):
+            self.assertEqual(self.app.shortcuts.accelerator_for(action).display(), display)
 
         def press(window, key):
             return Gtk.accel_groups_activate(window, key, modifiers)
 
         def bottom():
             return max(adjustment.get_lower(), adjustment.get_upper() - adjustment.get_page_size())
+
+        # Unmodified Home/End/Page keys are never registered, so ordinary text
+        # editing keeps them.
+        for key in (Gdk.KEY_Home, Gdk.KEY_End, Gdk.KEY_Page_Up, Gdk.KEY_Page_Down):
+            self.assertFalse(Gtk.accel_groups_activate(self.panel.window, key, Gdk.ModifierType(0)))
+            self.assertFalse(Gtk.accel_groups_activate(self.app, key, Gdk.ModifierType(0)))
 
         # The panel is non-activating by default; it accepts keyboard focus
         # only after an explicit click on the prompt or selectable answer.
@@ -1015,43 +1026,60 @@ class WorkspaceChecks(unittest.TestCase):
         self.panel.restore_nonactivating()
         self.assertFalse(self.panel.window.get_accept_focus())
 
-        # Top boundary: Up is consumed but never moves above the start.
+        # Top boundary: Page Up is consumed but never moves above the start.
         adjustment.set_value(0)
         pump()
-        self.assertTrue(press(self.panel.window, Gdk.KEY_Up))
+        self.assertTrue(press(self.panel.window, Gdk.KEY_Page_Up))
         self.assertEqual(adjustment.get_value(), 0)
-        self.assertTrue(press(self.app, Gdk.KEY_Up))
+        self.assertTrue(press(self.app, Gdk.KEY_Page_Up))
         self.assertEqual(adjustment.get_value(), 0)
 
-        # Down from the top moves one readable page (80% of the viewport).
+        # Page Down from the top moves one readable page (80% of the viewport).
         page = adjustment.get_page_size()
         step = max(40.0, page * 0.8)
         self.assertGreater(page, 100)
-        self.assertTrue(press(self.panel.window, Gdk.KEY_Down))
-        self.assertAlmostEqual(adjustment.get_value(), step, delta=1)
+        before = adjustment.get_value()
+        self.assertTrue(press(self.panel.window, Gdk.KEY_Page_Down))
+        after = adjustment.get_value()
+        self.assertAlmostEqual(after, step, delta=1)
+        print(f"Ctrl+Alt+PageDown: {before:.1f} -> {after:.1f} (page {page:.1f}, step {step:.1f})")
         self.assertEqual(self.panel._model.state.display_snapshot()["request_id"], "one",
                          "scrolling must not change the selected answer")
         self.assertFalse(self.panel._model.state.display_snapshot()["pinned"])
 
+        # Home and End jump to the real scroll bounds, not an approximation.
+        self.assertTrue(press(self.panel.window, Gdk.KEY_End))
+        self.assertAlmostEqual(adjustment.get_value(), bottom(), delta=1)
+        self.assertTrue(press(self.panel.window, Gdk.KEY_End))
+        self.assertAlmostEqual(adjustment.get_value(), bottom(), delta=1)
+        self.assertTrue(press(self.panel.window, Gdk.KEY_Home))
+        self.assertEqual(adjustment.get_value(), adjustment.get_lower())
+        self.assertTrue(press(self.panel.window, Gdk.KEY_Home))
+        self.assertEqual(adjustment.get_value(), adjustment.get_lower())
+
         # Bottom boundary: the last page stops exactly at upper - page_size and
-        # further Down presses are consumed without overscrolling.
+        # further Page Down presses are consumed without overscrolling.
         presses = 0
         while adjustment.get_value() < bottom() - 0.5 and presses < 500:
-            self.assertTrue(press(self.app if presses % 2 else self.panel.window, Gdk.KEY_Down))
+            self.assertTrue(press(self.app if presses % 2 else self.panel.window, Gdk.KEY_Page_Down))
             presses += 1
         self.assertAlmostEqual(adjustment.get_value(), bottom(), delta=1)
-        self.assertTrue(press(self.panel.window, Gdk.KEY_Down))
+        self.assertTrue(press(self.panel.window, Gdk.KEY_Page_Down))
         self.assertAlmostEqual(adjustment.get_value(), bottom(), delta=1)
 
-        # Up from the bottom moves back one page and reaches the top exactly.
-        self.assertTrue(press(self.panel.window, Gdk.KEY_Up))
-        self.assertAlmostEqual(adjustment.get_value(), max(0, bottom() - step), delta=1)
+        # Page Up from the bottom moves back one page and reaches the top
+        # exactly: report both directions with real adjustment values.
+        top = adjustment.get_value()
+        self.assertTrue(press(self.panel.window, Gdk.KEY_Page_Up))
+        moved = adjustment.get_value()
+        self.assertAlmostEqual(moved, max(0, bottom() - step), delta=1)
+        print(f"Ctrl+Alt+PageUp: {top:.1f} -> {moved:.1f}")
         presses = 0
         while adjustment.get_value() > 0.5 and presses < 500:
-            self.assertTrue(press(self.panel.window, Gdk.KEY_Up))
+            self.assertTrue(press(self.panel.window, Gdk.KEY_Page_Up))
             presses += 1
         self.assertEqual(adjustment.get_value(), 0)
-        self.assertTrue(press(self.panel.window, Gdk.KEY_Up))
+        self.assertTrue(press(self.panel.window, Gdk.KEY_Page_Up))
         self.assertEqual(adjustment.get_value(), 0)
 
         # Focus inside the answer view or the prompt entry still scrolls the
@@ -1062,34 +1090,114 @@ class WorkspaceChecks(unittest.TestCase):
         self.panel.answer.grab_focus()
         self.assertTrue(wait_for(self.panel.answer.has_focus, timeout=1200))
         adjustment.set_value(0)
-        self.assertTrue(press(self.panel.window, Gdk.KEY_Down))
+        self.assertTrue(press(self.panel.window, Gdk.KEY_Page_Down))
         self.assertGreater(adjustment.get_value(), 0)
         self.panel.prompt_entry.set_text("draft question")
         self.panel.prompt_entry.grab_focus()
         self.assertTrue(wait_for(self.panel.prompt_entry.has_focus, timeout=1200))
         adjustment.set_value(0)
-        self.assertTrue(press(self.panel.window, Gdk.KEY_Down))
+        self.assertTrue(press(self.panel.window, Gdk.KEY_Page_Down))
         self.assertGreater(adjustment.get_value(), 0)
         self.assertEqual(self.panel.prompt_entry.get_text(), "draft question")
 
         # Disabling shortcuts removes both windows' accelerators.
         self.app._install_shortcuts(controller.parse_bindings({}), False)
-        self.assertFalse(press(self.panel.window, Gdk.KEY_Down))
-        self.assertFalse(press(self.app, Gdk.KEY_Down))
+        self.assertFalse(press(self.panel.window, Gdk.KEY_Page_Down))
+        self.assertFalse(press(self.app, Gdk.KEY_Page_Down))
 
-        # Rebinding applies immediately and retires the old arrow keys.
+        # Rebinding applies immediately and retires the old page keys.
         self.app._install_shortcuts(controller.parse_bindings({
             "scroll_answer_up": "ctrl+alt+f7",
             "scroll_answer_down": "ctrl+alt+f8",
         }), True)
         adjustment.set_value(0)
-        self.assertFalse(press(self.panel.window, Gdk.KEY_Down))
+        self.assertFalse(press(self.panel.window, Gdk.KEY_Page_Down))
         self.assertTrue(Gtk.accel_groups_activate(self.panel.window, Gdk.KEY_F8, modifiers))
         self.assertGreater(adjustment.get_value(), 0)
         moved = adjustment.get_value()
         self.assertTrue(Gtk.accel_groups_activate(self.app, Gdk.KEY_F7, modifiers))
         self.assertLess(adjustment.get_value(), moved)
         self.app._install_shortcuts(controller.parse_bindings({}), True)
+
+    def test_capture_shortcut_equals_button_and_home_never_captures(self):
+        """Ctrl+Alt+C runs the existing Capture action exactly once; Home does not."""
+        adjustment = self._long_scroll_answer()
+        modifiers = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.MOD1_MASK
+        self.assertEqual(self.app.shortcuts.accelerator_for("capture_screen").display(),
+                         "Ctrl+Alt+C")
+        self.assertEqual(self.app.shortcuts.accelerator_for("copy_answer").display(),
+                         "Ctrl+Alt+Shift+C")
+        self.assertEqual(self.app.floating.capture_button.get_label(), "Capture")
+        self.assertIn("Ctrl+Alt+C", self.panel.capture_button.get_tooltip_text())
+        self.assertIsNone(self.app.proc, "capture shortcut must not start a session")
+
+        # Standalone capture uses the same consent prompt and one-shot CLI as
+        # the button; nothing is launched without confirmation.
+        asks = []
+        self.app.confirmation = lambda *_: True
+        self.app.run_cli = lambda args: asks.append(list(args)) or True
+        self.sequence = 0
+        self.assertFalse(self.app._stdin_live)
+        self.assertTrue(Gtk.accel_groups_activate(self.panel.window, Gdk.KEY_c, modifiers))
+        self.assertEqual(len(asks), 1, f"Ctrl+Alt+C capture count {len(asks)}")
+        self.assertEqual(asks[0][0], "ask")
+        self.assertIn("--read-screen", asks[0])
+        self.assertIn("--authorized", asks[0])
+
+        # The button performs the same single action.
+        self.panel.capture_button.clicked()
+        self.assertEqual(len(asks), 2)
+        self.assertEqual(asks[1][0], "ask")
+        self.assertIn("--read-screen", asks[1])
+
+        # Home scrolls to the top and never captures (the older Home=Capture
+        # proposal is gone).
+        adjustment.set_value(adjustment.get_upper() - adjustment.get_page_size())
+        pump()
+        self.assertTrue(Gtk.accel_groups_activate(self.panel.window, Gdk.KEY_Home, modifiers))
+        self.assertEqual(adjustment.get_value(), adjustment.get_lower())
+        self.assertEqual(len(asks), 2, "Ctrl+Alt+Home must not capture")
+        self.assertTrue(Gtk.accel_groups_activate(self.panel.window, Gdk.KEY_End, modifiers))
+        self.assertAlmostEqual(
+            adjustment.get_value(),
+            adjustment.get_upper() - adjustment.get_page_size(), delta=1)
+        self.assertEqual(len(asks), 2, "Ctrl+Alt+End must not capture")
+
+        # Declining consent still performs no capture.
+        self.app.confirmation = lambda *_: False
+        self.assertTrue(Gtk.accel_groups_activate(self.panel.window, Gdk.KEY_c, modifiers))
+        self.assertEqual(len(asks), 2, "declined capture must not launch the CLI")
+
+        # Inside a live session the same action writes one read-screen control
+        # line and still starts nothing.
+        lines = []
+
+        class _Stdin:
+            def write(self, text):
+                lines.append(text)
+
+            def flush(self):
+                pass
+
+        class _Live:
+            stdin = _Stdin()
+
+            @staticmethod
+            def poll():
+                return None
+
+        self.app.proc = _Live()
+        self.app._stdin_live = True
+        try:
+            self.assertTrue(Gtk.accel_groups_activate(self.app, Gdk.KEY_c, modifiers))
+            self.assertEqual(lines, ["read-screen\n"])
+            self.assertEqual(len(asks), 2)
+        finally:
+            self.app.proc = None
+            self.app._stdin_live = False
+        self.app._install_shortcuts(controller.parse_bindings({}), True)
+        self.assertEqual(self.app.shortcuts.accelerator_for("capture_screen").display(),
+                         "Ctrl+Alt+C")
 
     def test_pending_stream_restore_never_undoes_keyboard_scroll(self):
         adjustment = self._long_scroll_answer()
@@ -1117,7 +1225,12 @@ class WorkspaceChecks(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("SOCKET_STREAM_GTK_KEY_CHECKS") == "1",
                          "opt-in synthetic X11 key checks")
     def test_scroll_shortcuts_receive_real_key_events(self):
-        """Ctrl+Alt+Up/Down arrive as real X11 key events on both windows."""
+        """The five answer chords arrive as real X11 key events.
+
+        Ctrl+Alt+PageUp/PageDown scroll one page, Ctrl+Alt+Home/End jump to the
+        real bounds and Ctrl+Alt+C runs the existing Capture action. The plain
+        Home/Page keys stay with ordinary text editing.
+        """
         if os.environ.get("SOCKET_STREAM_GTK_UINPUT_FD"):
             self.skipTest("XTest focus path; uinput needs a compositor click")
         gi.require_version("GdkX11", "3.0")
@@ -1125,6 +1238,9 @@ class WorkspaceChecks(unittest.TestCase):
         from gtk_input import DesktopInput
 
         adjustment = self._long_scroll_answer()
+        asks = []
+        self.app.confirmation = lambda *_: True
+        self.app.run_cli = lambda args: asks.append(list(args)) or True
         screen = self.app.get_screen()
         device = DesktopInput(screen.get_width(), screen.get_height())
         try:
@@ -1142,30 +1258,60 @@ class WorkspaceChecks(unittest.TestCase):
                 self.assertTrue(wait_for(toplevel.has_toplevel_focus, timeout=1200),
                                 "test window did not receive X11 focus")
 
+            def bottom():
+                return max(adjustment.get_lower(),
+                           adjustment.get_upper() - adjustment.get_page_size())
+
             # The panel is non-activating until an explicit user gesture.
             self.panel.permit_focus()
             focus(self.panel.window, self.panel.window)
             adjustment.set_value(0)
-            chord("down")
+            starts = []
+            chord("pagedown")
             first = adjustment.get_value()
-            self.assertGreater(first, 0, "Ctrl+Alt+Down did not scroll the focused panel")
-            chord("down")
-            self.assertGreater(adjustment.get_value(), first, "second Ctrl+Alt+Down did not advance")
-            chord("up")
-            self.assertAlmostEqual(adjustment.get_value(), first, delta=2,
-                                   msg="Ctrl+Alt+Up did not restore the focused panel position")
+            self.assertGreater(first, 0, "Ctrl+Alt+PageDown did not scroll the focused panel")
+            chord("pagedown")
+            second = adjustment.get_value()
+            self.assertGreater(second, first, "second Ctrl+Alt+PageDown did not advance")
+            chord("pageup")
+            back = adjustment.get_value()
+            self.assertAlmostEqual(back, first, delta=2,
+                                   msg="Ctrl+Alt+PageUp did not restore the focused panel position")
+            print(f"real keys page down: 0 -> {first:.1f} -> {second:.1f}; "
+                  f"page up -> {back:.1f}", flush=True)
+
+            chord("end")
+            self.assertAlmostEqual(adjustment.get_value(), bottom(), delta=1,
+                                   msg="Ctrl+Alt+End did not reach the real bottom")
+            chord("home")
+            self.assertEqual(adjustment.get_value(), adjustment.get_lower(),
+                             "Ctrl+Alt+Home did not reach the real top")
+            self.assertEqual(asks, [], "Home/End/Page keys must never capture")
+            print(f"real keys End -> {bottom():.1f}; Home -> {adjustment.get_value():.1f}", flush=True)
+
+            chord("c")
+            self.assertEqual(len(asks), 1, f"Ctrl+Alt+C capture count {len(asks)}")
+            self.assertIn("--read-screen", asks[0])
+            print(f"real keys Ctrl+Alt+C: {len(asks)} capture request", flush=True)
             self.panel.restore_nonactivating()
 
-            # The control window carries the same accelerators.
+            # The control window carries the same five accelerators.
             server_time = GdkX11.x11_get_server_time(self.app.get_window())
             self.app.present_with_time(server_time)
             focus(self.app, self.app)
             adjustment.set_value(0)
-            chord("down")
+            chord("pagedown")
             self.assertGreater(adjustment.get_value(), 0,
-                               "Ctrl+Alt+Down did not scroll from the control window")
-            chord("up")
+                               "Ctrl+Alt+PageDown did not scroll from the control window")
+            chord("pageup")
             self.assertEqual(adjustment.get_value(), 0)
+            chord("end")
+            self.assertAlmostEqual(adjustment.get_value(), bottom(), delta=1)
+            chord("home")
+            self.assertEqual(adjustment.get_value(), 0)
+            chord("c")
+            self.assertEqual(len(asks), 2, "second capture shortcut must run one action")
+            self.assertEqual(starts, [])
         finally:
             device.close()
 

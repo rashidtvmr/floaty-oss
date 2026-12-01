@@ -29,6 +29,7 @@ from pathlib import Path
 ACTIONS = (
     "start",
     "stop",
+    "capture_screen",
     "pause_resume",
     "toggle_overlay",
     "show_overlay",
@@ -46,6 +47,8 @@ ACTIONS = (
     "follow_latest",
     "scroll_answer_up",
     "scroll_answer_down",
+    "scroll_answer_top",
+    "scroll_answer_bottom",
 )
 
 #: Default accelerator for each action. Must match ``shortcuts.rs`` and the
@@ -53,11 +56,12 @@ ACTIONS = (
 DEFAULT_BINDINGS = {
     "start": "ctrl+alt+s",
     "stop": "ctrl+alt+x",
+    "capture_screen": "ctrl+alt+c",
     "pause_resume": "ctrl+alt+p",
     "toggle_overlay": "ctrl+alt+o",
     "show_overlay": "ctrl+alt+shift+o",
     "hide_overlay": "ctrl+alt+h",
-    "copy_answer": "ctrl+alt+c",
+    "copy_answer": "ctrl+alt+shift+c",
     "compact_toggle": "ctrl+alt+m",
     "toggle_stealth": "ctrl+alt+k",
     "open_settings": "ctrl+alt+comma",
@@ -68,14 +72,27 @@ DEFAULT_BINDINGS = {
     "previous_question": "ctrl+alt+left",
     "next_question": "ctrl+alt+right",
     "follow_latest": "ctrl+alt+l",
+    "scroll_answer_up": "ctrl+alt+pageup",
+    "scroll_answer_down": "ctrl+alt+pagedown",
+    "scroll_answer_top": "ctrl+alt+home",
+    "scroll_answer_bottom": "ctrl+alt+end",
+}
+
+#: Values shipped by earlier releases that a later default replaced. A saved
+#: value identical to one of these is upgraded on load (GNOME grabs
+#: Ctrl+Alt+Up/Down for workspaces, and Ctrl+Alt+C is now Capture). Any other
+#: custom value is preserved untouched, and the file is not rewritten.
+LEGACY_DEFAULTS = {
     "scroll_answer_up": "ctrl+alt+up",
     "scroll_answer_down": "ctrl+alt+down",
+    "copy_answer": "ctrl+alt+c",
 }
 
 #: Friendly labels for UI.
 ACTION_LABELS = {
     "start": "Start observation",
     "stop": "Stop",
+    "capture_screen": "Capture screen",
     "pause_resume": "Pause/Resume",
     "toggle_overlay": "Toggle panel",
     "show_overlay": "Show panel",
@@ -93,6 +110,8 @@ ACTION_LABELS = {
     "follow_latest": "Follow latest",
     "scroll_answer_up": "Scroll answer up",
     "scroll_answer_down": "Scroll answer down",
+    "scroll_answer_top": "Scroll answer to top",
+    "scroll_answer_bottom": "Scroll answer to bottom",
 }
 
 #: Default appearance values (top-level desktop.appearance in config).
@@ -124,8 +143,13 @@ _MODIFIER_ALIASES = {
 _NAMED_KEYS = frozenset({
     "space", "comma", "period", "slash", "semicolon", "apostrophe",
     "minus", "equals", "tab", "enter", "escape", "backspace",
-    "left", "right", "up", "down",
+    "left", "right", "up", "down", "pageup", "pagedown", "page_up",
+    "page_down", "home", "end",
 })
+
+#: Accepted spellings collapsed to one canonical key name so aliases collide
+#: in duplicate checks instead of registering the same physical key twice.
+_KEY_ALIASES = {"page_up": "pageup", "page_down": "pagedown"}
 
 _MODIFIER_ORDER = ("ctrl", "alt", "shift", "meta")
 _MODIFIER_LABELS = {"ctrl": "Ctrl", "alt": "Alt", "shift": "Shift", "meta": "Meta"}
@@ -150,6 +174,9 @@ def _display_key(key):
         return key.upper()
     if key.startswith("f") and key[1:].isdigit():
         return key.upper()
+    if key in ("pageup", "pagedown", "home", "end"):
+        return {"pageup": "PageUp", "pagedown": "PageDown",
+                "home": "Home", "end": "End"}[key]
     return key[:1].upper() + key[1:]
 
 
@@ -204,7 +231,7 @@ class Accelerator:
                 raise ShortcutError(f"unknown key '{part}'")
             if key:
                 raise ShortcutError(f"accelerator has more than one key (found '{key}' and '{part}')")
-            key = part
+            key = _KEY_ALIASES.get(part, part)
         if not key:
             raise ShortcutError("accelerator needs exactly one non-modifier key")
         return cls(ctrl=ctrl, alt=alt, shift=shift, meta=meta, key=key)
@@ -356,8 +383,12 @@ def parse_bindings(mapping):
             raise ShortcutError(f"unknown action '{action}'")
         if isinstance(value, Accelerator):
             bindings[action] = value
-        else:
-            bindings[action] = Accelerator.parse(value)
+            continue
+        accelerator = Accelerator.parse(value)
+        legacy = LEGACY_DEFAULTS.get(action)
+        if legacy is not None and accelerator == Accelerator.parse(legacy):
+            accelerator = Accelerator.parse(DEFAULT_BINDINGS[action])
+        bindings[action] = accelerator
     return ShortcutMap(bindings)
 
 
@@ -601,7 +632,7 @@ def save_config_file(bindings, *, enabled=True, path=None):
     """Validate and save shortcut bindings into the shared config JSON.
 
     **FULL SNAPSHOT.** :func:`parse_bindings` overlays ``bindings`` on the
-    defaults, so the file always receives all 17 actions: an action omitted from
+    defaults, so the file always receives all 22 actions: an action omitted from
     ``bindings`` is written back at its default value. ``enabled`` defaults to
     ``True`` on purpose — the GTK layer always passes all 17 bindings plus the
     current toggle, so a direct caller asking to save bindings means "shortcuts
@@ -833,8 +864,9 @@ def platform_note(platform=None):
         return ("Out-of-focus global shortcuts need your desktop's own hotkey tool "
                 "(sxhkd or xbindkeys); SocketStream installs nothing by itself.")
     if platform == "wayland":
-        return ("Out-of-focus global shortcuts need the "
-                "org.freedesktop.portal.GlobalShortcuts portal; SocketStream installs "
-                "nothing by itself.")
+        return ("In-app shortcuts work while a SocketStream window has keyboard focus. "
+                "Out-of-focus keys need a compositor binding or the host's "
+                "org.freedesktop.portal.GlobalShortcuts session with your consent; "
+                "SocketStream installs no global grab by itself.")
     return ("Session type not detected; shortcuts work only while the SocketStream "
             "window is focused. No global grab is installed.")

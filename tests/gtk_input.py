@@ -2,8 +2,8 @@
 
 XTest is suitable for Xvfb/X11. On GNOME Wayland, the root-only test launcher
 can pass a temporary uinput device; it is destroyed when the suite finishes.
-Only the test's pointer, left button, Super/F8, prompt typing and
-Ctrl+Alt+Up/Down navigation keys are generated.
+Only the test's pointer, left button, Super/F8, prompt typing and the
+Ctrl+Alt answer keys (C, Page Up/Down, Home/End) are generated.
 """
 import ctypes
 import ctypes.util
@@ -61,14 +61,18 @@ class DesktopInput:
     def key(self, name, pressed):
         if self.fd is not None:
             self._events(((1, {"super": 125, "f8": 66, "a": 30, "enter": 28,
-                               "ctrl": 29, "alt": 56, "up": 103, "down": 108}[name],
+                               "ctrl": 29, "alt": 56, "up": 103, "down": 108,
+                               "c": 46, "pageup": 104, "pagedown": 109,
+                               "home": 102, "end": 107}[name],
                            int(pressed)),))
         else:
             # Send the hardware keycode directly. xdotool's symbol synthesis
             # can add Alt when resolving F8 in the server's XKB keymap.
             code = self.x11.XKeysymToKeycode(self.display, {
                 "super": 0xffeb, "f8": 0xffc5, "a": 0x61, "enter": 0xff0d,
-                "ctrl": 0xffe3, "alt": 0xffe9, "up": 0xff52, "down": 0xff54}[name])
+                "ctrl": 0xffe3, "alt": 0xffe9, "up": 0xff52, "down": 0xff54,
+                "c": 0x63, "pageup": 0xff55, "pagedown": 0xff56,
+                "home": 0xff50, "end": 0xff57}[name])
             if not code:
                 raise RuntimeError(f"key {name} is absent from the test keymap")
             self.xtst.XTestFakeKeyEvent(self.display, code, int(pressed), 0)
@@ -76,7 +80,8 @@ class DesktopInput:
 
     def close(self):
         self.button(False)
-        for name in ("f8", "super", "a", "enter", "ctrl", "alt", "up", "down"):
+        for name in ("f8", "super", "a", "enter", "ctrl", "alt", "up", "down",
+                     "c", "pageup", "pagedown", "home", "end"):
             self.key(name, False)
         if self.display is not None:
             self.x11.XCloseDisplay(self.display)

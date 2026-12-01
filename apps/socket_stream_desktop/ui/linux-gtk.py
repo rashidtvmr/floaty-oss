@@ -139,6 +139,10 @@ _GTK_KEY_NAMES = {
     "right": "Right",
     "up": "Up",
     "down": "Down",
+    "pageup": "Page_Up",
+    "pagedown": "Page_Down",
+    "home": "Home",
+    "end": "End",
 }
 
 
@@ -211,7 +215,7 @@ def create_window():
         import gi
         gi.require_version("Gdk", "3.0")
         gi.require_version("Gtk", "3.0")
-        from gi.repository import Gtk, Gdk, GLib, Pango
+        from gi.repository import Gtk, Gdk, GLib, Gio, Pango
     except (ImportError, ValueError) as exc:
         raise SystemExit(f"GTK3 unavailable: {exc}. Install python3-gi and gir1.2-gtk-3.0.")
 
@@ -239,6 +243,7 @@ def create_window():
             self._stdin_live = False
             self._pause_pending = False
             self._accel_group = None
+            self._global_shortcuts = None
             self._recording_action = ""
             self._navigating = False
             self._syncing_blending = False
@@ -306,6 +311,11 @@ def create_window():
             )
             build_workspace(self)
             self._install_shortcuts()
+            if session.session_type == "wayland":
+                from global_shortcuts import GlobalShortcutsPortal
+                self._global_shortcuts = GlobalShortcutsPortal(
+                    GLib, Gio, self._run_portal_shortcut, self._global_shortcut_status)
+                self._global_shortcuts.start()
             self._fill_shortcut_form()
             self.preview_appearance()
             self._theme_settings = Gtk.Settings.get_default()
@@ -683,11 +693,16 @@ def create_window():
                 "previous_question": lambda: self.floating.step_question(-1),
                 "next_question": lambda: self.floating.step_question(1),
                 "follow_latest": self.floating.follow_latest,
+                "capture_screen": self.manual_capture,
                 "scroll_answer_up": lambda: self.floating.scroll_answer(-1),
                 "scroll_answer_down": lambda: self.floating.scroll_answer(1),
+                "scroll_answer_top": self.floating.scroll_answer_to_top,
+                "scroll_answer_bottom": self.floating.scroll_answer_to_bottom,
             }
             for action in self.shortcuts.actions():
                 self.shortcuts.register(action, handlers[action])
+            capture = self.shortcuts.accelerator_for("capture_screen")
+            self.floating.set_capture_hint(capture.display() if capture and self.shortcuts_enabled else None)
             if self._accel_group is not None:
                 self.remove_accel_group(self._accel_group)
                 self.floating.window.remove_accel_group(self._accel_group)
@@ -722,6 +737,15 @@ def create_window():
             except Exception as exc:  # noqa: BLE001 - a shortcut must not crash the UI
                 self.write(f"Shortcut '{action}' failed: {exc}\n")
             return True
+
+        def _run_portal_shortcut(self, action):
+            if self._exiting or action not in self.shortcuts.actions():
+                return False
+            return self._run_shortcut(action)
+
+        def _global_shortcut_status(self, status):
+            if not self._exiting:
+                self.write(status + "\n")
 
         def _fill_shortcut_form(self, shortcut_map=None, enabled=None):
             self._cancel_shortcut_recording()
@@ -2358,6 +2382,9 @@ def create_window():
             if self._exiting:
                 return
             self._exiting = True
+            if self._global_shortcuts is not None:
+                self._global_shortcuts.close()
+                self._global_shortcuts = None
             self._capture_refresh.close()
             self._share_refresh.close()
             for handler in getattr(self, "_theme_signals", []):

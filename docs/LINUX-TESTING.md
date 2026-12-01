@@ -423,10 +423,11 @@ architecture work](EXTRACTION-BENCHMARK.md).
 
 ## Global shortcuts
 
-Seventeen Linux actions (start, stop, pause_resume, toggle_overlay,
+Twenty-two Linux actions (start, stop, capture_screen, pause_resume, toggle_overlay,
 show_overlay, hide_overlay, copy_answer, compact_toggle, toggle_stealth,
 open_settings, refresh_question, quit, listen_audio, pin_question, previous_question,
-next_question, follow_latest) can be edited on the **Shortcuts** page or inspected
+next_question, follow_latest, scroll_answer_up, scroll_answer_down,
+scroll_answer_top, scroll_answer_bottom) can be edited on the **Shortcuts** page or inspected
 from the CLI. macOS retains twelve actions. See [SHORTCUTS.md](SHORTCUTS.md).
 
     ./socket_stream hotkeys list
