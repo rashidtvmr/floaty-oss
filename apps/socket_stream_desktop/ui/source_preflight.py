@@ -61,7 +61,7 @@ def x11_capture_backend(env=None, which=shutil.which):
 
 
 def check_sources(audio, screen, source, device, root, *, run=_probe,
-                  which=shutil.which, env=None):
+                  which=shutil.which, env=None, ocr=True):
     env = os.environ if env is None else env
     errors = []
     notes = ["OS access may still require approval; a readiness check is not a permission grant."]
@@ -128,14 +128,19 @@ def check_sources(audio, screen, source, device, root, *, run=_probe,
                 errors.append("Accessibility bus check could not run. Check the desktop session.")
         else:
             notes.append("Accessibility bus connectivity was not checked because gdbus is unavailable.")
-        backend = x11_capture_backend(env, which)
-        if backend == "unavailable":
-            errors.append(
-                "X11 screen capture needs ImageMagick's import or ffmpeg with x11grab. "
-                "Install either, then start again.")
-        elif backend == "ffmpeg":
-            notes.append(
-                "X11 capture uses ffmpeg x11grab because ImageMagick's import is unavailable.")
-        notes.append("Screen reading prefers accessibility. When authorized OCR needs pixels, approve the OS screen chooser; cancelling stops that read.")
+        # Accessibility-only reads must not be blocked by a pixel backend. A
+        # backend is needed only when the user explicitly enabled local OCR.
+        if ocr:
+            backend = x11_capture_backend(env, which)
+            if backend == "unavailable":
+                errors.append(
+                    "X11 screen capture needs ImageMagick's import or ffmpeg with x11grab. "
+                    "Install either, then start again.")
+            elif backend == "ffmpeg":
+                notes.append(
+                    "X11 capture uses ffmpeg x11grab because ImageMagick's import is unavailable.")
+            notes.append("Authorized local OCR needs pixels; approve the OS screen chooser. Cancelling stops that read.")
+        else:
+            notes.append("Screen reading uses accessibility text first; local OCR remains disabled.")
         notes.append("ScreenCast consent selects only approved window or monitor; cancelling stops that read.")
     return errors, notes

@@ -85,11 +85,15 @@ def live_start_args(audio, screen, provider, interval=5, force_ocr=False,
             args.extend(["--read-screen", "--read-interval", str(interval)])
             if force_ocr:
                 args.append("--allow-ocr")
+                # Keep OCR local: do not attach captured pixels to provider
+                # requests. OCR text remains available for answering.
+                args.append("--no-vision")
         return args
     args = observe_args(provider, interval)
     args[0] = "observe-live"
     if force_ocr:
         args.append("--allow-ocr")
+        args.append("--no-vision")
     if portal:
         args.append("--portal")
     return args
@@ -1561,11 +1565,12 @@ def create_window():
                 sources.append(f"selected window: {self.question_window_title} (accessibility only, no screenshots)"
                                if self.question_window_target is not None else "foreground screen reading")
             explanation = ("Start " + " and ".join(sources) + "? Answer provider: " + self.provider_display() + ". Audio uses local Moonshine; "
-                            "finalized speech is sent to your selected provider. Screen reads "
+                             "finalized speech is sent to your selected provider. Screen reads "
                              + ("only the selected window's accessibility text, even when unfocused; no screenshots or OCR. "
                                 if self.question_window_target is not None else
                                 "foreground accessibility text and may use local OCR when enabled. ") +
-                            "New screen questions are sent to the selected AI provider automatically. "
+                             ("Local OCR text only is sent to the selected provider; captured pixels stay local. "
+                              if self.force_ocr.get_active() else "New screen questions are sent to the selected AI provider automatically. ")
                             + (f"On failure, saved fallback {self.fallback_profile} may also receive the question/text and incur charges. " if self.fallback_profile else "") +
                             "Only selected sources are used, after confirmation. Only capture "
                            "applications where assistance is permitted.")

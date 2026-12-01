@@ -57,6 +57,19 @@ class SourcePreflightTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
         self.assertNotIn("getDesktop", " ".join(self.calls[0]))
 
+    def test_accessibility_only_screen_does_not_require_pixel_backend(self):
+        errors, notes = check_sources(False, True, "microphone", "default", self.root,
+                                      run=self.probe, which=lambda _: None,
+                                      env={"DISPLAY": ":99"}, ocr=False)
+        self.assertEqual(errors, [])
+        self.assertTrue(any("OCR remains disabled" in note for note in notes))
+
+    def test_local_ocr_requires_pixel_backend(self):
+        errors, _ = check_sources(False, True, "microphone", "default", self.root,
+                                  run=self.probe, which=lambda _: None,
+                                  env={"DISPLAY": ":99"}, ocr=True)
+        self.assertTrue(any("X11 screen capture" in error for error in errors))
+
     def test_missing_device_and_timeout_are_actionable_without_recording(self):
         errors, _ = check_sources(True, False, "microphone", "missing", self.root,
                                   run=self.probe, which=lambda _: "/fixture")
