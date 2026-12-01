@@ -23,11 +23,11 @@ class GlobalShortcut:
 
 
 DEFAULT_GLOBAL_SHORTCUTS = (
-    GlobalShortcut("capture_screen", "<Control><Alt>C", "Capture screen"),
-    GlobalShortcut("scroll_answer_top", "<Control><Alt>Home", "Scroll answer to top"),
-    GlobalShortcut("scroll_answer_bottom", "<Control><Alt>End", "Scroll answer to bottom"),
-    GlobalShortcut("scroll_answer_up", "<Control><Alt>Page_Up", "Scroll answer up"),
-    GlobalShortcut("scroll_answer_down", "<Control><Alt>Page_Down", "Scroll answer down"),
+    GlobalShortcut("capture_screen", "CTRL+ALT+C", "Capture screen"),
+    GlobalShortcut("scroll_answer_top", "CTRL+ALT+HOME", "Scroll answer to top"),
+    GlobalShortcut("scroll_answer_bottom", "CTRL+ALT+END", "Scroll answer to bottom"),
+    GlobalShortcut("scroll_answer_up", "CTRL+ALT+PAGEUP", "Scroll answer up"),
+    GlobalShortcut("scroll_answer_down", "CTRL+ALT+PAGEDOWN", "Scroll answer down"),
 )
 
 
@@ -40,16 +40,27 @@ class GlobalShortcutsPortal:
         self._bus = None
         self._session = None
         self._request_subscriptions = []
+        self._activation_subscription = None
+        self._pending_requests = {}
+        self._early_responses = {}
         self._closed = False
 
     def start(self):
         try:
             self._bus = self._Gio.bus_get_sync(self._Gio.BusType.SESSION, None)
+            sub = self._bus.signal_subscribe(
+                PORTAL_BUS, REQUEST_IFACE, "Response", None, None,
+                self._Gio.DBusSignalFlags.NONE, self._request_response)
+            self._request_subscriptions.append(sub)
             result = self._bus.call_sync(
                 PORTAL_BUS, PORTAL_PATH, PORTAL_IFACE, "CreateSession",
                 self._GLib.Variant("(a{sv})", ({"session_handle_token": self._token()},)),
                 None, self._Gio.DBusCallFlags.NONE, 5000, None)
-            self._watch_request(result.unpack()[0], self._created)
+            path = result.unpack()[0]
+            self._pending_requests[path] = self._created
+            if path in self._early_responses:
+                self._created(None, None, path, None, None,
+                              self._early_responses.pop(path))
         except Exception as exc:  # portal absence is a truthful, non-fatal state
             self._status(f"Global shortcuts unavailable: {exc}")
 
@@ -57,15 +68,16 @@ class GlobalShortcutsPortal:
         import secrets
         return "socketstream_" + secrets.token_hex(8)
 
-    def _watch_request(self, path, callback):
-        sub = self._bus.signal_subscribe(
-            PORTAL_BUS, REQUEST_IFACE, "Response", path, None,
-            self._Gio.DBusSignalFlags.NONE,
-            lambda *_args: callback(*_args),
-        )
-        self._request_subscriptions.append(sub)
+    def _request_response(self, _connection, _sender, path, _iface, _signal, params):
+        callback = self._pending_requests.pop(path, None)
+        if callback is None:
+            self._early_responses[path] = params
+            return
+        callback(None, None, path, None, None, params)
 
     def _created(self, _connection, _sender, path, _iface, _signal, params):
+        if self._closed:
+            return
         code, values = params.unpack()
         if code != 0:
             self._status("Global shortcut consent denied")
@@ -74,24 +86,30 @@ class GlobalShortcutsPortal:
         if not self._session:
             self._status("Global shortcut portal returned no session")
             return
-        self._bus.signal_subscribe(
-            PORTAL_BUS, SESSION_IFACE, "Activated", self._session, None,
+        self._activation_subscription = self._bus.signal_subscribe(
+            PORTAL_BUS, PORTAL_IFACE, "Activated", PORTAL_PATH, None,
             self._Gio.DBusSignalFlags.NONE, self._activated,
         )
-        shortcuts = [(item.action, {"description": item.description,
-                                     "preferred_trigger": item.trigger})
+        shortcuts = [(item.action, {"description": self._GLib.Variant("s", item.description),
+                                     "preferred_trigger": self._GLib.Variant("s", item.trigger)})
                      for item in DEFAULT_GLOBAL_SHORTCUTS]
         try:
             result = self._bus.call_sync(
                 PORTAL_BUS, PORTAL_PATH, PORTAL_IFACE, "BindShortcuts",
-                self._GLib.Variant("(oa(sa{sv})s)",
-                                   (self._session, shortcuts, "")),
+                self._GLib.Variant("(oa(sa{sv})a{sv})",
+                                   (self._session, shortcuts, {})),
                 None, self._Gio.DBusCallFlags.NONE, 5000, None)
-            self._watch_request(result.unpack()[0], self._bound)
+            path = result.unpack()[0]
+            self._pending_requests[path] = self._bound
+            if path in self._early_responses:
+                self._bound(None, None, path, None, None,
+                            self._early_responses.pop(path))
         except Exception as exc:
             self._status(f"Global shortcut registration failed: {exc}")
 
     def _bound(self, _connection, _sender, _path, _iface, _signal, params):
+        if self._closed:
+            return
         code, values = params.unpack()
         if code != 0:
             self._status("Global shortcut consent denied or binding conflicted")
@@ -101,8 +119,17 @@ class GlobalShortcutsPortal:
             self._status("Global shortcuts active (host remapped one or more triggers)")
 
     def _activated(self, _connection, _sender, _path, _iface, _signal, params):
-        action = params.unpack()[0]
-        self._GLib.idle_add(self._on_activate, action)
+        if self._closed:
+            return
+        _session, action, _timestamp, _options = params.unpack()
+        if _session != self._session:
+            return
+
+        def dispatch():
+            self._on_activate(action)
+            return self._GLib.SOURCE_REMOVE
+
+        self._GLib.idle_add(dispatch)
 
     def _status(self, text):
         self._GLib.idle_add(self._on_status, text)
@@ -113,12 +140,17 @@ class GlobalShortcutsPortal:
             for subscription in self._request_subscriptions:
                 self._bus.signal_unsubscribe(subscription)
             self._request_subscriptions.clear()
+            if self._activation_subscription is not None:
+                self._bus.signal_unsubscribe(self._activation_subscription)
+                self._activation_subscription = None
+            self._pending_requests.clear()
+            self._early_responses.clear()
             if self._session:
                 try:
-                    self._bus.call_sync(PORTAL_BUS, self._session, SESSION_IFACE,
+                    self._bus.call_sync(PORTAL_BUS, self._session,
+                                        "org.freedesktop.portal.Session",
                                         "Close", None, None,
                                         self._Gio.DBusCallFlags.NONE, 2000, None)
                 except Exception:
                     pass
                 self._session = None
-

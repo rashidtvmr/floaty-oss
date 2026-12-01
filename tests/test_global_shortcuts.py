@@ -1,0 +1,123 @@
+import importlib.util
+import sys
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location(
+    "global_shortcuts", ROOT / "apps/socket_stream_desktop/ui/global_shortcuts.py"
+)
+module = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = module
+SPEC.loader.exec_module(module)
+
+
+class Variant:
+    def __init__(self, signature, value):
+        self.signature, self.value = signature, value
+
+    def unpack(self):
+        return self.value
+
+
+class GLib:
+    SOURCE_REMOVE = False
+
+    @staticmethod
+    def Variant(signature, value):
+        return Variant(signature, value)
+
+    def __init__(self):
+        self.idles = []
+
+    def idle_add(self, callback, *args):
+        self.idles.append((callback, args))
+        return 1
+
+
+class Gio:
+    class BusType:
+        SESSION = object()
+
+    class DBusCallFlags:
+        NONE = object()
+
+    class DBusSignalFlags:
+        NONE = object()
+
+    def __init__(self):
+        self.calls = []
+        self.subscriptions = []
+        self.portal = None
+
+    def bus_get_sync(self, *_args):
+        return self
+
+    def signal_subscribe(self, *args):
+        self.subscriptions.append(args)
+        return len(self.subscriptions)
+
+    def signal_unsubscribe(self, subscription):
+        self.subscriptions[subscription - 1] = None
+
+    def call_sync(self, _bus, path, interface, method, parameters, *_args):
+        self.calls.append((path, interface, method, parameters))
+        if method == "CreateSession":
+            request = "/request/create"
+            # Response arrives before caller stores returned request path.
+            self._response(request, Variant("(ua{sv})", (0, {
+                "session_handle": "/session/1",
+            })))
+            return Variant("(o)", (request,))
+        if method == "BindShortcuts":
+            request = "/request/bind"
+            self._response(request, Variant("(ua{sv})", (0, {})))
+            return Variant("(o)", (request,))
+        return Variant("()", ())
+
+    def _response(self, path, params):
+        for subscription in self.subscriptions:
+            if subscription is None or subscription[2] != "Response":
+                continue
+            subscription[-1](self, "sender", path, module.REQUEST_IFACE,
+                             "Response", params)
+
+
+def test_registration_uses_portal_v1_shapes_and_spec_triggers():
+    glib, gio, status, actions = GLib(), Gio(), [], []
+    portal = module.GlobalShortcutsPortal(glib, gio, actions.append, status.append)
+    portal.start()
+
+    bind = next(call for call in gio.calls if call[2] == "BindShortcuts")
+    assert bind[3].signature == "(oa(sa{sv})a{sv})"
+    session, shortcuts, options = bind[3].value
+    assert session == "/session/1" and options == {}
+    assert [item[1]["preferred_trigger"].value for item in shortcuts] == [
+        "CTRL+ALT+C", "CTRL+ALT+HOME", "CTRL+ALT+END",
+        "CTRL+ALT+PAGEUP", "CTRL+ALT+PAGEDOWN",
+    ]
+    assert status == ["Global shortcuts active"]
+
+
+def test_activation_filters_session_and_idle_is_one_shot():
+    glib, gio, actions, status = GLib(), Gio(), [], []
+    portal = module.GlobalShortcutsPortal(glib, gio, actions.append, status.append)
+    portal._session = "/session/1"
+    portal._activated(None, None, module.PORTAL_PATH, module.PORTAL_IFACE,
+                      "Activated", Variant("(osta{sv})", (
+                          "/session/1", "capture_screen", 42, {})))
+    callback, args = glib.idles.pop()
+    assert callback(*args) is GLib.SOURCE_REMOVE
+    assert actions == ["capture_screen"]
+
+
+def test_close_uses_generic_portal_session_interface_and_blocks_late_activation():
+    glib, gio, actions, status = GLib(), Gio(), [], []
+    portal = module.GlobalShortcutsPortal(glib, gio, actions.append, status.append)
+    portal._bus, portal._session = gio, "/session/1"
+    portal.close()
+    close = next(call for call in gio.calls if call[2] == "Close")
+    assert close[1] == "org.freedesktop.portal.Session"
+    portal._activated(None, None, module.PORTAL_PATH, module.PORTAL_IFACE,
+                      "Activated", Variant("(osta{sv})", ("/session/1", "x", 0, {})))
+    assert glib.idles == []
