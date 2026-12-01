@@ -20,3 +20,4 @@ X-GNOME-UsesNotifications=true
 EOF
 printf 'Installed %s\n' "$APPS/io.github.socketstream.SocketStream.desktop"
 printf 'Launch through GNOME app menu; stop with: %s socket-stream stop\n' "$HOME/.local/bin/practice-appctl"
+printf 'GTK temporary files use %s (override with SOCKET_STREAM_TMPDIR).\n' "${XDG_CACHE_HOME:-$HOME/.cache}/ss-tmp"

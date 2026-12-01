@@ -14,3 +14,12 @@ def test_identified_launcher_uses_desktop_app_scope_without_keybinding_mutation(
     assert "Exec=$BIN/socketstream-identified-start" in desktop
     assert "gsettings" not in script + desktop
     assert "dconf" not in script + desktop
+
+
+def test_identified_launcher_uses_private_tmp_and_serializes_startup():
+    script = (ROOT / "scripts/start-linux-identified.sh").read_text()
+    assert "ss-tmp" in script
+    assert 'export TMPDIR="$TMPROOT" TEMP="$TMPROOT" TMP="$TMPROOT"' in script
+    assert 'exec 9>"$LOCKFILE"' in script
+    assert "flock -n 9" in script
+    assert "--wait" in script
