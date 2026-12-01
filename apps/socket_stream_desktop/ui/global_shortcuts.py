@@ -26,8 +26,8 @@ DEFAULT_GLOBAL_SHORTCUTS = (
     GlobalShortcut("capture_screen", "CTRL+ALT+C", "Capture screen"),
     GlobalShortcut("scroll_answer_top", "CTRL+ALT+HOME", "Scroll answer to top"),
     GlobalShortcut("scroll_answer_bottom", "CTRL+ALT+END", "Scroll answer to bottom"),
-    GlobalShortcut("scroll_answer_up", "CTRL+ALT+PAGEUP", "Scroll answer up"),
-    GlobalShortcut("scroll_answer_down", "CTRL+ALT+PAGEDOWN", "Scroll answer down"),
+    GlobalShortcut("scroll_answer_up", "CTRL+ALT+Page_Up", "Scroll answer up"),
+    GlobalShortcut("scroll_answer_down", "CTRL+ALT+Page_Down", "Scroll answer down"),
 )
 
 
@@ -54,7 +54,9 @@ class GlobalShortcutsPortal:
             self._request_subscriptions.append(sub)
             result = self._bus.call_sync(
                 PORTAL_BUS, PORTAL_PATH, PORTAL_IFACE, "CreateSession",
-                self._GLib.Variant("(a{sv})", ({"session_handle_token": self._token()},)),
+                self._GLib.Variant("(a{sv})", ({
+                    "session_handle_token": self._GLib.Variant("s", self._token()),
+                },)),
                 None, self._Gio.DBusCallFlags.NONE, 5000, None)
             path = result.unpack()[0]
             self._pending_requests[path] = self._created
@@ -96,8 +98,8 @@ class GlobalShortcutsPortal:
         try:
             result = self._bus.call_sync(
                 PORTAL_BUS, PORTAL_PATH, PORTAL_IFACE, "BindShortcuts",
-                self._GLib.Variant("(oa(sa{sv})a{sv})",
-                                   (self._session, shortcuts, {})),
+                self._GLib.Variant("(oa(sa{sv})sa{sv})",
+                                   (self._session, shortcuts, "", {})),
                 None, self._Gio.DBusCallFlags.NONE, 5000, None)
             path = result.unpack()[0]
             self._pending_requests[path] = self._bound
@@ -115,8 +117,6 @@ class GlobalShortcutsPortal:
             self._status("Global shortcut consent denied or binding conflicted")
             return
         self._status("Global shortcuts active")
-        if values:
-            self._status("Global shortcuts active (host remapped one or more triggers)")
 
     def _activated(self, _connection, _sender, _path, _iface, _signal, params):
         if self._closed:

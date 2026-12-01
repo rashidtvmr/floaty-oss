@@ -1,5 +1,9 @@
 import importlib.util
 import sys
+import gi
+
+gi.require_version("GLib", "2.0")
+from gi.repository import GLib as RealGLib
 from pathlib import Path
 
 
@@ -25,7 +29,7 @@ class GLib:
 
     @staticmethod
     def Variant(signature, value):
-        return Variant(signature, value)
+        return RealGLib.Variant(signature, value)
 
     def __init__(self):
         self.idles = []
@@ -65,15 +69,15 @@ class Gio:
         if method == "CreateSession":
             request = "/request/create"
             # Response arrives before caller stores returned request path.
-            self._response(request, Variant("(ua{sv})", (0, {
-                "session_handle": "/session/1",
+            self._response(request, RealGLib.Variant("(ua{sv})", (0, {
+                "session_handle": RealGLib.Variant("o", "/session/1"),
             })))
-            return Variant("(o)", (request,))
+            return RealGLib.Variant("(o)", (request,))
         if method == "BindShortcuts":
             request = "/request/bind"
-            self._response(request, Variant("(ua{sv})", (0, {})))
-            return Variant("(o)", (request,))
-        return Variant("()", ())
+            self._response(request, RealGLib.Variant("(ua{sv})", (0, {})))
+            return RealGLib.Variant("(o)", (request,))
+        return RealGLib.Variant("()", ())
 
     def _response(self, path, params):
         for subscription in self.subscriptions:
@@ -89,12 +93,12 @@ def test_registration_uses_portal_v1_shapes_and_spec_triggers():
     portal.start()
 
     bind = next(call for call in gio.calls if call[2] == "BindShortcuts")
-    assert bind[3].signature == "(oa(sa{sv})a{sv})"
-    session, shortcuts, options = bind[3].value
-    assert session == "/session/1" and options == {}
-    assert [item[1]["preferred_trigger"].value for item in shortcuts] == [
+    assert bind[3].get_type_string() == "(oa(sa{sv})sa{sv})"
+    session, shortcuts, parent_window, options = bind[3].unpack()
+    assert session == "/session/1" and parent_window == "" and options == {}
+    assert [item[1]["preferred_trigger"] for item in shortcuts] == [
         "CTRL+ALT+C", "CTRL+ALT+HOME", "CTRL+ALT+END",
-        "CTRL+ALT+PAGEUP", "CTRL+ALT+PAGEDOWN",
+        "CTRL+ALT+Page_Up", "CTRL+ALT+Page_Down",
     ]
     for callback, args in glib.idles:
         callback(*args)
