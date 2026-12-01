@@ -32,7 +32,7 @@ fn usage() {
     eprintln!("Commands:");
     eprintln!("  doctor");
     eprintln!(
-        "  audio-live --authorized --source microphone|system [--stt moonshine|whisper] [--device DEVICE] [--provider PROVIDER]"
+        "  audio-live --authorized --source microphone|system [--stt moonshine|whisper] [--device DEVICE] [--provider PROVIDER] [--read-screen] [--portal] [--vision|--no-vision]"
     );
     eprintln!("    Moonshine is built in; legacy Whisper requires --stt whisper --model MODEL.");
     eprintln!("    audio-live stdin controls: pause, resume, stop, read-screen, question TEXT");
@@ -42,7 +42,15 @@ fn usage() {
     eprintln!(
         "    --read-screen reads the screen in parallel (accessibility first, OCR with --allow-ocr);"
     );
-    eprintln!("      --read-interval N sets the cadence; --no-vision skips attaching screenshots.");
+    eprintln!(
+        "      --read-interval N sets the cadence; OCR stays local text-only unless --vision"
+    );
+    eprintln!(
+        "      explicitly opts into attaching a retained frame; --no-vision remains text-only."
+    );
+    eprintln!(
+        "      --portal selects the user-approved ScreenCast chooser; denial never falls back to root capture."
+    );
     eprintln!(
         "  observe-live --authorized [--allow-ocr|--force-ocr] [--ocr-images|--no-ocr-images] [--a11y-mode auto|focused|tree|text] [--max-tokens N] [--config PATH] [--interval 4] [--provider ollama|codex|openai-compatible|mock]"
     );

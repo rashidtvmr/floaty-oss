@@ -24,6 +24,10 @@ remain pending.
 5. User chooses: OpenAI-compatible cloud endpoint with their own API key, local Ollama, or official Codex CLI with their existing authorization.
 
 No vision LLM is required for the OCR path; it works by sending extracted text.
+Combined `audio-live --read-screen` capture is text-only by default and only
+attaches an approved frame after the separate `--vision` opt-in. `--portal`
+selects the user-approved ScreenCast chooser on X11 too, and a denied portal
+fails closed without a root-window capture.
 
 ### Incremental screen sessions on Linux
 

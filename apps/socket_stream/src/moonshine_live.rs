@@ -41,6 +41,30 @@ fn has(args: &[String], flag: &str) -> bool {
     args.iter().any(|arg| arg == flag)
 }
 
+/// Capture and retention policy for the parallel screen reader. Local OCR is
+/// text-only by default: a retained PNG may leave the machine only after the
+/// user separately opts into model vision. `--no-vision` stays accepted so
+/// existing callers remain text-only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ScreenCapturePolicy {
+    vision: bool,
+    portal_required: bool,
+}
+
+fn screen_capture_policy(args: &[String]) -> Result<ScreenCapturePolicy, String> {
+    if has(args, "--vision") && has(args, "--no-vision") {
+        return Err("choose only one of --vision or --no-vision".into());
+    }
+    Ok(ScreenCapturePolicy {
+        vision: has(args, "--vision"),
+        // An explicit --portal selects the user-approved ScreenCast chooser
+        // even on X11; denial must fail closed instead of falling back to a
+        // root-window capture.
+        portal_required: has(args, "--portal")
+            || socket_stream_core::capture::requires_linux_portal(),
+    })
+}
+
 fn bounded_u64(
     args: &[String],
     flag: &str,
@@ -572,6 +596,7 @@ fn deliver_read(
 fn start_screen_reader(
     args: &[String],
     diagnostics: Option<DiagnosticLog>,
+    policy: ScreenCapturePolicy,
 ) -> (
     tokio::sync::mpsc::UnboundedReceiver<ScreenUpdate>,
     std::sync::mpsc::Sender<ReaderSignal>,
@@ -585,12 +610,11 @@ fn start_screen_reader(
             Ok(options) => {
                 let allow_ocr = has(&args, "--allow-ocr") || has(&args, "--force-ocr");
                 let force_ocr = has(&args, "--force-ocr");
-                let vision = !has(&args, "--no-vision");
                 match ScreenReader::start(
                     allow_ocr,
                     force_ocr,
-                    vision,
-                    socket_stream_core::capture::requires_linux_portal(),
+                    policy.vision,
+                    policy.portal_required,
                     options,
                     interval,
                 ) {
@@ -654,6 +678,17 @@ fn vision_frame(provider: &Provider, frame: Option<&Path>) -> Option<Vec<u8>> {
         .then_some(bytes)
 }
 
+/// Attach a retained PNG only when the session explicitly opted into model
+/// vision. OCR remains local and text-only otherwise, even if a frame path is
+/// still held by the reader.
+fn request_image(provider: &Provider, frame: Option<&Path>, vision: bool) -> Option<Vec<u8>> {
+    if vision {
+        vision_frame(provider, frame)
+    } else {
+        None
+    }
+}
+
 pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
     // The OS pipe is our bounded output queue. Never wait for a stalled GUI:
     // Emitter returns an error on EAGAIN/EPIPE, dropping the session and killing
@@ -703,6 +738,7 @@ async fn run_session(
         "microphone"
     };
     let read_screen = has(args, "--read-screen");
+    let capture_policy = screen_capture_policy(args)?;
     let mut context_budget = TokenBudget::default();
     if read_screen {
         // Validate reader options up front so a bad flag fails fast instead
@@ -714,7 +750,7 @@ async fn run_session(
     let mut control = controls();
     let (tx, mut events) = mpsc::channel(32);
     let (mut screen_updates, reader_signals) = if read_screen {
-        start_screen_reader(args, emitter.diagnostics())
+        start_screen_reader(args, emitter.diagnostics(), capture_policy)
     } else {
         let (updates_tx, updates_rx) = tokio::sync::mpsc::unbounded_channel::<ScreenUpdate>();
         let (signals_tx, signals_rx) = std::sync::mpsc::channel::<ReaderSignal>();
@@ -803,7 +839,7 @@ async fn run_session(
             };
             let prompt = turn.prompt().to_owned();
             let history = turn.history().to_vec();
-            let image = vision_frame(&provider, screen_frame.as_deref());
+            let image = request_image(&provider, screen_frame.as_deref(), capture_policy.vision);
             emitter.send("ai_input", $source, Some(&answer_id), Some(&prompt))?;
             let (task, rx) = start_answer(provider.clone(), prompt, image, history);
             pending_context = Some(turn);
@@ -1021,7 +1057,8 @@ async fn run_session(
                 };
                 let context_prompt = turn.prompt().to_owned();
                 let history = turn.history().to_vec();
-                let image = vision_frame(&provider, screen_frame.as_deref());
+                let image =
+                    request_image(&provider, screen_frame.as_deref(), capture_policy.vision);
                 emitter.send("ai_input", label, Some(&answer_id), Some(&context_prompt))?;
                 let (task, rx) = start_answer(provider.clone(), context_prompt, image, history);
                 pending_context = Some(turn);
@@ -1191,6 +1228,39 @@ mod tests {
             control_line(&format!("question {}", "x".repeat(MAX_MANUAL_QUESTION + 1))),
             Some(Err(message)) if message.contains("too long")
         ));
+    }
+
+    #[test]
+    fn combined_screen_capture_defaults_to_text_only_with_explicit_vision_opt_in() {
+        let default = screen_capture_policy(&[]).unwrap();
+        assert!(!default.vision, "OCR text must stay local by default");
+        let no_vision = screen_capture_policy(&["--no-vision".into()]).unwrap();
+        assert!(!no_vision.vision);
+        let vision = screen_capture_policy(&["--vision".into()]).unwrap();
+        assert!(vision.vision, "--vision is the explicit informed opt-in");
+        assert!(
+            screen_capture_policy(&["--vision".into(), "--no-vision".into()]).is_err(),
+            "conflicting vision flags must fail fast"
+        );
+        let portal = screen_capture_policy(&["--portal".into()]).unwrap();
+        assert!(
+            portal.portal_required,
+            "an explicit --portal must select the ScreenCast chooser"
+        );
+    }
+
+    #[test]
+    fn request_image_never_attaches_a_frame_without_vision_opt_in() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let png = directory.path().join("frame.png");
+        std::fs::write(&png, [0x89_u8, b'P', b'N', b'G', 0x0D, 0x0A]).expect("write frame");
+        let openai = Provider::OpenAiCompatible {
+            base_url: "http://localhost:11434/v1".into(),
+            model: "m".into(),
+            api_key: "k".into(),
+        };
+        assert!(request_image(&openai, Some(&png), false).is_none());
+        assert!(request_image(&openai, Some(&png), true).is_some());
     }
 
     #[test]

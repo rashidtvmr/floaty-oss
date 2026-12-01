@@ -10,10 +10,11 @@ Low-overhead Rust desktop assistant for coding practice, accessibility assistanc
   useful text is unavailable, an explicit OCR opt-in permits an approved
   screenshot and local OCR (macOS Apple Vision; Linux Tesseract). Enabled eligible
   image regions are handled before the readable-text early return.
-- Captures are session-temporary. The audio/manual-ask vision path can retain the
-  current approved frame for a configured compatible provider; `--no-vision`
-  disables attachment. A later accessibility-only read clears the previous-frame
-  reference. User-requested file exports are explicit.
+- Captures are session-temporary. Combined `audio-live --read-screen` OCR is
+  text-only by default and retains the current approved frame only after an
+  explicit `--vision` opt-in; manual `ask` can attach it by default and
+  `--no-vision` disables attachment. A later accessibility-only read clears the
+  previous-frame reference. User-requested file exports are explicit.
 - Some code editors expose only the focused line; OCR is necessary in these cases.
 - GNOME/KDE Wayland use the user-approved XDG ScreenCast/PipeWire backend when OCR is required; wlroots grim and X11 import remain alternatives. Real Linux portal E2E pending.
 
