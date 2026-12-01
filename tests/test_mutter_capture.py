@@ -90,6 +90,10 @@ def build_runtime(base, *, version=VERSION, shell_version=None, tamper=None,
                   non_executable=()):
     """Create a small but contract-faithful schema-2 runtime directory."""
     root = Path(base) / name
+    # Explicit modes: ambient umask must never leave a walked directory
+    # group-writable, or the product's ownership/permission check refuses it.
+    Path(base).mkdir(parents=True, exist_ok=True, mode=0o755)
+    root.mkdir(parents=True, exist_ok=True, mode=0o755)
     for directory in ("lib", "typelib"):
         (root / directory).mkdir(parents=True, exist_ok=True)
         (root / directory).chmod(0o755)
@@ -383,7 +387,7 @@ class Base(unittest.TestCase):
         self.addCleanup(self._temp.cleanup)
         self.base = Path(self._temp.name).resolve()
         self.config_home = self.base / "config"
-        self.config_home.mkdir()
+        self.config_home.mkdir(mode=0o755)
         self.runtime = build_runtime(self.base)
         self.manifest = self.runtime / "runtime.json"
         self.root = os.path.realpath(self.runtime)
@@ -1528,7 +1532,10 @@ class GuardedStartupTransactions(Base):
             record.update(invocation_id="a" * 32, boot_id="b" * 32, pid=PID, starttime=100)
         record.update(changes)
         path = Path(self.guard_state())
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Pin the walked chain: ambient umask must not make the state
+        # ancestors group-writable, or the guard refuses the directory.
+        path.parent.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        path.parent.mkdir(mode=0o700, exist_ok=True)
         path.write_text(json.dumps(record))
         path.chmod(0o600)
         return path

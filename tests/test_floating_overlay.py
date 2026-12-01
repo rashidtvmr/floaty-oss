@@ -1,4 +1,5 @@
 """Tests for the floating overlay module (headless: no GTK required)."""
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -22,13 +23,30 @@ def event(kind, sequence, **fields):
 
 class ImportWithoutGtk(unittest.TestCase):
     def test_module_does_not_import_gtk(self):
-        self.assertNotIn("gi", sys.modules)
+        # Fresh interpreter: an earlier test in the session may already have
+        # imported ``gi`` for its own purposes, which would make an in-process
+        # sys.modules check meaningless. Importing floating_overlay must not
+        # pull GTK in at all, so prove it where nothing else has run.
+        probe = subprocess.run(
+            [sys.executable, "-c",
+             "import sys; sys.path.insert(0, %r); import floating_overlay; "
+             "sys.exit(1 if 'gi' in sys.modules else 0)" % str(UI)],
+            capture_output=True, text=True, timeout=120, check=False)
+        self.assertEqual(probe.returncode, 0, probe.stderr)
         self.assertTrue(hasattr(overlay, "FloatingOverlay"))
         self.assertTrue(callable(overlay.main))
 
     def test_no_gtk_means_main_reports_cleanly(self):
-        # On a machine without PyGObject, main() must fail gracefully, not crash.
-        if "gi" in sys.modules:
+        # On a machine without PyGObject, main() must fail gracefully, not
+        # crash. Probe availability in a subprocess: checking ``gi`` in
+        # sys.modules would both pollute this interpreter and misread another
+        # test's import as evidence that GTK is installed.
+        probe = subprocess.run(
+            [sys.executable, "-c",
+             "import gi; gi.require_version('Gtk', '3.0'); "
+             "from gi.repository import Gtk"],
+            capture_output=True, text=True, timeout=120, check=False)
+        if probe.returncode == 0:
             self.skipTest("GTK is installed on this machine")
         import contextlib
         import io

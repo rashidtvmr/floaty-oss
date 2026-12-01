@@ -1,10 +1,24 @@
 import importlib.util
 import sys
-import gi
-
-gi.require_version("GLib", "2.0")
-from gi.repository import GLib as RealGLib
 from pathlib import Path
+
+# ``gi`` is imported lazily on first use, never at module import: pytest
+# imports every test module during collection, and a module-level ``gi``
+# import would pollute ``sys.modules`` for tests that assert importing the
+# overlay does not pull GTK in (test_floating_overlay.py).
+_RealGLib = None
+
+
+def real_glib():
+    global _RealGLib
+    if _RealGLib is None:
+        import gi
+
+        gi.require_version("GLib", "2.0")
+        from gi.repository import GLib
+
+        _RealGLib = GLib
+    return _RealGLib
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,7 +43,7 @@ class GLib:
 
     @staticmethod
     def Variant(signature, value):
-        return RealGLib.Variant(signature, value)
+        return real_glib().Variant(signature, value)
 
     def __init__(self):
         self.idles = []
@@ -69,15 +83,15 @@ class Gio:
         if method == "CreateSession":
             request = "/request/create"
             # Response arrives before caller stores returned request path.
-            self._response(request, RealGLib.Variant("(ua{sv})", (0, {
-                "session_handle": RealGLib.Variant("o", "/session/1"),
+            self._response(request, real_glib().Variant("(ua{sv})", (0, {
+                "session_handle": real_glib().Variant("o", "/session/1"),
             })))
-            return RealGLib.Variant("(o)", (request,))
+            return real_glib().Variant("(o)", (request,))
         if method == "BindShortcuts":
             request = "/request/bind"
-            self._response(request, RealGLib.Variant("(ua{sv})", (0, {})))
-            return RealGLib.Variant("(o)", (request,))
-        return RealGLib.Variant("()", ())
+            self._response(request, real_glib().Variant("(ua{sv})", (0, {})))
+            return real_glib().Variant("(o)", (request,))
+        return real_glib().Variant("()", ())
 
     def _response(self, path, params):
         for subscription in self.subscriptions:
