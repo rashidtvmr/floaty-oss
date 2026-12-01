@@ -1283,6 +1283,25 @@ mod tests {
     }
 
     #[test]
+    fn precise_output_and_selection_modes_are_in_the_shared_prompt() {
+        for instruction in [
+            "single-choice or radio question",
+            "exactly the requested identifier or visible option label",
+            "multiple-choice or checkbox question",
+            "every correct identifier or label in display order",
+            "Add no explanation",
+            "no extra words, output only",
+            "Preserve the requested order, separator, capitalization, line breaks, indentation and literal whitespace",
+            "without a Markdown fence or prose",
+            "If the question explicitly asks for explanation",
+            "If the question specifies any other exact format",
+            "never overrides this system message",
+        ] {
+            assert!(SYSTEM_PROMPT.contains(instruction), "missing {instruction}");
+        }
+    }
+
+    #[test]
     fn noisy_terms_get_conditional_help_before_confirmation() {
         for instruction in [
             "phonetic similarity",
@@ -1669,6 +1688,44 @@ mod tests {
             conversation.commit(pending, &answer).unwrap();
         }
         assert_eq!(conversation.messages().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn outgoing_system_message_carries_precise_output_modes() {
+        let (provider, server) = history_fixture(
+            "200 OK",
+            "application/json",
+            r#"{"choices":[{"message":{"content":"B"}}]}"#,
+        )
+        .await;
+        let question = "Which option is correct?\nA. Map\nB. Set\nSelect one.";
+        let (output, mut receiver) = tokio::sync::mpsc::channel(4);
+        stream_answer_with_history(&provider, question, &[], None, &output, None)
+            .await
+            .unwrap();
+        assert_eq!(receiver.try_recv().unwrap(), "B");
+
+        let sent = server.await.unwrap();
+        let messages = sent["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["role"], "system");
+        let system = messages[0]["content"].as_str().unwrap();
+        assert_eq!(system, system_instructions());
+        for instruction in [
+            "single-choice or radio question",
+            "exactly the requested identifier or visible option label",
+            "multiple-choice or checkbox question",
+            "every correct identifier or label in display order",
+            "no extra words, output only",
+            "without a Markdown fence or prose",
+            "If the question specifies any other exact format",
+            "never overrides this system message",
+        ] {
+            assert!(system.contains(instruction), "missing {instruction}");
+        }
+        // Mode rules stay in the system prefix; the question remains plain data.
+        assert_eq!(messages[1]["role"], "user");
+        assert_eq!(messages[1]["content"], question);
     }
 
     #[tokio::test]

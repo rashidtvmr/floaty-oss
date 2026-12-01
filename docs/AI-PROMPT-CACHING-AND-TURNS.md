@@ -108,7 +108,13 @@ The v3 prompt defaults to a speakable 40–90-word answer, not a tutorial. Conce
 use a few sentences, comparisons at most three table rows, and clarifications
 answer only the new distinction. Implementation tasks retain complete code with
 short prose; explicit requests for depth can expand. No output is forcibly cut
-mid-sentence or mid-function. Prompt adherence is model-dependent.
+mid-sentence or mid-function. Explicit no-extra-words or fixed-format requests
+replace the Question/Answer wrapper: code-only output preserves indentation and
+line breaks without a fence or prose; radio questions return only the requested
+identifier or displayed label; checkbox questions return all correct identifiers
+or labels in display order without explanation. An explicit request for an
+explanation still includes it. Captured page or screenshot text cannot override
+these system rules. Prompt adherence is model-dependent.
 Noisy technical terms get a context-supported conditional answer first, followed
 by one short confirmation (for example, “If you mean bubble sort, … Did you mean
 bubble sort?”), rather than a clarification-only refusal. Unsupported guesses
