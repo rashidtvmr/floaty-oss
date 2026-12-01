@@ -209,6 +209,102 @@ Primary platform references:
 - [Ubuntu accessibility stack](https://ubuntu.com/desktop/docs/en/26.04/explanation/accessibility-stack/)
 - [AT-SPI native object identity fields](https://gnome.pages.gitlab.gnome.org/at-spi2-core/libatspi/class.Object.html)
 
+## Session lifecycle audit: Stop, Pause and Restart (2026-12-01)
+
+This section records the deliberately narrow lifecycle contract for automatic
+screen observation, the comparison against the two shipped assistants inspected
+earlier, and one defect this review reproduced and fixed.
+
+### Contract
+
+| Transition | Acknowledged conversation/screen | In-flight request | Queued manual question | Automatic observation |
+| --- | --- | --- | --- | --- |
+| Pause | retained | aborted, not published, not acknowledged | kept, dispatched on Resume | suspended, capture revoked |
+| Resume | retained | none (the aborted turn is not retried from stale state) | dispatched with acknowledged history and an explicit current-screen status | resumes; a settled screen acknowledged before Pause is not answered again |
+| Stop | dropped with the process | aborted, never published after `session_stopped` | intentionally discarded, not flushed | ends; the process exits 0 |
+| Start after Stop | new process, new in-memory context | none | none | first observation is a fresh `snapshot` |
+
+Stop is an **intentional discard**, not a promised flush. No screen text,
+transcript, answer or pending question is persisted, uploaded or replayed into
+the next session; the session-continuity section above and
+`docs/DIAGNOSTICS.md` describe the same boundary. Pause is the only transition
+that keeps acknowledged context, and it never keeps unacknowledged work.
+
+### Comparison with the inspected shipped assistants
+
+| Behavior | Cluely (static) | Final Round AI 3.0.13 (static) | SocketStream |
+| --- | --- | --- | --- |
+| Stop/end of session | pauses capture, flushes remaining transcript into the same session, re-checks the session ID, then saves it | client correlates commands by command ID and cancels pending retries when the session stops | drops the in-memory session; aborts the in-flight request and the queued question; publishes nothing after `session_stopped` |
+| Restart | reuses the saved session record | new session/command IDs; stale replies are ignored by ID | new process, new `session_id`, new context, new dedup state; a repeated question in the new session is answered exactly once |
+| Retry after failure | retained session history | bounded retries cancelled on stop | retries only unacknowledged work; a failed or cancelled turn is re-offered from the still-current screen |
+
+Evidence for the Cluely and Final Round columns is static analysis only:
+`ev_6ad3c17929a069a0271bd0f2d86b4e90bd8f239feb4d29b37f0582bee1a1acd8` and
+[FINAL-ROUND-FEATURE-INVENTORY.md](FINAL-ROUND-FEATURE-INVENTORY.md). Neither
+runtime was executed, so their flush/save ordering is reported, not verified.
+Their persistence (session records, transcripts, retry queues) is **not**
+copied here: SocketStream's requirement is an ephemeral, consent-scoped session,
+so "no flush on Stop" is the intended behavior rather than a missing feature.
+
+### Defect reproduced and fixed
+
+| Failure | Cause | Correction |
+| --- | --- | --- |
+| After Pause → Resume, an unchanged and already-acknowledged screen was offered to the model a second time (`question_detected` `question-2` with byte-identical tree text, prompt reduced to the generic screen question) leaving a duplicate answer in the panel and an extra provider call. | `observe-live` Pause replaced the whole `Deduplicator`, discarding both the answered-signature set and the learned self-updating-line history. Audio mode already kept its deduplicator, so the sessions disagreed. | `Deduplicator::rearm()` clears only the stale stability decision; Pause calls it. Acknowledged screens stay acknowledged, a screen that changed during the pause is still new content, and a learned live counter cannot make the same screen look new again. |
+
+The new regression probes a settled screen across a quiet tick, Pause, Resume
+and a further quiet window, and asserts exactly one provider request; it failed
+with `AssertionError: 'question_detected' unexpectedly found` before the fix.
+
+### Test evidence
+
+Acceptance (real CLI subprocesses, loopback provider, synthetic accessibility
+and speech helpers — `tests/acceptance/test_session_lifecycle_e2e.py`):
+
+- `test_settled_screen_is_not_answered_again_after_pause_and_resume` (new)
+- `test_changed_screen_after_resume_is_answered_once_again` (new)
+- `test_stop_discards_a_pending_turn_and_its_queued_question` (new)
+- `test_restart_after_stop_starts_an_isolated_session` (new)
+- `test_pause_does_not_acknowledge_cancelled_topic`,
+  `test_next_question_does_not_acknowledge_cancelled_topic`,
+  `test_cancelled_spoken_question_can_be_repeated_immediately`,
+  `test_successful_reply_preserves_speaker_role_changed_while_in_flight` (existing)
+- `test_delayed_read_from_before_pause_is_discarded_after_resume`
+  (`tests/acceptance/test_screen_pause_generation.py`, existing) covers a
+  pre-Pause screen read that returns after Resume.
+- `test_incremental_screen_e2e.py::test_long_session_checkpoint_and_new_session_isolation`
+  (existing) covers Stop, a fresh process and a non-inherited checkpoint.
+
+Panel state machine (`tests/test_live_state.py`, no GTK):
+`test_stop_rejects_future_events_and_preserves_answer`,
+`test_screen_read_is_ignored_after_stop`,
+`test_foreign_session_old_seq_invalid_schema`,
+`test_paused_ignores_answer_then_resumes`,
+`test_duplicate_does_not_reset_response`,
+`test_identical_question_after_resume_accepts_new_answer`,
+`test_error_and_session_restart`.
+
+Rust unit regression:
+`context::tests::resume_rearms_stability_without_forgetting_acknowledged_questions`
+and
+`context::tests::resume_keeps_learned_self_updating_lines_out_of_the_signature`.
+
+A replayed/duplicated `question_detected`, `answer_delta` or `answer_completed`
+does not start a second answer: `LiveState` rejects events for a closed request,
+an already-known request ID, a non-increasing sequence or another `session_id`,
+and the CLI only answers a settled signature once via the deduplicator.
+
+Run: 8/8 `test_session_lifecycle_e2e` cases pass, the combined screen/speech
+acceptance set runs 25 cases OK, `tests/test_live_state.py` runs 21 OK, and the
+Rust workspace passes `cargo fmt --check`, `cargo clippy --all-targets
+-- -D warnings` and 315 tests.
+
+**Unknowns:** no real desktop, microphone, portal prompt or external provider
+was used; the Cluely and Final Round columns are static observations, not
+executed behavior. A crashed (rather than Stopped) process is not covered by
+this audit; the panel closes on process exit and rejects later events, but
+in-process crash recovery is not claimed.
+
 ## Verification record — 2026-11-28
 
 `bash scripts/verify-screen-coverage.sh 886ab92147542c65a057fb3ba81f40520e763c96`

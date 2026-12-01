@@ -1014,7 +1014,11 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
                         Some(ControlCommand::Pause) if !paused => {
                             paused = true;
                             reader.pause();
-                            dedup = Deduplicator::new(128);
+                            // Re-arm stability only: a screen acknowledged
+                            // before Pause must not be answered again on
+                            // Resume, while a screen that changed while paused
+                            // is still new content.
+                            dedup.rearm();
                             last_request.clear();
                             last_screen = None;
                             pending_signature = None;

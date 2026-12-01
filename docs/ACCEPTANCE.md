@@ -157,3 +157,15 @@ statement and branch coverage. System installation still requires administrator
 authentication on the HP host; the passing runtime is explicitly user-owned.
 This finite generated-data test does not establish portal permissions, real
 screen-share exclusion, hardware audio, or unlimited-session reliability.
+
+Session-lifecycle audit (2026-12-01): an automatic `observe-live` session that
+was paused and resumed offered an unchanged, already-acknowledged screen to the
+model again (duplicate answer and extra provider call); Pause now re-arms
+observation stability without forgetting acknowledged questions. Stop remains an
+intentional discard, not a flush: the in-flight request and any queued question
+are dropped and nothing is published after `session_stopped`; a restart builds a
+fresh snapshot with no inherited history. Rust formatting, Clippy and 315 tests
+pass; `test_session_lifecycle_e2e` passes 8/8 (four new cases), the combined
+screen/speech acceptance set passes 25/25, and `tests/test_live_state.py` passes
+21/21, all with synthetic accessibility/speech helpers and a loopback provider.
+See [INCREMENTAL-SCREEN-CONTEXT.md](INCREMENTAL-SCREEN-CONTEXT.md).

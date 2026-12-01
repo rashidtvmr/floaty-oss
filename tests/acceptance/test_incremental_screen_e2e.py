@@ -125,7 +125,7 @@ class IncrementalScreenE2E(unittest.TestCase):
         temporary.write_text(json.dumps(value))
         temporary.replace(self.tree_file)
 
-    def start(self, mode="observe-live"):
+    def start(self, mode="observe-live", interval=3600):
         env = dict(os.environ, SOCKET_STREAM_HOME=str(self.root),
                    SOCKET_STREAM_CONFIG=str(self.root / "absent.json"),
                    SOCKET_STREAM_BASE_URL=f"http://127.0.0.1:{self.provider.server.server_port}/v1",
@@ -136,9 +136,10 @@ class IncrementalScreenE2E(unittest.TestCase):
         env.pop("SOCKET_STREAM_MACOS_A11Y_EXECUTABLE", None)
         args = [str(self.binary), mode, "--authorized", "--provider", "openai-compatible"]
         if mode == "observe-live":
-            args.extend(["--interval", "3600"])
+            args.extend(["--interval", str(interval)])
         else:
-            args.extend(["--source", "microphone", "--read-screen", "--read-interval", "3600", "--no-vision"])
+            args.extend(["--source", "microphone", "--read-screen", "--read-interval",
+                         str(interval), "--no-vision"])
         self.proc = subprocess.Popen(args, cwd=ROOT, env=env, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.events = queue.Queue()

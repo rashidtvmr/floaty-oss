@@ -104,6 +104,111 @@ class SessionLifecycleE2E(unittest.TestCase):
     def test_pause_does_not_acknowledge_cancelled_topic(self):
         self.assert_cancelled_topic_is_not_acknowledged(pause=True)
 
+    def observe_session(self, interval=2):
+        """Automatic screen observation with a short tick, no devices used."""
+        fixture = screen_fixture.IncrementalScreenE2E()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        fixture.start("observe-live", interval=interval)
+        return fixture
+
+    def quiet(self, fixture, seconds):
+        """Collect events for a bounded window; no request may start in it."""
+        kinds = []
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            try:
+                event = fixture.events.get(timeout=max(.01, deadline - time.monotonic()))
+            except queue.Empty:
+                break
+            self.assertIsNotNone(event, "CLI exited during the quiet window")
+            kinds.append(event["type"])
+            self.assertNotIn(event["type"], ("question_detected", "answer_started", "error"),
+                             event)
+        return kinds
+
+    def test_settled_screen_is_not_answered_again_after_pause_and_resume(self):
+        fixture = self.observe_session()
+        self.assertEqual(len(fixture.provider.requests), 1)
+        self.assertEqual(fixture.update()["kind"], "snapshot")
+        # Repeated automatic ticks of the same settled screen stay silent.
+        self.quiet(fixture, 2.5)
+        self.assertEqual(len(fixture.provider.requests), 1)
+        fixture.send("pause")
+        fixture.until("session_paused")
+        fixture.send("resume")
+        fixture.until("session_resumed")
+        # Resume keeps acknowledged screen context, so the unchanged screen is
+        # not offered to the model a second time.
+        self.quiet(fixture, 5)
+        self.assertEqual(len(fixture.provider.requests), 1)
+        fixture.send("stop")
+        fixture.until("session_stopped")
+        self.assertEqual(fixture.proc.wait(timeout=3), 0)
+
+    def test_changed_screen_after_resume_is_answered_once_again(self):
+        fixture = self.observe_session()
+        self.assertEqual(len(fixture.provider.requests), 1)
+        fixture.send("pause")
+        fixture.until("session_paused")
+        fixture.write_tree("Explain why FRESH_AFTER_RESUME content is a new question.")
+        fixture.send("resume")
+        fixture.until("session_resumed")
+        fixture.until("answer_completed")
+        self.assertEqual(len(fixture.provider.requests), 2)
+        self.assertEqual(fixture.update()["kind"], "patch")
+        self.quiet(fixture, 3)
+        self.assertEqual(len(fixture.provider.requests), 2,
+                         "the acknowledged post-resume screen must not be repeated")
+        fixture.send("stop")
+        fixture.until("session_stopped")
+        self.assertEqual(fixture.proc.wait(timeout=3), 0)
+
+    def test_stop_discards_a_pending_turn_and_its_queued_question(self):
+        fixture = self.observe_session(interval=3600)
+        queued = "Explain the QUEUED_AFTER_STOP question that must be discarded."
+        accepted = len(fixture.provider.requests)
+        self.hold_next_answer(fixture.provider)
+        fixture.write_tree("Explain a question that is still being answered at Stop.")
+        fixture.send("read-screen")
+        self.assertTrue(fixture.provider.entered.wait(5), "provider must receive the turn")
+        fixture.send("question " + queued)
+        fixture.send("stop")
+        seen = fixture.until("session_stopped")
+        kinds = [event["type"] for event in seen]
+        # Stop is an intentional discard, not a flush: the in-flight request was
+        # already sent, but it is never completed or published after Stop.
+        self.assertNotIn("answer_completed", kinds)
+        self.assertEqual(fixture.proc.wait(timeout=3), 0)
+        self.assertEqual(len(fixture.provider.requests), accepted + 1,
+                         "the queued question must not be sent after Stop")
+        self.assertNotIn(queued, json.dumps(fixture.provider.requests))
+        # No late callback may follow session_stopped.
+        self.assertIsNone(fixture.events.get(timeout=2),
+                          "the stopped session must not publish further events")
+
+    def test_restart_after_stop_starts_an_isolated_session(self):
+        fixture = self.observe_session(interval=3600)
+        self.assertEqual(len(fixture.provider.requests), 1)
+        first = fixture.update()
+        fixture.send("stop")
+        fixture.until("session_stopped")
+        self.assertEqual(fixture.proc.wait(timeout=3), 0)
+        while fixture.events.get(timeout=2) is not None:
+            pass
+        fixture.close_process()
+        fixture.start("observe-live", interval=3600)
+        self.assertEqual(len(fixture.provider.requests), 2)
+        # A restarted session rebuilds its own baseline: no inherited answer,
+        # retained dedup signature or retry backoff from the stopped session.
+        messages = fixture.provider.requests[-1]["messages"]
+        self.assertEqual([message["role"] for message in messages], ["system", "user"])
+        self.assertNotIn("Fixture answer 1.", json.dumps(messages))
+        self.assertEqual(fixture.update()["kind"], first["kind"])
+        fixture.send("stop")
+        fixture.until("session_stopped")
+        self.assertEqual(fixture.proc.wait(timeout=3), 0)
+
     def test_cancelled_spoken_question_can_be_repeated_immediately(self):
         fixture, provider = self.speech_session()
         question = "Explain how binary search handles duplicate values."

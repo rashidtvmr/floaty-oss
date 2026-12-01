@@ -126,6 +126,18 @@ impl Deduplicator {
         !self.answered.contains(&signature)
     }
 
+    /// Drop the stale stability decision of a paused session without losing
+    /// what is known about the screen.
+    ///
+    /// The next reading after Resume must be judged on its own content instead
+    /// of a pre-pause sample, yet a screen that was already acknowledged must
+    /// not be answered a second time — and the learned self-updating-line
+    /// history must survive, because forgetting it would give the same stable
+    /// screen a different signature and a spurious new answer.
+    pub fn rearm(&mut self) {
+        self.last_signature = None;
+    }
+
     /// Record that a signature has been answered.
     pub fn remember(&mut self, signature: u64) {
         self.answered.push_back(signature);
@@ -369,5 +381,81 @@ mod tests {
         assert!(d.should_process("What is 2 + 2?"));
         assert!(!d.should_process("What is 2 + 2?"));
         assert!(d.should_process("What is 3 + 3?"));
+    }
+
+    #[test]
+    fn resume_rearms_stability_without_forgetting_acknowledged_questions() {
+        let mut answered = Deduplicator::new(8);
+        let first = compact_question("Time remaining: 04:59", "Search a sorted array for a key.");
+        let (signature, stable) = answered.observe_screen(&first);
+        assert!(stable);
+        answered.remember(signature);
+        answered.rearm();
+        let (again, stable) = answered.observe_screen(&first);
+        assert_eq!(signature, again);
+        assert!(
+            stable,
+            "the first reading after Resume is judged on its own"
+        );
+        assert!(
+            !answered.is_new(again),
+            "a screen acknowledged before Pause must not be answered again"
+        );
+
+        // A screen that changed while paused is new content and is answered.
+        let mut fresh = Deduplicator::new(8);
+        let (signature, _) = fresh.observe_screen(&first);
+        fresh.remember(signature);
+        fresh.rearm();
+        let changed =
+            compact_question("Time remaining: 03:40", "Explain why a hash map is faster.");
+        let (next, stable) = fresh.observe_screen(&changed);
+        assert!(stable, "resume must not cost an extra settle tick");
+        assert_ne!(signature, next);
+        assert!(fresh.is_new(next));
+    }
+
+    #[test]
+    fn resume_keeps_learned_self_updating_lines_out_of_the_signature() {
+        let mut d = Deduplicator::new(8);
+        let reading = |counter: &str, question: &str| {
+            let mut text = String::from("window Practice\n  group\n");
+            for index in 0..50 {
+                text.push_str(&format!("  statictext filler {index}\n"));
+            }
+            text.push_str(&format!(
+                "  statictext Live viewers connected right now: {counter}\n"
+            ));
+            text.push_str(&format!("  statictext {question}\n"));
+            text
+        };
+        let (first, _) = d.observe_screen(&reading("0001", "What is binary search?"));
+        let (second, _) = d.observe_screen(&reading("0002", "What is binary search?"));
+        assert_ne!(
+            first, second,
+            "the counter still counts until it is learned as self-updating"
+        );
+        let (third, _) = d.observe_screen(&reading("0003", "What is binary search?"));
+        let (fourth, stable) = d.observe_screen(&reading("0004", "What is binary search?"));
+        assert!(stable);
+        assert_eq!(
+            third, fourth,
+            "a learned live counter no longer changes the signature"
+        );
+        d.remember(fourth);
+        d.rearm();
+        let (after, _) = d.observe_screen(&reading("0005", "What is binary search?"));
+        assert_eq!(
+            fourth, after,
+            "forgetting the learned volatile line would invent a new question"
+        );
+        assert!(
+            !d.is_new(after),
+            "an acknowledged screen is not answered again after Resume"
+        );
+        let (settled, stable) = d.observe_screen(&reading("0006", "What is binary search?"));
+        assert!(stable);
+        assert_eq!(fourth, settled);
+        assert!(!d.is_new(settled));
     }
 }
