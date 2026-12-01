@@ -96,6 +96,8 @@ def test_registration_uses_portal_v1_shapes_and_spec_triggers():
         "CTRL+ALT+C", "CTRL+ALT+HOME", "CTRL+ALT+END",
         "CTRL+ALT+PAGEUP", "CTRL+ALT+PAGEDOWN",
     ]
+    for callback, args in glib.idles:
+        callback(*args)
     assert status == ["Global shortcuts active"]
 
 
