@@ -171,6 +171,37 @@ all twenty-two entries and the enable toggle. Rust `Config::save()` writes all
 typed fields while retaining unknown fields recursively; its binding map is also
 a snapshot. `hotkeys init --force` only resets bindings and enables them.
 
+## GNOME custom-shortcut fallback (opt-in)
+
+The XDG GlobalShortcuts portal is the primary out-of-focus route on Wayland.
+When it cannot route — no portal, denied consent, or a conflicted binding — the
+workspace logs a status and offers an **opt-in fallback that uses your own GNOME
+custom shortcuts**. On sessions where no portal attempt is made (X11), the
+fallback is offered directly.
+
+How it works:
+
+- The app listens on a private, same-user AF_UNIX socket
+  (`$XDG_RUNTIME_DIR/socketstream-gnome-shortcut.sock`, mode `0600`).
+  Callers are authenticated with `SO_PEERCRED` (same uid only).
+- **Enable:** GNOME Settings → Keyboard → Custom Shortcuts → Add, and use the
+  exact command lines the workspace logs, one per action, for example:
+
+  ```sh
+  python3 …/ui/gnome_shortcut_fallback.py --socket $XDG_RUNTIME_DIR/socketstream-gnome-shortcut.sock capture_screen
+  ```
+
+  Each press of a desktop-defined shortcut sends exactly one command; the app
+  runs it on the GTK main thread through the same dispatch entry the portal
+  uses. No window is presented, so focus does not switch, and only the portal's
+  five actions are accepted — never `pin_question`, capture authorization,
+  session control or Quit.
+- **Undo:** delete those entries in GNOME Settings → Keyboard → Custom
+  Shortcuts. SocketStream never writes GNOME settings, never grabs or reads
+  keys, and never overwrites your bindings; it only stops listening.
+- **Mutual exclusion:** while the portal reports `Global shortcuts active` the
+  socket is closed, so a command can never double-fire with a portal binding.
+
 ## Platform behavior
 
 ### Linux — X11

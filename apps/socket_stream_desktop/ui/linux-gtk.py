@@ -244,6 +244,8 @@ def create_window():
             self._pause_pending = False
             self._accel_group = None
             self._global_shortcuts = None
+            self._gnome_shortcut_fallback = None
+            self._portal_shortcuts_active = False
             self._recording_action = ""
             self._navigating = False
             self._syncing_blending = False
@@ -317,6 +319,10 @@ def create_window():
                     GLib, Gio, self._run_portal_shortcut, self._global_shortcut_status,
                     self.shortcuts)
                 self._global_shortcuts.start()
+            else:
+                # No GlobalShortcuts portal attempt on this session: offer the
+                # opt-in GNOME custom shortcut route right away.
+                GLib.idle_add(self._offer_gnome_shortcut_fallback)
             self._fill_shortcut_form()
             self.preview_appearance()
             self._theme_settings = Gtk.Settings.get_default()
@@ -745,8 +751,44 @@ def create_window():
             return self._run_shortcut(action)
 
         def _global_shortcut_status(self, status):
-            if not self._exiting:
-                self.write(status + "\n")
+            if self._exiting:
+                return
+            self.write(status + "\n")
+            if status == "Global shortcuts active":
+                # Mutual exclusion: the portal owns global shortcuts, so the
+                # GNOME custom shortcut endpoint must stay closed.
+                self._portal_shortcuts_active = True
+                if self._gnome_shortcut_fallback is not None:
+                    self._gnome_shortcut_fallback.set_portal_active(True)
+            elif status.startswith("Global shortcut"):
+                # The portal did not route: offer the opt-in GNOME custom
+                # shortcut fallback (user-defined desktop bindings only).
+                self._offer_gnome_shortcut_fallback()
+
+        def _gnome_fallback_actions(self):
+            """Same action allowlist the portal registers; never more."""
+            from global_shortcuts import DEFAULT_GLOBAL_SHORTCUTS
+            bound = set(self.shortcuts.actions())
+            return tuple(item.action for item in DEFAULT_GLOBAL_SHORTCUTS
+                         if item.action in bound)
+
+        def _offer_gnome_shortcut_fallback(self):
+            """Start the private endpoint that desktop-defined shortcuts call.
+
+            The desktop (GNOME Settings custom shortcut) owns the binding; the
+            app only listens for one authenticated same-user command and runs
+            it through the existing main-thread portal dispatch. No key grab,
+            no focus switch, no GNOME settings written.
+            """
+            if self._exiting or self._portal_shortcuts_active:
+                return False
+            if self._gnome_shortcut_fallback is None:
+                from gnome_shortcut_fallback import GnomeShortcutFallback
+                self._gnome_shortcut_fallback = GnomeShortcutFallback(
+                    GLib, self._run_portal_shortcut, self._global_shortcut_status,
+                    self._gnome_fallback_actions())
+            self._gnome_shortcut_fallback.start()
+            return False
 
         def _fill_shortcut_form(self, shortcut_map=None, enabled=None):
             self._cancel_shortcut_recording()
@@ -836,6 +878,9 @@ def create_window():
                 return
             self._install_shortcuts(shortcut_map, enabled)
             if self._global_shortcuts is not None:
+                # Portal outcome is unknown until it answers; allow the
+                # fallback to be offered again if this attempt does not route.
+                self._portal_shortcuts_active = False
                 self._global_shortcuts.update_shortcuts(shortcut_map)
             self._fill_shortcut_form()
             self.feedback(self.shortcut_message, "Shortcuts saved and applied." if enabled else "Saved · Shortcuts disabled.")
@@ -2388,6 +2433,9 @@ def create_window():
             if self._global_shortcuts is not None:
                 self._global_shortcuts.close()
                 self._global_shortcuts = None
+            if self._gnome_shortcut_fallback is not None:
+                self._gnome_shortcut_fallback.stop()
+                self._gnome_shortcut_fallback = None
             self._capture_refresh.close()
             self._share_refresh.close()
             for handler in getattr(self, "_theme_signals", []):
