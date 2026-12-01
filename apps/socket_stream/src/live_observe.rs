@@ -99,6 +99,68 @@ pub(crate) fn plausible_question(text: &str) -> bool {
         && text.chars().filter(|ch| ch.is_alphabetic()).count() >= 12
 }
 
+/// Delay before confirming a screen that changed since the previous reading.
+/// The changed text is already in hand; this only proves the page stopped
+/// moving, so a quarter second replaces a whole read interval.
+const SETTLE_DELAY: Duration = Duration::from_millis(250);
+
+/// Confirmation reads allowed per change before falling back to the interval.
+/// Bounded so a page that keeps animating cannot turn confirmation into a
+/// free-running capture loop.
+const SETTLE_MAX_READS: u8 = 3;
+
+/// What one screen observation means for the live loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Observe {
+    /// Nothing new: an answered or unchanged screen stays answered.
+    Ignore,
+    /// New, settled and no answer in flight: answer it now.
+    Answer,
+    /// New but unsettled: confirm after [`SETTLE_DELAY`] instead of waiting a
+    /// full interval for the next tick.
+    Confirm,
+    /// New but an answer is in flight, or the confirmation budget is spent:
+    /// remember it and let the next interval tick decide.
+    Defer,
+}
+
+/// Pure decision table for one observation, so the fast path is testable
+/// without a desktop. `confirming` marks a confirmation read, which does not
+/// start a fresh budget; `used` counts confirmations already scheduled since
+/// the last interval tick.
+fn observe_action(new: bool, stable: bool, idle: bool, confirming: bool, used: &mut u8) -> Observe {
+    if !new {
+        *used = 0;
+        return Observe::Ignore;
+    }
+    if idle && stable {
+        *used = 0;
+        return Observe::Answer;
+    }
+    if !confirming {
+        // An interval tick starts a fresh confirmation budget.
+        *used = 0;
+    }
+    if idle && !stable && *used < SETTLE_MAX_READS {
+        *used += 1;
+        return Observe::Confirm;
+    }
+    Observe::Defer
+}
+
+/// Delay before re-reading the screen after an answer finished, or `None` when
+/// no read is due. Only a screen that actually changed during the answer is
+/// re-read, and only after a successful answer: a failed provider stays on the
+/// interval so a broken endpoint cannot be retried in a tight loop.
+fn settle_after_answer(
+    awaiting: Option<(u64, bool)>,
+    committed: bool,
+    new: bool,
+) -> Option<Duration> {
+    let (_, stable) = awaiting?;
+    (committed && new).then_some(if stable { Duration::ZERO } else { SETTLE_DELAY })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ControlCommand {
     Pause,
@@ -1161,6 +1223,15 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
     let mut last_screen: Option<String> = None;
     let mut context = LiveContext::default();
     let mut pending_signature = None;
+    // Newest screen that is new but not yet answered: (signature, settled).
+    // Kept so a screen that changed while an answer streamed can be read the
+    // moment that answer finishes instead of a full interval later.
+    let mut awaiting: Option<(u64, bool)> = None;
+    // One-shot confirmation read for a screen that just changed. Armed only by
+    // an observed change or a finished answer, never by a timer of its own, so
+    // reading stays at one per interval plus one confirmation per change.
+    let mut settle_at: Option<tokio::time::Instant> = None;
+    let mut settle_reads = 0_u8;
     // One queued manual question while an answer is still streaming; latest
     // request wins once the current answer completes.
     let mut manual_pending: Option<String> = None;
@@ -1218,6 +1289,89 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
             }
         }};
     }
+    // One observation, shared by the interval tick and by the short
+    // confirmation read that replaces waiting out a whole interval after a
+    // change. `$confirming` marks the shorter read: it does not restart the
+    // confirmation budget, so a page that keeps changing cannot schedule
+    // confirmations forever.
+    macro_rules! observe_once {
+        ($confirming:expr) => {{
+            observations += 1;
+            let reading = reader.read_once();
+            last_screen = None;
+            if let Reading::Question(text, ..) = &reading {
+                last_screen = Some(bound_context(text));
+            }
+            match reading {
+                Reading::Question(text, display, source) if plausible_question(&text) => {
+                    let (signature, stable) = dedup.observe_screen(&text);
+                    let action = observe_action(
+                        dedup.is_new(signature),
+                        stable,
+                        pending.is_none(),
+                        $confirming,
+                        &mut settle_reads,
+                    );
+                    // Never abort an in-flight model call. A page with a
+                    // ticking timer or live counter changes its text every
+                    // observation; aborting on each change meant no answer
+                    // ever completed. Observe every tick so the volatile
+                    // lines are learned even while a call is pending, and
+                    // answer only once the screen has settled and is new.
+                    match action {
+                        Observe::Answer => {
+                            awaiting = None;
+                            settle_at = None;
+                            pending_signature = Some(signature);
+                            request_number += 1;
+                            let rid = format!("question-{request_number}");
+                            last_request.clone_from(&rid);
+                            emit_question!(source, &rid, &text, &display);
+                            emit!("answer_started", source, Some(&rid), None);
+                            spawn_turn!(rid, SCREEN_QUESTION);
+                            warned_accessibility = false;
+                            warned_ocr = false;
+                        }
+                        Observe::Ignore => {
+                            awaiting = None;
+                            settle_at = None;
+                        }
+                        Observe::Confirm => {
+                            awaiting = Some((signature, stable));
+                            settle_at = Some(tokio::time::Instant::now() + SETTLE_DELAY);
+                        }
+                        Observe::Defer => {
+                            awaiting = Some((signature, stable));
+                        }
+                    }
+                }
+                Reading::Question(_, _, _) => {},
+                Reading::Insufficient if !warned_accessibility => {
+                    warned_accessibility = true;
+                    emit!("error", "accessibility", None,
+                        Some("No accessible question. Focus a permitted window; enable local OCR fallback explicitly if needed."));
+                }
+                Reading::AccessibilityUnavailable(reason) if !warned_accessibility => {
+                    warned_accessibility = true;
+                    let message = if reason.is_empty() {
+                        "Accessibility unavailable; check AT-SPI/AX permission or enable local OCR fallback explicitly.".to_owned()
+                    } else {
+                        format!("Accessibility unavailable: {reason} Enable local OCR fallback explicitly if needed.")
+                    };
+                    emit!("error", "accessibility", None, Some(&message));
+                }
+                Reading::OcrFailed(reason) if !warned_ocr => {
+                    warned_ocr = true;
+                    let message = format!(
+                        "Local OCR source unavailable ({reason}). Check OS capture permission and Tesseract installation."
+                    );
+                    emit!("error", "ocr", None, Some(&message));
+                }
+                _ => {},
+            }
+            if observations >= max && pending.is_none() { break; }
+        }};
+    }
     let stop = tokio::signal::ctrl_c();
     tokio::pin!(stop);
     loop {
@@ -1237,6 +1391,8 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
                             last_request.clear();
                             last_screen = None;
                             pending_signature = None;
+                            awaiting = None;
+                            settle_at = None;
                             if let Some(task) = pending.take() { task.abort(); }
                             emit!("session_paused", "system", None, None);
                         }
@@ -1322,58 +1478,19 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
                 }
             }
             _ = ticker.tick(), if observations < max && !paused => {
-                observations += 1;
-                let reading = reader.read_once();
-                last_screen = None;
-                if let Reading::Question(text, ..) = &reading {
-                    last_screen = Some(bound_context(text));
+                observe_once!(false);
+            }
+            _ = async move {
+                match settle_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
                 }
-                match reading {
-                    Reading::Question(text, display, source) if plausible_question(&text) => {
-                        // Never abort an in-flight model call. A page with a
-                        // ticking timer or live counter changes its text every
-                        // observation; aborting on each change meant no answer
-                        // ever completed. Observe every tick so the volatile
-                        // lines are learned even while a call is pending, and
-                        // answer only once the screen has settled and is new.
-                        let (signature, stable) = dedup.observe_screen(&text);
-                        if pending.is_none() && stable && dedup.is_new(signature) {
-                            pending_signature = Some(signature);
-                            request_number += 1;
-                            let rid = format!("question-{request_number}");
-                            last_request.clone_from(&rid);
-                            emit_question!(source, &rid, &text, &display);
-                            emit!("answer_started", source, Some(&rid), None);
-                            spawn_turn!(rid, SCREEN_QUESTION);
-                            warned_accessibility = false;
-                            warned_ocr = false;
-                        }
-                    }
-                    Reading::Question(_, _, _) => {},
-                    Reading::Insufficient if !warned_accessibility => {
-                        warned_accessibility = true;
-                        emit!("error", "accessibility", None,
-                            Some("No accessible question. Focus a permitted window; enable local OCR fallback explicitly if needed."));
-                    }
-                    Reading::AccessibilityUnavailable(reason) if !warned_accessibility => {
-                        warned_accessibility = true;
-                        let message = if reason.is_empty() {
-                            "Accessibility unavailable; check AT-SPI/AX permission or enable local OCR fallback explicitly.".to_owned()
-                        } else {
-                            format!("Accessibility unavailable: {reason} Enable local OCR fallback explicitly if needed.")
-                        };
-                        emit!("error", "accessibility", None, Some(&message));
-                    }
-                    Reading::OcrFailed(reason) if !warned_ocr => {
-                        warned_ocr = true;
-                        let message = format!(
-                            "Local OCR source unavailable ({reason}). Check OS capture permission and Tesseract installation."
-                        );
-                        emit!("error", "ocr", None, Some(&message));
-                    }
-                    _ => {},
-                }
-                if observations >= max && pending.is_none() { break; }
+            }, if settle_at.is_some() && observations < max && !paused && pending.is_none() => {
+                // Confirmation reads are event driven: armed only when a change
+                // was observed or an answer finished, so an unchanged screen
+                // still costs exactly one read per interval.
+                settle_at = None;
+                observe_once!(true);
             }
             Some(message) = receiver.recv(), if !paused => {
                 match message {
@@ -1425,6 +1542,17 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
                             emit_question!("manual", &rid, &text, &text);
                             emit!("answer_started", "manual", Some(&rid), None);
                             spawn_turn!(rid, &text);
+                        }
+                        // A screen that changed while this answer streamed is
+                        // read now instead of a full interval later; a screen
+                        // that never changed needs no read at all, and a failed
+                        // answer stays on the interval so a broken provider
+                        // cannot be retried in a tight loop.
+                        let changed =
+                            awaiting.is_some_and(|(signature, _)| dedup.is_new(signature));
+                        if let Some(delay) = settle_after_answer(awaiting, committed, changed) {
+                            settle_reads = 0;
+                            settle_at = Some(tokio::time::Instant::now() + delay);
                         }
                     }
                 }
@@ -1515,6 +1643,73 @@ mod tests {
         assert!(!plausible_question("abc"));
         assert_eq!(limit(&[], "--interval", 4, 2, 3600).unwrap(), 4);
         assert!(limit(&["--interval".into(), "1".into()], "--interval", 4, 2, 3600).is_err());
+    }
+
+    #[test]
+    fn screen_observations_answer_settle_and_confirm_within_one_interval() {
+        let mut used = 0_u8;
+        // An answered or unchanged screen is never answered twice.
+        assert_eq!(
+            observe_action(false, true, true, false, &mut used),
+            Observe::Ignore
+        );
+        assert_eq!(used, 0);
+        // A settled new screen with no answer in flight is answered at once.
+        assert_eq!(
+            observe_action(true, true, true, false, &mut used),
+            Observe::Answer
+        );
+        // A change is confirmed shortly instead of waiting for the next tick.
+        assert_eq!(
+            observe_action(true, false, true, false, &mut used),
+            Observe::Confirm
+        );
+        assert_eq!(used, 1);
+        // Confirmation reads do not restart the budget, so an animating page
+        // falls back to the interval instead of polling forever.
+        for _ in 0..4 {
+            observe_action(true, false, true, true, &mut used);
+        }
+        assert_eq!(used, SETTLE_MAX_READS);
+        assert_eq!(
+            observe_action(true, false, true, true, &mut used),
+            Observe::Defer
+        );
+        // An answer in flight defers even a settled change; the next interval
+        // tick starts a fresh confirmation budget.
+        let mut busy = 0_u8;
+        assert_eq!(
+            observe_action(true, true, false, false, &mut busy),
+            Observe::Defer
+        );
+        assert_eq!(
+            observe_action(true, false, true, false, &mut busy),
+            Observe::Confirm
+        );
+        assert_eq!(busy, 1);
+        // The confirmation delay is always shorter than the shortest interval.
+        assert!(SETTLE_DELAY < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn only_a_changed_screen_is_reread_after_an_answer() {
+        let settled = Some((7_u64, true));
+        let unsettled = Some((7_u64, false));
+        // The screen changed and settled during the answer: read it at once.
+        assert_eq!(
+            settle_after_answer(settled, true, true),
+            Some(Duration::ZERO)
+        );
+        // Still moving: confirm after the settle delay, not a full interval.
+        assert_eq!(
+            settle_after_answer(unsettled, true, true),
+            Some(SETTLE_DELAY)
+        );
+        // An unchanged screen needs no read at all.
+        assert_eq!(settle_after_answer(settled, true, false), None);
+        assert_eq!(settle_after_answer(None, true, true), None);
+        // A failed answer stays on the interval instead of retrying at once.
+        assert_eq!(settle_after_answer(settled, false, true), None);
     }
 
     #[test]

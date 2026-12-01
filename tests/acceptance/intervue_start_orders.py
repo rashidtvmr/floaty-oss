@@ -12,6 +12,14 @@ Default: both launch orders, two questions each, local deterministic answers.
 --openai-relay http://127.0.0.1:PORT/v1 --model MODEL permits submitting the
 synthetic screen requests to a parent-managed authenticated OpenAI proxy.
 The proxy must implement /chat/completions. Never pass credentials as options.
+
+The read interval defaults to 5 s, the GTK panel's own default, so detection
+latency after Next is measured the way a user experiences it. --timings prints
+one JSON line per question with Next -> question_detected, Next -> provider
+request and completion -> detection. --answer-delay N holds each mock answer
+open for N seconds so the Next click for question 2 lands while the previous
+answer is still streaming; it must exceed two intervals so the changed screen
+is already settled when that answer completes.
 """
 import argparse
 from contextlib import ExitStack
@@ -102,8 +110,10 @@ def server(stack, args, rows, seen):
                 data = self.rfile.read(size)
                 request = json.loads(data)
                 index = len(seen["calls"])
-                seen["calls"].append(index)
-                require(index < len(rows) and index == seen["turn"], "duplicate provider call")
+                # Validate before publishing the call, so the harness cannot
+                # observe a request that then fails its turn check.
+                require(index < len(rows) and index == seen["turn"],
+                        f"duplicate provider call: index {index} turn {seen['turn']}")
                 question, answer, _ = rows[index]
                 latest = request["messages"][-1]
                 require(latest["role"] == "user" and isinstance(latest["content"], str),
@@ -117,6 +127,12 @@ def server(stack, args, rows, seen):
                     window = update["window"]
                     require(window["source"] == "atspi" and window["pid"] == seen["chrome"],
                             "provider screen target mismatch")
+                seen["calls"].append(index)
+                seen["provider_times"].append(time.monotonic())
+                # Hold the answer open only after the request is validated, so
+                # the harness still fails fast on a wrong or duplicate call.
+                if args.answer_delay:
+                    time.sleep(args.answer_delay)
                 if args.openai_relay:
                     target = urlsplit(args.openai_relay)
                     conn = http.client.HTTPConnection("127.0.0.1", target.port, timeout=35)
@@ -162,7 +178,10 @@ def spawn(stack, *command):
 def desktop(stack, root, args):
     keep = {k: os.environ[k] for k in ("PATH", "LD_LIBRARY_PATH", "XDG_DATA_DIRS") if k in os.environ}
     os.environ.clear()
-    os.environ.update(keep, HOME=str(root), XDG_RUNTIME_DIR=str(root), LANG="C.UTF-8",
+    # TMPDIR stays inside the private root: GTK/GLib fall back to the shared
+    # /tmp otherwise, which is a host quota and a host data path.
+    os.environ.update(keep, HOME=str(root), XDG_RUNTIME_DIR=str(root), TMPDIR=str(root),
+                      LANG="C.UTF-8",
                       WLR_BACKENDS="headless", WLR_RENDERER="pixman", WLR_LIBINPUT_NO_DEVICES="1",
                       XDG_SESSION_TYPE="wayland", GTK_MODULES="atk-bridge", GTK_A11Y="always",
                       GDK_BACKEND="wayland", GSETTINGS_BACKEND="memory", GIO_USE_VFS="local", SOCKET_STREAM_HOME=str(ROOT),
@@ -208,7 +227,7 @@ def browser(stack, root, args, url, seen, question):
 
 def run_case(args, root, stack):
     rows = rounds(args.seed)
-    seen = {"calls": [], "turn": 0}
+    seen = {"calls": [], "turn": 0, "provider_times": []}
     desktop(stack, root, args)
     url = server(stack, args, rows, seen)
     import gi
@@ -244,7 +263,21 @@ def run_case(args, root, stack):
     app.screen_check.set_active(True)
     app.force_ocr.set_active(False)
     app.portal.set_active(False)
-    app.interval.set_value(2)
+    app.interval.set_value(args.interval)
+    # Timestamp every live event at the controller so detection latency is
+    # measured from the Next click, not from a later panel render.
+    stamps = {}
+    apply_event = app.apply_live_event
+
+    def stamp_event(event):
+        stamps.setdefault(event.get("type"), []).append(
+            (time.monotonic(), event.get("request_id")))
+        return apply_event(event)
+
+    app.apply_live_event = stamp_event
+
+    def stamped(kind, request):
+        return next((when for when, rid in stamps.get(kind, ()) if rid == request), None)
     if args.order == "browser-first":
         js = browser(stack, root, args, url, seen, rows[0][0])
     consent = []
@@ -269,16 +302,33 @@ def run_case(args, root, stack):
     until(lambda: subprocess.run(["swaymsg", f"[pid={seen['chrome']}] focus"],
                                  stdout=subprocess.DEVNULL, timeout=3).returncode == 0,
           "owned Chrome window did not map", pump=pump)
+    timings = []
+    answer_budget = 45 if args.openai_relay else 20
+    if args.answer_delay:
+        # The first answer is held open, so completion plus the worst detection
+        # wait after it both have to fit in one budget.
+        answer_budget += 2 * args.answer_delay + args.interval
     for i, (question, answer, pattern) in enumerate(rows):
+        click = None
         if i:
             seen["turn"] = i
+            if args.answer_delay:
+                # Question 2 has to change the screen while answer 1 streams.
+                until(lambda: len(seen["calls"]) >= i,
+                      f"provider call {i} missing before Next", pump=pump)
+            click = time.monotonic()
             js("document.querySelector('#next').click()")
         require(js("document.querySelector('#prompt').innerText") == question, "DOM oracle mismatch")
+        if i == 0 and args.answer_delay:
+            # Answer 1 is deliberately still open; its panel text is checked
+            # from history once both answers are in.
+            until(lambda: len(seen["calls"]) >= 1, "provider call 1 missing", pump=pump)
+            continue
         def complete():
             view = app.live_state.snapshot()
             return view["stage"] == "complete" and len(app.live_state.history()) == i + 1
         until(complete, f"GTK answer {i + 1} timeout (requests={len(seen['calls'])})",
-              seconds=45 if args.openai_relay else 20, pump=pump)
+              seconds=answer_budget, pump=pump)
         def rendered():
             buf = app.floating.answer.get_buffer()
             return buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True).strip()
@@ -291,9 +341,53 @@ def run_case(args, root, stack):
         require(app.floating.window.get_mapped() and app.live_state.snapshot()["session_id"] == session,
                 "answer not mapped in original GTK session")
         require(len(seen["calls"]) == i + 1, "provider call count mismatch")
+        if i:
+            timings.append(record_latency(args, stamps, seen, i, click))
+    if args.answer_delay:
+        first = app.live_state.history()[0]
+        require(rows[0][1] in (first.get("answer") or "").splitlines(),
+                "streamed answer 1 missing from history")
     deadline = time.monotonic() + 5
     until(lambda: time.monotonic() >= deadline, "settling timed out", seconds=7, pump=pump)
     require(len(seen["calls"]) == len(app.live_state.history()) == 2, "duplicate question or answer")
+    require(len([event for event in stamps.get("question_detected", ())
+                 if event[1] and event[1].startswith("question-")]) == 2,
+            "duplicate or missing question_detected")
+
+
+def record_latency(args, stamps, seen, i, click):
+    """Assert the Next-click latency budget and return the measured numbers."""
+    current, previous = f"question-{i + 1}", f"question-{i}"
+
+    def stamped(kind, request):
+        return next((when for when, rid in stamps.get(kind, ()) if rid == request), None)
+
+    detected = stamped("question_detected", current)
+    sent = seen["provider_times"][i]
+    finished = stamped("answer_completed", previous)
+    done = stamped("answer_completed", current)
+    require(None not in (detected, sent, finished, done), "timing stamps missing")
+    metrics = {
+        "order": args.order, "interval": args.interval, "answer_delay": args.answer_delay,
+        "question": i + 1,
+        "click_to_detection_s": round(detected - click, 3),
+        "click_to_provider_s": round(sent - click, 3),
+        "previous_completion_to_detection_s": round(detected - finished, 3),
+        "click_to_completion_s": round(done - click, 3),
+    }
+    if args.timings:
+        print("TIMING " + json.dumps(metrics), flush=True)
+    allowed = args.answer_delay + args.interval + args.latency_budget
+    require(metrics["click_to_detection_s"] <= allowed,
+            f"question {i + 1} detected {metrics['click_to_detection_s']}s after Next "
+            f"(allowed {allowed}s: interval {args.interval} + budget {args.latency_budget})")
+    if args.answer_delay:
+        # The changed screen was already settled while answer 1 streamed, so
+        # detection must not wait for another full read interval.
+        require(metrics["previous_completion_to_detection_s"] <= args.latency_budget,
+                f"question {i + 1} waited {metrics['previous_completion_to_detection_s']}s "
+                f"after the previous answer completed")
+    return metrics
 
 
 def main():
@@ -307,8 +401,25 @@ def main():
     parser.add_argument("--openai-relay")
     parser.add_argument("--model", default="fixture-model")
     parser.add_argument("--mismatch", action="store_true", help="negative control: must fail at provider")
+    parser.add_argument("--interval", type=int, default=5,
+                        help="observe-live read interval; 5 is the GTK panel default")
+    parser.add_argument("--answer-delay", type=float, default=0.0,
+                        help="seconds each mock answer stays open, so Next lands mid-answer")
+    parser.add_argument("--timings", action="store_true",
+                        help="print one TIMING JSON line per question")
+    parser.add_argument("--latency-budget", type=float, default=2.5,
+                        help="seconds allowed on top of the interval for Next -> detection, "
+                             "and alone after a completed answer for its successor")
     args = parser.parse_args()
     require(0 <= args.seed < 2**32, "seed must be uint32")
+    require(2 <= args.interval <= 3600, "interval must be 2-3600 seconds")
+    require(args.latency_budget > 0, "latency budget must be positive")
+    if args.answer_delay:
+        # Settle before completion and still leave a whole interval of slack
+        # after it, so the completion -> detection wait is measurable either way.
+        require(2 * args.interval < args.answer_delay < 3 * args.interval - args.latency_budget,
+                f"answer delay must sit between {2 * args.interval} and "
+                f"{3 * args.interval - args.latency_budget} seconds for interval {args.interval}")
     args.cli = args.cli.resolve(strict=True)
     args.ai_mock = args.ai_mock.resolve(strict=True)
     if args.openai_relay:
@@ -319,7 +430,7 @@ def main():
         random.Random(args.seed).shuffle(orders)
         for order in orders:
             subprocess.run([sys.executable, __file__, *sys.argv[1:], "--order", order],
-                           timeout=120, check=True)
+                           timeout=120 + int(4 * args.answer_delay), check=True)
     else:
         with tempfile.TemporaryDirectory(prefix="intervue-") as private, ExitStack() as stack:
             run_case(args, Path(private), stack)
