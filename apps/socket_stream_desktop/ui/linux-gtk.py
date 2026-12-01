@@ -37,6 +37,15 @@ from shortcuts import (  # noqa: E402  (path set just above)
 )
 from answer_format import question_title  # noqa: E402
 from background_refresh import BackgroundRefresh  # noqa: E402
+from gnome_shortcut_fallback import (  # noqa: E402  (path set just above)
+    ROUTE_ENV,
+    ROUTE_GNOME_CUSTOM,
+    ROUTE_PORTAL,
+    apply_portal_status,
+    route_recognized,
+    shortcut_route,
+    should_offer,
+)
 from ui_theme import style  # noqa: E402
 from provider_settings import (  # noqa: E402  (path set just above)
     PROVIDER_SETTING_KEYS,
@@ -246,6 +255,9 @@ def create_window():
             self._global_shortcuts = None
             self._gnome_shortcut_fallback = None
             self._portal_shortcuts_active = False
+            # Explicit opt-in route: "portal" (default) or "gnome-custom",
+            # which disables portal registration entirely (see SHORTCUTS.md).
+            self._shortcut_route = shortcut_route()
             self._recording_action = ""
             self._navigating = False
             self._syncing_blending = False
@@ -313,15 +325,23 @@ def create_window():
             )
             build_workspace(self)
             self._install_shortcuts()
-            if session.session_type == "wayland":
+            if not route_recognized():
+                self.write(f"Ignored unknown {ROUTE_ENV} value; "
+                           "using the default portal route.\n")
+            if session.session_type == "wayland" and self._shortcut_route == ROUTE_PORTAL:
                 from global_shortcuts import GlobalShortcutsPortal
                 self._global_shortcuts = GlobalShortcutsPortal(
                     GLib, Gio, self._run_portal_shortcut, self._global_shortcut_status,
                     self.shortcuts)
                 self._global_shortcuts.start()
             else:
-                # No GlobalShortcuts portal attempt on this session: offer the
-                # opt-in GNOME custom shortcut route right away.
+                if self._shortcut_route == ROUTE_GNOME_CUSTOM:
+                    # Active-but-misrouted portal case: registration is
+                    # disabled, so the desktop-defined route owns shortcuts.
+                    self.write(f"Shortcut route: {ROUTE_ENV}={ROUTE_GNOME_CUSTOM} · "
+                               "GlobalShortcuts portal registration disabled.\n")
+                # No portal attempt on this session (or portal route chosen
+                # off Wayland): offer the opt-in GNOME custom shortcut route.
                 GLib.idle_add(self._offer_gnome_shortcut_fallback)
             self._fill_shortcut_form()
             self.preview_appearance()
@@ -754,13 +774,14 @@ def create_window():
             if self._exiting:
                 return
             self.write(status + "\n")
-            if status == "Global shortcuts active":
+            action = apply_portal_status(self._shortcut_route, status)
+            if action == "close-fallback":
                 # Mutual exclusion: the portal owns global shortcuts, so the
                 # GNOME custom shortcut endpoint must stay closed.
                 self._portal_shortcuts_active = True
                 if self._gnome_shortcut_fallback is not None:
                     self._gnome_shortcut_fallback.set_portal_active(True)
-            elif status.startswith("Global shortcut"):
+            elif action == "offer":
                 # The portal did not route: offer the opt-in GNOME custom
                 # shortcut fallback (user-defined desktop bindings only).
                 self._offer_gnome_shortcut_fallback()
@@ -780,7 +801,9 @@ def create_window():
             it through the existing main-thread portal dispatch. No key grab,
             no focus switch, no GNOME settings written.
             """
-            if self._exiting or self._portal_shortcuts_active:
+            if self._exiting or not should_offer(self._shortcut_route,
+                                                 self._portal_shortcuts_active,
+                                                 self.shortcuts_enabled):
                 return False
             if self._gnome_shortcut_fallback is None:
                 from gnome_shortcut_fallback import GnomeShortcutFallback
@@ -882,6 +905,14 @@ def create_window():
                 # fallback to be offered again if this attempt does not route.
                 self._portal_shortcuts_active = False
                 self._global_shortcuts.update_shortcuts(shortcut_map)
+            # The desktop-defined route follows rebinds and the enable switch.
+            if self._gnome_shortcut_fallback is not None:
+                self._gnome_shortcut_fallback.update_actions(
+                    self._gnome_fallback_actions())
+            if enabled:
+                self._offer_gnome_shortcut_fallback()
+            elif self._gnome_shortcut_fallback is not None:
+                self._gnome_shortcut_fallback.set_enabled(False)
             self._fill_shortcut_form()
             self.feedback(self.shortcut_message, "Shortcuts saved and applied." if enabled else "Saved · Shortcuts disabled.")
 

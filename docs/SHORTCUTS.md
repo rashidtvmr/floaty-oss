@@ -179,6 +179,34 @@ workspace logs a status and offers an **opt-in fallback that uses your own GNOME
 custom shortcuts**. On sessions where no portal attempt is made (X11), the
 fallback is offered directly.
 
+### Choosing the route explicitly
+
+`SOCKET_STREAM_SHORTCUT_ROUTE` selects the route before launch (default
+`portal`). Use this when the portal reports `Global shortcuts active` but the
+keys demonstrably do not reach the app (observed on a real host: registration
+succeeds, Chrome keeps the keys):
+
+| Value | Behavior |
+|---|---|
+| `portal` (default), `xdg`, `auto` | Register with the XDG GlobalShortcuts portal; the fallback is offered only if the portal fails. |
+| `gnome-custom`, `gnome`, `custom`, `fallback` | **Portal registration is disabled entirely**; only your GNOME custom shortcuts are served, even if some other component reports the portal as active. |
+
+Set it in the actual launchers (both document the variable):
+
+```sh
+# scripts/start-linux.sh, scripts/start-linux-identified.sh
+SOCKET_STREAM_SHORTCUT_ROUTE=gnome-custom ./scripts/start-linux.sh
+```
+
+For GNOME app-menu launches, put `SOCKET_STREAM_SHORTCUT_ROUTE=gnome-custom`
+in `~/.config/environment.d/socketstream.conf` (or edit
+`~/.local/bin/socketstream-identified-start`). Unknown values are ignored, a
+warning is logged, and the default portal route is kept. The route also
+respects **Shortcuts → enabled**: with shortcuts disabled the endpoint never
+listens, and a rebind/unbind is applied to the served action set on Save.
+
+### How it works
+
 How it works:
 
 - The app listens on a private, same-user AF_UNIX socket
@@ -199,8 +227,31 @@ How it works:
 - **Undo:** delete those entries in GNOME Settings → Keyboard → Custom
   Shortcuts. SocketStream never writes GNOME settings, never grabs or reads
   keys, and never overwrites your bindings; it only stops listening.
-- **Mutual exclusion:** while the portal reports `Global shortcuts active` the
-  socket is closed, so a command can never double-fire with a portal binding.
+- **Mutual exclusion:** in the portal route, while the portal reports
+  `Global shortcuts active` the socket is closed, so a command can never
+  double-fire with a portal binding. In the `gnome-custom` route the portal is
+  never registered, so double-fire is impossible there too.
+
+### Verifying the route
+
+Automated (headless, no host window or settings):
+
+```sh
+./scripts/verify-shortcut-route.sh   # needs broadwayd + python3-gi
+```
+
+Manual on the live desktop:
+
+1. Launch with `SOCKET_STREAM_SHORTCUT_ROUTE=gnome-custom`; the log shows
+   `GlobalShortcuts portal registration disabled` and the enable guide.
+2. Confirm the workspace did **not** register a portal session (no
+   `Global shortcuts active` line appears) and that
+   `$XDG_RUNTIME_DIR/socketstream-gnome-shortcut.sock` exists with mode `0600`.
+3. Add one custom shortcut with the logged command, press the key once while
+   another window (e.g. Chrome) has focus: exactly one action runs and focus
+   does not move. Set **Shortcuts → enabled** off, Save, and the endpoint
+   disappears (`SocketStream only stops listening`).
+4. Remove the custom shortcut to undo; the app never writes GNOME settings.
 
 ## Platform behavior
 

@@ -272,9 +272,13 @@ class GnomeShortcutFallbackTest(unittest.TestCase):
 
     def test_linux_gtk_wires_fallback_to_portal_dispatch(self):
         source = (ROOT / "apps/socket_stream_desktop/ui/linux-gtk.py").read_text()
-        # Failure status offers the fallback; portal success closes it.
-        self.assertIn("self._offer_gnome_shortcut_fallback()", source)
-        self.assertIn('elif status.startswith("Global shortcut")', source)
+        # Route selection gates portal registration and status handling.
+        self.assertIn("self._shortcut_route = shortcut_route()", source)
+        self.assertIn('session.session_type == "wayland" '
+                      "and self._shortcut_route == ROUTE_PORTAL", source)
+        self.assertIn("apply_portal_status(self._shortcut_route, status)",
+                      source)
+        self.assertIn("should_offer(self._shortcut_route,", source)
         self.assertIn("self._gnome_shortcut_fallback.set_portal_active(True)",
                       source)
         # The fallback reuses the portal's main-thread dispatch entry.
@@ -284,8 +288,154 @@ class GnomeShortcutFallbackTest(unittest.TestCase):
         self.assertIn("GLib.idle_add(self._offer_gnome_shortcut_fallback)",
                       source)
         self.assertIn("self._gnome_shortcut_fallback.stop()", source)
-        # Re-saving shortcuts reopens the portal outcome before re-offer.
+        # Re-saving shortcuts reopens the portal outcome before re-offer,
+        # applies rebinds, and stops the endpoint when shortcuts are disabled.
         self.assertIn("self._portal_shortcuts_active = False", source)
+        self.assertIn("self._gnome_shortcut_fallback.update_actions(",
+                      source)
+        self.assertIn("self._gnome_shortcut_fallback.set_enabled(False)",
+                      source)
+
+    def test_launchers_and_docs_document_the_route_variable(self):
+        for script in ("scripts/start-linux.sh",
+                       "scripts/start-linux-identified.sh"):
+            text = (ROOT / script).read_text()
+            self.assertIn("SOCKET_STREAM_SHORTCUT_ROUTE", text)
+            self.assertIn("gnome-custom", text)
+        doc = (ROOT / "docs/SHORTCUTS.md").read_text()
+        self.assertIn("SOCKET_STREAM_SHORTCUT_ROUTE", doc)
+        self.assertIn("Portal registration is disabled entirely", doc)
+
+
+class RouteSelectionTest(unittest.TestCase):
+    """Explicit opt-in route: gnome-custom serves instead of the portal."""
+
+    ENV = "SOCKET_STREAM_SHORTCUT_ROUTE"
+
+    def test_route_defaults_to_portal_and_honors_opt_in(self):
+        self.assertEqual(module.shortcut_route({}), module.ROUTE_PORTAL)
+        self.assertEqual(module.shortcut_route({self.ENV: ""}),
+                         module.ROUTE_PORTAL)
+        for value in ("gnome-custom", "gnome", "custom", "fallback",
+                      "  GNOME-Custom "):
+            self.assertEqual(
+                module.shortcut_route({self.ENV: value}),
+                module.ROUTE_GNOME_CUSTOM, value)
+        for value in ("portal", "xdg", "auto"):
+            self.assertEqual(module.shortcut_route({self.ENV: value}),
+                             module.ROUTE_PORTAL, value)
+
+    def test_unknown_route_value_is_reported_and_keeps_portal(self):
+        self.assertEqual(module.shortcut_route({self.ENV: "gnomecustom"}),
+                         module.ROUTE_PORTAL)
+        self.assertFalse(module.route_recognized({self.ENV: "gnomecustom"}))
+        self.assertTrue(module.route_recognized({}))
+        self.assertTrue(module.route_recognized({self.ENV: "gnome-custom"}))
+
+    def test_status_mapping_per_route(self):
+        # Portal route: failure offers the fallback, success closes it.
+        self.assertEqual(module.apply_portal_status(
+            module.ROUTE_PORTAL, "Global shortcuts unavailable: nope"),
+            "offer")
+        self.assertEqual(module.apply_portal_status(
+            module.ROUTE_PORTAL, "Global shortcut consent denied"), "offer")
+        self.assertEqual(module.apply_portal_status(
+            module.ROUTE_PORTAL, "Global shortcuts active"), "close-fallback")
+        self.assertEqual(module.apply_portal_status(
+            module.ROUTE_PORTAL, "Ready"), "ignore")
+        # gnome-custom route ignores portal status entirely — including a
+        # misrouted "Global shortcuts active" report.
+        for status in ("Global shortcuts active", "Global shortcuts active "
+                       "but Chrome swallowed the keys",
+                       "Global shortcuts unavailable: nope"):
+            self.assertEqual(module.apply_portal_status(
+                module.ROUTE_GNOME_CUSTOM, status), "ignore", status)
+
+    def test_offer_matrix_for_route_enabled_and_portal_state(self):
+        # Disabled shortcuts never offer the endpoint.
+        for route in (module.ROUTE_PORTAL, module.ROUTE_GNOME_CUSTOM):
+            for active in (False, True):
+                self.assertFalse(module.should_offer(route, active, False))
+        # Portal active closes the portal route but not the chosen alternate.
+        self.assertFalse(module.should_offer(module.ROUTE_PORTAL, True, True))
+        self.assertTrue(module.should_offer(module.ROUTE_PORTAL, False, True))
+        self.assertTrue(module.should_offer(module.ROUTE_GNOME_CUSTOM,
+                                            True, True))
+
+    def test_active_but_misrouted_portal_still_serves_exactly_once(self):
+        """Observed host case: portal claims active, keys never arrive."""
+        tmp = Path(tempfile.mkdtemp(dir=_test_tmp()))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        glib, actions, status = FakeGLib(), [], []
+        path = tmp / "shortcut.sock"
+        fb = module.GnomeShortcutFallback(
+            glib, actions.append, status.append, socket_path=str(path))
+        self.addCleanup(fb.stop)
+        self.assertTrue(fb.start())
+        glib.drain()
+        # linux-gtk applies this decision before touching the endpoint.
+        if module.apply_portal_status(module.ROUTE_GNOME_CUSTOM,
+                                      "Global shortcuts active") == "close-fallback":
+            fb.set_portal_active(True)
+        self.assertEqual(module.send_command("capture_screen", str(path)), "ok")
+        glib.drain()
+        self.assertEqual(actions, ["capture_screen"])
+        self.assertTrue(path.exists())
+        # The portal route would have closed the same endpoint.
+        self.assertEqual(module.apply_portal_status(
+            module.ROUTE_PORTAL, "Global shortcuts active"), "close-fallback")
+        fb.set_portal_active(True)
+        self.assertFalse(path.exists())
+
+    def test_disabled_shortcuts_close_and_reopen_the_endpoint(self):
+        tmp = Path(tempfile.mkdtemp(dir=_test_tmp()))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        glib, actions, status = FakeGLib(), [], []
+        path = tmp / "shortcut.sock"
+        fb = module.GnomeShortcutFallback(
+            glib, actions.append, status.append, socket_path=str(path))
+        self.addCleanup(fb.stop)
+        self.assertTrue(fb.set_enabled(True))
+        glib.drain()
+        self.assertTrue(path.exists())
+        fb.set_enabled(False)
+        glib.drain()
+        self.assertFalse(path.exists())
+        self.assertTrue(any("shortcuts disabled" in text for text in status))
+        with self.assertRaises(OSError):
+            module.send_command("capture_screen", str(path))
+        # Re-enabling (Save with the switch on) restores the route.
+        self.assertTrue(fb.set_enabled(True))
+        self.assertEqual(module.send_command("capture_screen", str(path)), "ok")
+        glib.drain()
+        self.assertEqual(actions, ["capture_screen"])
+
+    def test_rebind_and_unbind_follow_the_saved_action_set(self):
+        tmp = Path(tempfile.mkdtemp(dir=_test_tmp()))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        glib, actions, status = FakeGLib(), [], []
+        path = tmp / "shortcut.sock"
+        fb = module.GnomeShortcutFallback(
+            glib, actions.append, status.append,
+            actions=("capture_screen", "scroll_answer_up"),
+            socket_path=str(path))
+        self.addCleanup(fb.stop)
+        self.assertTrue(fb.start())
+        glib.drain()
+        # User rebinds: only the surviving action stays servable.
+        fb.update_actions(("scroll_answer_up",))
+        self.assertEqual(module.send_command("capture_screen", str(path)),
+                         "err unknown-action")
+        self.assertEqual(module.send_command("scroll_answer_up", str(path)),
+                         "ok")
+        glib.drain()
+        self.assertEqual(actions, ["scroll_answer_up"])
+        # Unbind/disable of the action set refuses everything.
+        fb.update_actions(())
+        self.assertEqual(module.send_command("scroll_answer_up", str(path)),
+                         "err unknown-action")
+        glib.drain()
+        self.assertEqual(actions, ["scroll_answer_up"])
 
 
 class RealGLibDispatchTest(unittest.TestCase):

@@ -37,5 +37,13 @@ if ! command -v systemd-run >/dev/null 2>&1; then
 fi
 
 export TMPDIR="$TMPROOT" TEMP="$TMPROOT" TMP="$TMPROOT"
+# Global shortcut route (opt-in): "portal" (default) registers the XDG
+# GlobalShortcuts portal; "gnome-custom" skips portal registration and serves
+# only your own GNOME Settings -> Keyboard -> Custom Shortcuts commands
+# (enable/undo commands are printed by the app; see docs/SHORTCUTS.md).
+# This wrapper never changes existing keybindings. For app-menu launches set
+# SOCKET_STREAM_SHORTCUT_ROUTE=gnome-custom in ~/.config/environment.d/.
+# Unknown values are ignored and keep the portal route.
+if [ -n "${SOCKET_STREAM_SHORTCUT_ROUTE:-}" ]; then export SOCKET_STREAM_SHORTCUT_ROUTE; fi
 exec systemd-run --user --scope --quiet --collect --unit="$UNIT" \
     --working-directory="$ROOT" -- "$APPCTL" socket-stream start

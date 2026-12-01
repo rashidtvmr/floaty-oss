@@ -19,6 +19,15 @@ sys.path.insert(0, str(UI))
 
 from background_refresh import BackgroundRefresh  # noqa: E402
 from capture_rules import CaptureRuleError, RuleStatus  # noqa: E402
+from gnome_shortcut_fallback import (  # noqa: E402
+    ROUTE_ENV,
+    ROUTE_GNOME_CUSTOM,
+    ROUTE_PORTAL,
+    apply_portal_status,
+    route_recognized,
+    shortcut_route,
+    should_offer,
+)
 from overlay_guard import build_plan, detect_session  # noqa: E402
 
 
@@ -297,6 +306,13 @@ class DesktopProbeIntegrationTests(unittest.TestCase):
             backend_is_x11=lambda _: False, build_plan=build_plan,
             build_workspace=lambda _: None,
             capability_report=lambda *_args, **_kwargs: {"guaranteed": False},
+            # Shortcut-route selection names that the real module-level import
+            # in linux-gtk.py provides; this harness compiles only
+            # create_window, so they are injected like Gio/GLib above.
+            ROUTE_ENV=ROUTE_ENV, ROUTE_GNOME_CUSTOM=ROUTE_GNOME_CUSTOM,
+            ROUTE_PORTAL=ROUTE_PORTAL, apply_portal_status=apply_portal_status,
+            route_recognized=route_recognized, shortcut_route=shortcut_route,
+            should_offer=should_offer,
         )
         self.make = controller_class(self.scope)
         self.app = None

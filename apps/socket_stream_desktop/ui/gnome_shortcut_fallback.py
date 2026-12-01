@@ -27,6 +27,23 @@ import threading
 
 SOCKET_NAME = "socketstream-gnome-shortcut.sock"
 
+#: Explicit opt-in route selection (see docs/SHORTCUTS.md). Default keeps the
+#: XDG GlobalShortcuts portal; ``gnome-custom`` skips portal registration and
+#: serves the user's own GNOME Settings custom shortcuts instead.
+ROUTE_ENV = "SOCKET_STREAM_SHORTCUT_ROUTE"
+ROUTE_PORTAL = "portal"
+ROUTE_GNOME_CUSTOM = "gnome-custom"
+_ROUTE_ALIASES = {
+    "": ROUTE_PORTAL,
+    "portal": ROUTE_PORTAL,
+    "xdg": ROUTE_PORTAL,
+    "auto": ROUTE_PORTAL,
+    "gnome-custom": ROUTE_GNOME_CUSTOM,
+    "gnome": ROUTE_GNOME_CUSTOM,
+    "custom": ROUTE_GNOME_CUSTOM,
+    "fallback": ROUTE_GNOME_CUSTOM,
+}
+
 #: Actions the GlobalShortcuts portal registers; the fallback serves the same
 #: set and nothing else, so a desktop binding can never reach pin toggles,
 #: capture authorization, session control or quit.
@@ -47,6 +64,49 @@ def default_socket_path():
     """Private per-user endpoint inside the 0700 XDG runtime directory."""
     runtime = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
     return os.path.join(runtime, SOCKET_NAME)
+
+
+def shortcut_route(env=None):
+    """Resolve the global-shortcut route; unknown values fall back to portal."""
+    env = os.environ if env is None else env
+    raw = (env.get(ROUTE_ENV) or "").strip().lower()
+    return _ROUTE_ALIASES.get(raw, ROUTE_PORTAL)
+
+
+def route_recognized(env=None):
+    """Whether the configured route value is one this build understands."""
+    env = os.environ if env is None else env
+    raw = (env.get(ROUTE_ENV) or "").strip().lower()
+    return raw in _ROUTE_ALIASES
+
+
+def should_offer(route, portal_active, shortcuts_enabled):
+    """Whether the fallback endpoint may listen right now.
+
+    Disabled shortcuts keep it closed; an active portal keeps it closed in the
+    portal route. In the ``gnome-custom`` route the portal is never registered,
+    so a stray portal-active signal cannot suppress the chosen route.
+    """
+    if not shortcuts_enabled:
+        return False
+    return portal_active is False or route == ROUTE_GNOME_CUSTOM
+
+
+def apply_portal_status(route, status):
+    """Map a portal status line to the UI action for the fallback endpoint.
+
+    Returns ``\"offer\"`` (portal failed, take over), ``\"close-fallback\"``
+    (portal owns the bindings) or ``\"ignore\"``. The ``gnome-custom`` route
+    always ignores portal status — including a misrouted "Global shortcuts
+    active" report — because portal registration is disabled there.
+    """
+    if route == ROUTE_GNOME_CUSTOM:
+        return "ignore"
+    if status == "Global shortcuts active":
+        return "close-fallback"
+    if status.startswith("Global shortcut"):
+        return "offer"
+    return "ignore"
 
 
 def peer_uid(conn):
@@ -152,6 +212,21 @@ class GnomeShortcutFallback:
             self.stop()
             self._status("GNOME custom shortcut fallback stopped: "
                          "GlobalShortcuts portal is active.")
+
+    def update_actions(self, actions):
+        """Follow the user's saved bindings after a rebind or unbind."""
+        self._actions = tuple(actions)
+
+    def set_enabled(self, enabled):
+        """Respect ``shortcuts.enabled``: no endpoint while shortcuts are off."""
+        if enabled:
+            return self.start()
+        was_running = self.running
+        self.stop()
+        if was_running:
+            self._status("GNOME custom shortcut fallback stopped: "
+                         "shortcuts disabled.")
+        return False
 
     def guide(self):
         """How to enable the fallback in GNOME Settings, and how to undo it."""
