@@ -965,11 +965,22 @@ class LiveEvidence(Base):
     def test_a_replaced_file_behind_the_mapping_is_stale(self):
         runtime = self.load()
         target = self.libs[1]
+        # Capture map while original runtime object is still present; the
+        # mapped object survives pathname replacement in a real process.
+        proc = self.proc()
+        maps = proc / str(PID) / "maps"
+        original_maps = maps.read_text(encoding="utf-8")
         # Replacing the file gives the mapping a different inode than the
         # build that was validated, which is exactly the stale case.
         target.unlink()
+        # Some filesystems immediately reuse the just-freed inode.  Occupy it
+        # briefly so this fixture models a real mapped old object rather than
+        # accidentally making pathname replacement look identity-preserving.
+        inode_blocker = target.with_name(target.name + ".inode-blocker")
+        inode_blocker.write_bytes(b"hold the former inode")
         target.write_bytes(b"a different build than the manifest records")
-        proc = self.proc()
+        inode_blocker.unlink()
+        maps.write_text(original_maps, encoding="utf-8")
         shell = mc.detect_shell(
             runner=self.systemd(), which=which_all("gdbus", "systemctl"),
             proc_root=proc, uid=UID, environ=self.environ())

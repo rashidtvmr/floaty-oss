@@ -1127,6 +1127,25 @@ def read_live_state(shell: ShellInfo, runtime: RuntimeInfo,
         expected.setdefault(os.path.basename(library.path), set()).add(
             (library.device, library.inode))
 
+    # A pathname can be replaced while a compositor still maps the old inode.
+    # Do not trust the manifest's earlier deployment snapshot in that case:
+    # revalidate each current runtime object before claiming active.  This is
+    # bounded to the four authenticated libraries and avoids reading content.
+    replaced_files = []
+    for library in runtime.libraries:
+        try:
+            current = Path(library.path).stat()
+        except OSError:
+            continue
+        if (_dev_text(current.st_dev), current.st_ino) != (library.device, library.inode):
+            replaced_files.append(os.path.basename(library.path))
+    if replaced_files:
+        return LiveState(
+            "stale", opt_in,
+            f"the installed {sorted(replaced_files)[0]} is a different build after runtime validation; "
+            "log out and back in",
+        )
+
     family = {}
     for entry in entries:
         base = os.path.basename(entry.path)
