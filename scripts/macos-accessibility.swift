@@ -246,23 +246,28 @@ func buildTree(_ root: AXUIElement, focusedElement: AXUIElement?, appName: Strin
     ]
 }
 
+func isSocketStreamWindow(bundleID: String?, pid: pid_t, guiPID: String?) -> Bool {
+    if bundleID == "dev.socket_stream.app" { return true }
+    guard let guiPID, let owner = pid_t(guiPID), owner > 0 else { return false }
+    return pid == owner
+}
+
 func runMacOSAccessibility(_ arguments: [String]) -> Int32 {
     let limits = parseArguments(arguments)
-
-    guard AXIsProcessTrusted() else {
-        fputs("Accessibility permission missing: authorize SocketStream in System Settings.\n", stderr)
-        return 2
-    }
 
     guard let app = NSWorkspace.shared.frontmostApplication else {
         fputs("No foreground app\n", stderr)
         return 3
     }
-    let appName = (app.localizedName ?? "").lowercased()
-    // Ignore our own GUI so observations cannot loop over generated answers.
-    if appName.contains("socket_stream") || appName.contains("socket_stream") {
+    // Refuse before checking AX trust: a missing grant can trigger OCR fallback.
+    if isSocketStreamWindow(bundleID: app.bundleIdentifier, pid: app.processIdentifier,
+                            guiPID: ProcessInfo.processInfo.environment["SOCKET_STREAM_GUI_PID"]) {
         fputs("SocketStream is foreground; switch to an authorized practice window.\n", stderr)
         return 4
+    }
+    guard AXIsProcessTrusted() else {
+        fputs("Accessibility permission missing: authorize SocketStream in System Settings.\n", stderr)
+        return 2
     }
     let appElement = AXUIElementCreateApplication(app.processIdentifier)
     // Prefer the focused window. Rooting at the application element would put the

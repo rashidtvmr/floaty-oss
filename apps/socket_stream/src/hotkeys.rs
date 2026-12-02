@@ -33,7 +33,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
         Command::List => list(),
         Command::Init { force } => init(force),
         Command::Print => {
-            print!("{}", snippet_for(detect_platform()));
+            let config = Config::load().map_err(|e| e.to_string())?;
+            // `print` mirrors the resolved (user-editable) bindings, so a
+            // rebound scroll accelerator is forwarded with the same key.
+            let map = ShortcutMap::from_config(&config.shortcuts).map_err(|e| e.to_string())?;
+            print!("{}", snippet_for(detect_platform(), &map));
             Ok(())
         }
     }
@@ -147,7 +151,7 @@ fn init(force: bool) -> Result<(), String> {
 }
 
 /// The platform-native registration snippet. Pure so it can be unit tested.
-fn snippet_for(platform: ShortcutPlatform) -> String {
+fn snippet_for(platform: ShortcutPlatform, map: &ShortcutMap) -> String {
     const LINUX_ONLY: &[&str] = &[
         "listen_audio",
         "pin_question",
@@ -156,12 +160,15 @@ fn snippet_for(platform: ShortcutPlatform) -> String {
         "follow_latest",
         "scroll_answer_up",
         "scroll_answer_down",
+        "scroll_answer_top",
+        "scroll_answer_bottom",
+        "capture_screen",
     ];
     let mut out = String::new();
     match platform {
         ShortcutPlatform::X11 => {
             out.push_str(
-                "# Out-of-focus global shortcuts for SocketStream on X11 (19 actions).\n\
+                "# Out-of-focus global shortcuts for SocketStream on X11 (22 actions).\n\
                  # User-managed snippet (not installed or managed automatically by the app).\n\
                  # Save as ~/.config/sxhkd/sxhkdrc and run sxhkd. Requires xdotool.\n\
                  # Targets the main control window only, identified by its status title\n\
@@ -170,16 +177,18 @@ fn snippet_for(platform: ShortcutPlatform) -> String {
                  # SocketStream installs nothing by itself and grabs no keys.\n\
                  #\n",
             );
-            for (action, value) in DEFAULT_BINDINGS {
-                let display = socket_stream_core::shortcuts::Accelerator::parse(value)
-                    .map(|a| a.display())
-                    .unwrap_or_else(|_| value.to_owned());
-                out.push_str(&format!("# {action}: {display}\n"));
-                out.push_str(&format!("{}\n", sxhkd_keys(value)));
+            for binding in &map.bindings {
+                let value = binding.accelerator.display().to_lowercase();
+                out.push_str(&format!(
+                    "# {}: {}\n",
+                    binding.action,
+                    binding.accelerator.display()
+                ));
+                out.push_str(&format!("{}\n", sxhkd_keys(&value)));
                 out.push_str(&format!(
                     "    xdotool search --limit 1 --name '{X11_CONTROL_TITLE_PATTERN}' \
                      windowactivate --sync key --clearmodifiers {}\n",
-                    xdotool_keys(value)
+                    xdotool_keys(&value)
                 ));
             }
         }
@@ -187,35 +196,35 @@ fn snippet_for(platform: ShortcutPlatform) -> String {
             out.push_str(
                 "# Wayland: out-of-focus global shortcuts are owned by the compositor.\n\
                  # SocketStream installs no grab. Bind these keys in your desktop's own\n\
-                 # settings, or use the org.freedesktop.portal.GlobalShortcuts portal when\n\
-                 # your desktop implements it. The 19 in-app accelerators below then work\n\
+                 # settings, or use the host's org.freedesktop.portal.GlobalShortcuts\n\
+                 # session with your consent. The 22 in-app accelerators below then work\n\
                  # while the SocketStream control window or answer panel is focused:\n#\n",
             );
-            push_binding_list(&mut out);
+            push_binding_list(&mut out, map);
         }
         ShortcutPlatform::MacOs => {
             out.push_str(
                 "# macOS: the SocketStream app registers these as NSMenu key equivalents\n\
                  # (active while the app is focused) and as a global key monitor while it\n\
                  # runs. It installs no login item and no background grab.\n\
-                 # macOS currently wires 12 of the 19 actions. The seven Linux-only Q&A\n\
-                 # actions are not implemented on macOS yet: listen_audio, pin_question,\n\
+                 # macOS currently wires 12 of the 22 actions. The ten Linux-only actions\n\
+                 # are not implemented on macOS yet: listen_audio, pin_question,\n\
                  # previous_question, next_question, follow_latest, scroll_answer_up,\n\
-                 # scroll_answer_down. Arrow keysyms\n\
+                 # scroll_answer_down, scroll_answer_top, scroll_answer_bottom,\n\
+                 # capture_screen. Arrow keysyms\n\
                  # (Left/Right) and the aliases for them exist in the shared Rust/Python\n\
                  # model but are unsupported on the Swift side, so do not rebind shared\n\
                  # actions to arrows expecting them to work on macOS.\n#\n",
             );
-            for (action, value) in DEFAULT_BINDINGS {
-                let display = socket_stream_core::shortcuts::Accelerator::parse(value)
-                    .map(|a| a.display())
-                    .unwrap_or_else(|_| value.to_owned());
-                if LINUX_ONLY.contains(&action) {
+            for binding in &map.bindings {
+                let display = binding.accelerator.display();
+                if LINUX_ONLY.contains(&binding.action.as_str()) {
                     out.push_str(&format!(
-                        "#   {action}: {display}  (Linux-only, not wired on macOS yet)\n"
+                        "#   {}: {display}  (Linux-only, not wired on macOS yet)\n",
+                        binding.action
                     ));
                 } else {
-                    out.push_str(&format!("#   {action}: {display}\n"));
+                    out.push_str(&format!("#   {}: {display}\n", binding.action));
                 }
             }
         }
@@ -224,7 +233,7 @@ fn snippet_for(platform: ShortcutPlatform) -> String {
                 "# Session type not detected; shortcuts work only while the SocketStream\n\
                  # main/control window is focused. No global grab is installed.\n#\n",
             );
-            push_binding_list(&mut out);
+            push_binding_list(&mut out, map);
         }
     }
     out.push('\n');
@@ -234,12 +243,13 @@ fn snippet_for(platform: ShortcutPlatform) -> String {
     out
 }
 
-fn push_binding_list(out: &mut String) {
-    for (action, value) in DEFAULT_BINDINGS {
-        let display = socket_stream_core::shortcuts::Accelerator::parse(value)
-            .map(|a| a.display())
-            .unwrap_or_else(|_| value.to_owned());
-        out.push_str(&format!("#   {action}: {display}\n"));
+fn push_binding_list(out: &mut String, map: &ShortcutMap) {
+    for binding in &map.bindings {
+        out.push_str(&format!(
+            "#   {}: {}\n",
+            binding.action,
+            binding.accelerator.display()
+        ));
     }
 }
 
@@ -259,6 +269,10 @@ fn keysym(key: &str) -> String {
         "escape" => "Escape".to_owned(),
         "tab" => "Tab".to_owned(),
         "backspace" => "BackSpace".to_owned(),
+        "pageup" => "Page_Up".to_owned(),
+        "pagedown" => "Page_Down".to_owned(),
+        "home" => "Home".to_owned(),
+        "end" => "End".to_owned(),
         "equals" => "equal".to_owned(),
         other => match other.strip_prefix('f') {
             Some(digits) if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) => {
@@ -344,18 +358,18 @@ mod tests {
 
     #[test]
     fn snippets_are_platform_specific() {
-        let x11 = snippet_for(ShortcutPlatform::X11);
+        let x11 = snippet_for(ShortcutPlatform::X11, &ShortcutMap::defaults());
         assert!(x11.contains("sxhkd"));
         assert!(x11.contains("ctrl + alt + s"));
         assert!(x11.contains("xdotool"));
-        assert!(x11.contains("19 actions"));
+        assert!(x11.contains("22 actions"));
 
-        let wayland = snippet_for(ShortcutPlatform::Wayland);
+        let wayland = snippet_for(ShortcutPlatform::Wayland, &ShortcutMap::defaults());
         assert!(wayland.contains("GlobalShortcuts"));
 
-        let macos = snippet_for(ShortcutPlatform::MacOs);
+        let macos = snippet_for(ShortcutPlatform::MacOs, &ShortcutMap::defaults());
         assert!(macos.contains("NSMenu"));
-        assert!(macos.contains("12 of the 19"));
+        assert!(macos.contains("12 of the 22"));
         assert!(macos.contains("Linux-only"));
 
         for platform in [
@@ -364,7 +378,7 @@ mod tests {
             ShortcutPlatform::MacOs,
             ShortcutPlatform::Unknown,
         ] {
-            let snippet = snippet_for(platform);
+            let snippet = snippet_for(platform, &ShortcutMap::defaults());
             assert!(snippet.contains("never installs a global hotkey grab"));
             assert!(snippet.contains("start: Ctrl+Alt+S"));
         }
@@ -372,7 +386,7 @@ mod tests {
 
     #[test]
     fn x11_snippet_targets_control_title_not_the_answer_panel() {
-        let x11 = snippet_for(ShortcutPlatform::X11);
+        let x11 = snippet_for(ShortcutPlatform::X11, &ShortcutMap::defaults());
         assert!(x11.contains(X11_CONTROL_TITLE_PATTERN));
         assert!(x11.contains("--name '^SocketStream — [A-Za-z][A-Za-z]*$'"));
         // The old broad match also found the answer panel.
@@ -408,13 +422,67 @@ mod tests {
 
     #[test]
     fn x11_snippet_uses_x_keysyms_for_named_keys() {
-        let x11 = snippet_for(ShortcutPlatform::X11);
+        let x11 = snippet_for(ShortcutPlatform::X11, &ShortcutMap::defaults());
         assert!(x11.contains("ctrl + alt + Left"));
         assert!(x11.contains("ctrl + alt + Right"));
         assert!(x11.contains("key --clearmodifiers ctrl+alt+Left"));
         assert!(x11.contains("key --clearmodifiers ctrl+alt+Right"));
         assert!(!x11.contains("ctrl+alt+left"));
         assert!(!x11.contains("ctrl + alt + left"));
+    }
+
+    #[test]
+    fn x11_snippet_includes_both_scroll_actions_for_the_control_window() {
+        let x11 = snippet_for(ShortcutPlatform::X11, &ShortcutMap::defaults());
+        for (action, sxhkd, xdotool) in [
+            (
+                "scroll_answer_up",
+                "ctrl + alt + Page_Up",
+                "ctrl+alt+Page_Up",
+            ),
+            (
+                "scroll_answer_down",
+                "ctrl + alt + Page_Down",
+                "ctrl+alt+Page_Down",
+            ),
+            ("scroll_answer_top", "ctrl + alt + Home", "ctrl+alt+Home"),
+            ("scroll_answer_bottom", "ctrl + alt + End", "ctrl+alt+End"),
+            ("capture_screen", "ctrl + alt + c", "ctrl+alt+c"),
+        ] {
+            assert!(x11.contains(&format!("# {action}:")));
+            assert!(x11.contains(sxhkd), "missing sxhkd keys for {action}");
+            assert!(
+                x11.contains(&format!("key --clearmodifiers {xdotool}")),
+                "missing forwarded key for {action}"
+            );
+        }
+        let forwarded: Vec<&str> = x11
+            .lines()
+            .filter(|line| line.contains("windowactivate"))
+            .collect();
+        assert_eq!(forwarded.len(), 22);
+        for line in forwarded {
+            assert!(line.contains(X11_CONTROL_TITLE_PATTERN));
+            assert!(!line.contains("Practice Answer"));
+        }
+    }
+
+    #[test]
+    fn snippet_forwards_resolved_bindings_not_only_defaults() {
+        let mut map = ShortcutMap::defaults();
+        map.bindings
+            .iter_mut()
+            .find(|binding| binding.action == "scroll_answer_up")
+            .expect("default scroll binding")
+            .accelerator = socket_stream_core::shortcuts::Accelerator::parse("ctrl+alt+f9")
+            .expect("valid override");
+        let x11 = snippet_for(ShortcutPlatform::X11, &map);
+        assert!(x11.contains("# scroll_answer_up: Ctrl+Alt+F9"));
+        assert!(x11.contains("ctrl + alt + F9"));
+        assert!(x11.contains("key --clearmodifiers ctrl+alt+F9"));
+        assert!(!x11.contains("# scroll_answer_up: Ctrl+Alt+PageUp"));
+        // An untouched action keeps its default line.
+        assert!(x11.contains("# scroll_answer_down: Ctrl+Alt+PageDown"));
     }
 
     #[test]
@@ -425,7 +493,7 @@ mod tests {
             ShortcutPlatform::MacOs,
             ShortcutPlatform::Unknown,
         ] {
-            let snippet = snippet_for(platform);
+            let snippet = snippet_for(platform, &ShortcutMap::defaults());
             for line in snippet.lines() {
                 if line.trim().is_empty() {
                     continue;
@@ -466,7 +534,13 @@ mod tests {
         assert_eq!(sxhkd_keys("ctrl+alt+enter"), "ctrl + alt + Return");
         assert_eq!(sxhkd_keys("ctrl+alt+equals"), "ctrl + alt + equal");
         assert_eq!(sxhkd_keys("ctrl+alt+backspace"), "ctrl + alt + BackSpace");
+        assert_eq!(sxhkd_keys("ctrl+alt+pageup"), "ctrl + alt + Page_Up");
+        assert_eq!(sxhkd_keys("ctrl+alt+pagedown"), "ctrl + alt + Page_Down");
+        assert_eq!(sxhkd_keys("ctrl+alt+home"), "ctrl + alt + Home");
+        assert_eq!(sxhkd_keys("ctrl+alt+end"), "ctrl + alt + End");
         assert_eq!(xdotool_keys("ctrl+alt+left"), "ctrl+alt+Left");
+        assert_eq!(xdotool_keys("ctrl+alt+pageup"), "ctrl+alt+Page_Up");
+        assert_eq!(xdotool_keys("ctrl+alt+home"), "ctrl+alt+Home");
         assert_eq!(xdotool_keys("ctrl+alt+shift+o"), "ctrl+alt+shift+o");
     }
 }

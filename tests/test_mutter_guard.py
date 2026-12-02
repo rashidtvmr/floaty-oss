@@ -98,7 +98,9 @@ class GuardFixture(unittest.TestCase):
         self.base = Path(temporary.name).resolve()
         self.uid = os.getuid()
         self.root = self.base / "50.1.socket-stream.0123456789abcdef"
-        self.root.mkdir()
+        # Explicit modes: the ambient umask must never make a walked
+        # directory group-writable, or the guard's trust check refuses it.
+        self.root.mkdir(mode=0o755)
         self.shell = self.root / "gnome-shell"
         self.shell.write_bytes(b"#!/bin/sh\nexit 0\n")
         self.shell.chmod(0o444)
@@ -106,7 +108,8 @@ class GuardFixture(unittest.TestCase):
         self.proc_root.mkdir()
         self.boot_file = self.base / "boot_id"
         self.boot_file.write_text(BOOT + "\n", encoding="ascii")
-        (self.base / "config" / "socket_stream").mkdir(parents=True)
+        (self.base / "config").mkdir(mode=0o755)
+        (self.base / "config" / "socket_stream").mkdir(mode=0o755)
         self.state_dir = self.base / "config/socket_stream/mutter-startup"
         self.state = self.state_dir / ("0123456789abcdef0123456789abcdef.json")
         self.proc = guard.Proc(root=self.proc_root, boot_id_path=self.boot_file)
@@ -380,7 +383,7 @@ class AtomicClaimTests(GuardFixture):
 
     def test_identity_mismatch_between_runtime_and_state_is_refused(self):
         other_root = self.base / "50.1.socket-stream.fedcba9876543210"
-        other_root.mkdir()
+        other_root.mkdir(mode=0o755)
         (other_root / "gnome-shell").write_bytes(b"#!/bin/sh\n")
         self.arm()
         before = self.stored_bytes()
@@ -845,7 +848,7 @@ class HostilePathTests(GuardFixture):
     def test_status_reports_mismatched_identity_without_writing(self):
         self.arm()
         other_root = self.base / "50.1.socket-stream.fedcba9876543210"
-        other_root.mkdir()
+        other_root.mkdir(mode=0o755)
         before = self.stored_bytes()
         report = guard.status(self.state, other_root, "wayland", proc=self.proc)
         self.assertEqual(report["phase"], "armed")
@@ -1032,7 +1035,7 @@ class RestrictiveUmaskTests(GuardFixture):
     def test_restrictive_umask_still_completes_the_cycle(self):
         # A fresh tree so every component below is created by the guard.
         plain = self.base / "umask-home"
-        plain.mkdir()
+        plain.mkdir(mode=0o755)
         state = plain / "socket_stream/mutter-startup" / ("f" * 32 + ".json")
         script = self.base / "umask_helper.py"
         script.write_text(UMASK_HELPER, encoding="utf-8")
@@ -1053,7 +1056,7 @@ class RestrictiveUmaskTests(GuardFixture):
 class InteropTests(GuardFixture):
     def test_arm_creates_the_pinned_private_state_tree(self):
         plain = self.base / "fresh-home"
-        plain.mkdir()
+        plain.mkdir(mode=0o755)
         state = plain / "socket_stream/mutter-startup" / ("f" * 32 + ".json")
         record = guard.arm(state, self.root, MODE, proc=self.proc)
         self.assertEqual(record["phase"], "armed")

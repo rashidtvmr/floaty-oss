@@ -29,7 +29,10 @@ pub fn capability_groups() -> Vec<(&'static str, Vec<(&'static str, bool)>)> {
     let root = crate::paths::project_root();
     let macos = cfg!(target_os = "macos");
     let mut core = vec![
-        ("tesseract (OCR)", command_exists("tesseract")),
+        (
+            "tesseract (OCR)",
+            command_exists(&crate::ocr::tesseract_binary().to_string_lossy()),
+        ),
         ("ffmpeg (audio capture)", command_exists("ffmpeg")),
         (
             "local English speech model",
@@ -59,7 +62,10 @@ pub fn capability_groups() -> Vec<(&'static str, Vec<(&'static str, bool)>)> {
         ),
         ("screencapture (macOS only)", cfg!(target_os = "macos")),
         ("grim (Wayland screenshot)", command_exists("grim")),
-        ("import (X11 screenshot)", command_exists("import")),
+        (
+            "import or ffmpeg x11grab (X11 screenshot)",
+            cfg!(target_os = "linux") && (command_exists("import") || command_exists("ffmpeg")),
+        ),
     ];
     vec![
         ("core capture (this platform)", core),

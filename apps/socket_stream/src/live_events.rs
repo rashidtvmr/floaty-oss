@@ -1,6 +1,13 @@
 //! Versioned JSONL events consumed by the live practice UI.
-//! This module does not write question text to stderr or persist media.
+//! This module does not write question text to stderr or persist media. A
+//! metadata-only diagnostic journal shares the same session ID; see
+//! [`socket_stream_core::diagnostics`].
 use serde_json::{Value, json};
+use socket_stream_core::ai::AiError;
+use socket_stream_core::diagnostics::{
+    DiagnosticLog, answer_outcome, classify_error, redact_error_detail, ui_error_message,
+    utc_timestamp,
+};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -9,36 +16,11 @@ const MAX_EVENT_BYTES: usize = 128 * 1024;
 const MAX_REPLAY_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_ARCHIVE_TEXT_BYTES: usize = 32 * 1024 * 1024;
 
-fn utc_timestamp() -> String {
-    // Gregorian calendar conversion; no external process or clock libraries.
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let day = (seconds / 86_400) as i64;
-    let z = day + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let date = doy - (153 * mp + 2) / 5 + 1;
-    let month = mp + if mp < 10 { 3 } else { -9 };
-    year += i64::from(month <= 2);
-    let time = seconds % 86_400;
-    format!(
-        "{year:04}-{month:02}-{date:02}T{:02}:{:02}:{:02}Z",
-        time / 3_600,
-        (time % 3_600) / 60,
-        time % 60
-    )
-}
-
 pub struct Emitter {
     pub session_id: String,
     sequence: u64,
     archive: Option<(io::BufWriter<std::fs::File>, usize)>,
+    diagnostics: Option<DiagnosticLog>,
 }
 
 impl Emitter {
@@ -46,10 +28,32 @@ impl Emitter {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
+        let session_id = format!("practice-{}", now.as_nanos());
+        let diagnostics = DiagnosticLog::for_session(&session_id);
         Self {
-            session_id: format!("practice-{}", now.as_nanos()),
+            session_id,
             sequence: 0,
             archive: None,
+            diagnostics,
+        }
+    }
+
+    /// Share the journal with the screen reader so capture/OCR decisions use
+    /// the same session ID as the live event stream.
+    pub fn diagnostics(&self) -> Option<DiagnosticLog> {
+        self.diagnostics.clone()
+    }
+
+    fn log_event(
+        &self,
+        event: &str,
+        source: &str,
+        request: Option<&str>,
+        status: Option<u16>,
+        reason: Option<&str>,
+    ) {
+        if let Some(log) = &self.diagnostics {
+            log.record_event(event, source, request, status, reason);
         }
     }
 
@@ -65,18 +69,47 @@ impl Emitter {
         content: Option<&str>,
     ) -> Result<(), String> {
         self.sequence += 1;
-        let mut event = json!({
-            "schema": 1, "type": kind, "session_id": self.session_id,
-            "sequence": self.sequence, "source": source, "timestamp": utc_timestamp(),
-        });
-        if let Some(id) = request {
-            event["request_id"] = json!(id);
+        let event = event_value(
+            &self.session_id,
+            self.sequence,
+            kind,
+            source,
+            request,
+            content,
+        );
+        self.write(&event)?;
+        match kind {
+            "error" => {
+                let (reason, status) = classify_error(content.unwrap_or_default(), source);
+                self.log_event(kind, source, request, status, Some(reason));
+            }
+            "session_started" | "session_paused" | "session_resumed" | "session_stopped"
+            | "question_detected" | "answer_started" | "answer_completed" | "answer_cancelled"
+            | "token_usage" | "speech_status" => {
+                self.log_event(kind, source, request, None, None);
+            }
+            _ => {}
         }
-        if let Some(text) = content {
-            // UI event channel is bounded; never persist raw capture.
-            event[if kind == "error" { "message" } else { "text" }] = json!(bounded_text(text));
-        }
-        self.write(&event)
+        Ok(())
+    }
+
+    /// A provider failure entering the live stream. The raw `AiError` text
+    /// (endpoint URL with path/query secrets, server-supplied payload) never
+    /// reaches event JSON or the journal: the event carries the canonical
+    /// category-safe message from [`ui_error_message`], and only a redacted
+    /// detail line goes to stderr. Returns the canonical message so a caller
+    /// can propagate it.
+    pub fn send_provider_error(
+        &mut self,
+        source: &str,
+        request: Option<&str>,
+        error: &AiError,
+    ) -> Result<String, String> {
+        let raw = error.to_string();
+        eprintln!("provider error detail: {}", redact_error_detail(&raw));
+        let message = ui_error_message(&raw, "provider");
+        self.send("error", source, request, Some(&message))?;
+        Ok(message)
     }
 
     /// A detected question carries two renderings of the same read: `text`, the
@@ -99,7 +132,9 @@ impl Emitter {
             text,
             display,
         );
-        self.write(&event)
+        self.write(&event)?;
+        self.log_event("question_detected", source, Some(request), None, None);
+        Ok(())
     }
 
     /// The provider request shown in the practice panel's API area. `prompt` is
@@ -114,7 +149,9 @@ impl Emitter {
     ) -> Result<(), String> {
         self.sequence += 1;
         let event = api_request_event(&self.session_id, self.sequence, request, url, model, prompt);
-        self.write(&event)
+        self.write(&event)?;
+        self.log_event("api_request", "provider", Some(request), None, None);
+        Ok(())
     }
 
     /// The provider response summary. `status` is absent for local providers
@@ -127,7 +164,35 @@ impl Emitter {
     ) -> Result<(), String> {
         self.sequence += 1;
         let event = api_response_event(&self.session_id, self.sequence, request, status, text);
-        self.write(&event)
+        self.write(&event)?;
+        self.log_event("api_response", "provider", Some(request), status, None);
+        Ok(())
+    }
+
+    /// A finished answer. The journal records only a fixed outcome code from
+    /// [`answer_outcome`] (`answered`, `refusal`, `empty`, …); the answer text
+    /// itself is never written to the log.
+    pub fn send_answer_completed(
+        &mut self,
+        source: &str,
+        request: &str,
+        answer: &str,
+    ) -> Result<(), String> {
+        self.sequence += 1;
+        let event = json!({
+            "schema": 1, "type": "answer_completed", "session_id": self.session_id,
+            "sequence": self.sequence, "source": source, "timestamp": utc_timestamp(),
+            "request_id": request,
+        });
+        self.write(&event)?;
+        self.log_event(
+            "answer_completed",
+            source,
+            Some(request),
+            None,
+            Some(answer_outcome(answer)),
+        );
+        Ok(())
     }
 
     /// A screen reading outcome for the practice panel: what was read and from
@@ -141,7 +206,10 @@ impl Emitter {
     ) -> Result<(), String> {
         self.sequence += 1;
         let event = screen_read_event(&self.session_id, self.sequence, source, status, text);
-        self.write(&event)
+        self.write(&event)?;
+        let normalized = if status == "ok" { "ok" } else { "unavailable" };
+        self.log_event("screen_read", source, None, None, Some(normalized));
+        Ok(())
     }
 
     fn write(&mut self, event: &Value) -> Result<(), String> {
@@ -200,6 +268,31 @@ fn question_event(
     });
     if display != text {
         event["display"] = json!(bounded_text(display));
+    }
+    event
+}
+
+/// Build the bounded event JSON. Pure so tests can assert what leaves the
+/// process (for example that an error message carries no endpoint secret)
+/// without capturing stdout.
+fn event_value(
+    session_id: &str,
+    sequence: u64,
+    kind: &str,
+    source: &str,
+    request: Option<&str>,
+    content: Option<&str>,
+) -> Value {
+    let mut event = json!({
+        "schema": 1, "type": kind, "session_id": session_id,
+        "sequence": sequence, "source": source, "timestamp": utc_timestamp(),
+    });
+    if let Some(id) = request {
+        event["request_id"] = json!(id);
+    }
+    if let Some(text) = content {
+        // UI event channel is bounded; never persist raw capture.
+        event[if kind == "error" { "message" } else { "text" }] = json!(bounded_text(text));
     }
     event
 }
@@ -349,6 +442,96 @@ mod tests {
     #[test]
     fn versioned_emitter_produces_unique_session_id() {
         assert!(Emitter::new().session_id.starts_with("practice-"));
+    }
+
+    #[test]
+    fn emitter_diagnostics_keep_metadata_only() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut emitter = Emitter::new();
+        emitter.diagnostics = DiagnosticLog::for_session_in(&emitter.session_id, directory.path());
+        emitter
+            .send("session_started", "system", None, None)
+            .expect("session");
+        emitter
+            .send_question(
+                "ocr",
+                "q1",
+                "private captured question",
+                "private captured question",
+            )
+            .expect("question");
+        emitter
+            .send_api_request(
+                "q1",
+                "https://private.example/v1/chat/completions",
+                "private-model",
+                "private prompt",
+            )
+            .expect("request");
+        emitter
+            .send_api_response("q1", Some(503), "private response body")
+            .expect("response");
+        emitter
+            .send(
+                "error",
+                "provider",
+                Some("q1"),
+                Some("provider temporarily unavailable (HTTP 503)"),
+            )
+            .expect("error");
+        let line = std::fs::read_to_string(directory.path().join("engine-diagnostics.jsonl"))
+            .expect("read diagnostics");
+        assert!(line.contains("\"event\":\"session_started\""));
+        assert!(line.contains("\"event\":\"question_detected\""));
+        assert!(line.contains("\"event\":\"api_response\""));
+        assert!(line.contains("\"status\":503"));
+        assert!(line.contains("\"reason\":\"provider_unavailable\""));
+        for forbidden in [
+            "private captured question",
+            "private.example",
+            "private-model",
+            "private prompt",
+            "private response body",
+        ] {
+            assert!(!line.contains(forbidden), "diagnostics leaked {forbidden}");
+        }
+    }
+
+    #[test]
+    fn provider_error_event_and_journal_carry_no_endpoint_secret() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut emitter = Emitter::new();
+        emitter.diagnostics = DiagnosticLog::for_session_in(&emitter.session_id, directory.path());
+        let raw = "provider error: cannot reach provider at \
+                   http://127.0.0.1:8081/gate-token/v1/chat/completions?key=secret123 \
+                   — is it running?";
+        let message = ui_error_message(raw, "provider");
+        // Exactly what `send_provider_error` puts on the wire.
+        let event = event_value(
+            &emitter.session_id,
+            1,
+            "error",
+            "system",
+            Some("q1"),
+            Some(&message),
+        );
+        let wire = serde_json::to_string(&event).expect("serialize");
+        for secret in ["secret123", "gate-token", "chat/completions", "127.0.0.1"] {
+            assert!(!wire.contains(secret), "event leaked {secret}: {wire}");
+        }
+        emitter
+            .send("error", "system", Some("q1"), Some(&message))
+            .expect("send");
+        let line = std::fs::read_to_string(directory.path().join("engine-diagnostics.jsonl"))
+            .expect("read diagnostics");
+        for secret in ["secret123", "gate-token", "127.0.0.1"] {
+            assert!(!line.contains(secret), "journal leaked {secret}");
+        }
+        assert!(line.contains("\"reason\":\"provider_network\""));
+        // The canonical text still classifies as the same family whatever the
+        // event source label is.
+        assert_eq!(classify_error(&message, "system").0, "provider_network");
+        assert_eq!(classify_error(&message, "manual").0, "provider_network");
     }
 
     #[test]

@@ -11,12 +11,138 @@ pub const A11Y_SCHEMA: u32 = 1;
 /// Roles that carry no user-visible content on their own.
 const STRUCTURAL_ROLES: [&str; 5] = ["panel", "filler", "separator", "scroll pane", "unknown"];
 
+/// Interactive controls and status/navigation chrome. Their own text and every
+/// descendant is excluded from the coverage surface: a nav link, address bar,
+/// button row, tab title or "Chrome is being controlled" bubble must never
+/// stand in for a question. Compared with separators removed, so "tool bar" and
+/// "toolbar", "status bar" and "statusbar" are the same entry.
+const CONTROL_ROLES: [&str; 28] = [
+    "alert",
+    "banner",
+    "button",
+    "checkbox",
+    "combobox",
+    "entry",
+    "infobar",
+    "link",
+    "menu",
+    "menubar",
+    "menuitem",
+    "navigation",
+    "notification",
+    "pagetab",
+    "pagetablist",
+    "progressbar",
+    "pushbutton",
+    "radiobutton",
+    "scrollbar",
+    "slider",
+    "spinbutton",
+    "statusbar",
+    "tab",
+    "tabgroup",
+    "tablist",
+    "timer",
+    "toolbar",
+    "tooltip",
+];
+
+/// Normalize a role for set membership: lowercase, no spaces, dashes or
+/// underscores. AT-SPI spells roles with spaces ("tool bar", "table cell"),
+/// macOS roles are already lowercased single words.
+fn normalized_role(role: &str) -> String {
+    role.trim()
+        .to_ascii_lowercase()
+        .replace([' ', '-', '_'], "")
+}
+
+fn role_is_control(role: &str) -> bool {
+    CONTROL_ROLES.contains(&normalized_role(role).as_str())
+}
+
+/// A document branch is the page content of a browser, editor or viewer. When
+/// one exists, only its descendants may satisfy coverage: everything outside it
+/// is application chrome.
+fn role_is_document(role: &str) -> bool {
+    let role = normalized_role(role);
+    role.contains("document") || role == "webarea"
+}
+
+/// Roles whose text can carry a task, question, code sample or answer choice.
+/// Names are the values both helpers actually emit: the Linux helper reports
+/// `Atspi.role_get_name` strings ("static", "table cell", "block quote"),
+/// while the macOS helper strips the "AX" prefix of `kAXRoleAttribute` and
+/// lowercases it ("statictext", "cell", "blockquote"). Browser chrome and
+/// interactive controls are deliberately absent: a toolbar, tab strip, address
+/// bar, navigation link or button row must never look like a question.
+const CONTENT_ROLES: [&str; 35] = [
+    "article",
+    "block quote",
+    "blockquote",
+    "canvas",
+    "caption",
+    "cell",
+    "code",
+    "column header",
+    "comment",
+    "definition",
+    "description",
+    "description term",
+    "description value",
+    "footnote",
+    "gridcell",
+    "heading",
+    "image",
+    "img",
+    "label",
+    "list item",
+    "listitem",
+    "mark",
+    "math",
+    "paragraph",
+    "pre",
+    "row header",
+    "static",
+    "static text",
+    "statictext",
+    "table cell",
+    "table column header",
+    "table row header",
+    "term",
+    "text",
+    "tree item",
+];
+
+/// Whether this node's own text can stand in for a question. A bare control
+/// label ("Google", "Search") is chrome even when a toolkit exposes it as a
+/// label/static node; a control label needs sentence-like text to count as
+/// content, while prose roles are trusted directly.
+fn role_text_is_content(role: &str, text: &str) -> bool {
+    let role = role.trim().to_ascii_lowercase();
+    let text = text.trim();
+    if text.is_empty() || !CONTENT_ROLES.contains(&role.as_str()) {
+        return false;
+    }
+    if role == "label" {
+        return text
+            .split_whitespace()
+            .filter(|word| word.chars().any(char::is_alphanumeric))
+            .count()
+            >= 3;
+    }
+    true
+}
+
 /// Upper bound on the dedup set so a hostile tree cannot grow memory without limit.
 const DEDUP_CAPACITY: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct A11yNode {
     pub id: u64,
+    /// Native object identity, stable across helper invocations when available.
+    /// Numeric `id` remains the per-read traversal identifier for schema 1.
+    #[serde(default)]
+    pub stable_id: Option<String>,
     pub parent: Option<u64>,
     pub role: String,
     #[serde(default)]
@@ -37,6 +163,9 @@ pub struct A11yNode {
 pub struct A11yTree {
     pub schema: u32,
     pub source: String,
+    /// Native selected-window identity; titles are not stable window keys.
+    #[serde(default)]
+    pub window_id: Option<String>,
     #[serde(default)]
     pub app: String,
     #[serde(default)]
@@ -91,6 +220,10 @@ pub struct A11yReading {
     /// Role-free rendering for the practice panel. Equals `text` unless the
     /// rendered form carries accessibility role labels worth stripping.
     pub display: String,
+    /// Role-free text of nodes that can carry a question or task, with browser
+    /// chrome and interactive controls removed. Coverage decisions use this so
+    /// a toolbar, tab strip or button row alone never looks like a question.
+    pub content: String,
     /// Image/graphic nodes worth OCR, largest first, bounded by the budget.
     pub image_regions: Vec<ImageRegion>,
     /// The role of the focused node, when known.
@@ -217,7 +350,7 @@ impl A11yTree {
     /// keeping document order, code whitespace, examples and answer choices.
     /// Unknown layouts remain intact: text length or English keywords never
     /// decide which question paragraphs survive.
-    pub fn render_question(&self, mode: ReadMode, budget: TokenBudget) -> A11yReading {
+    pub fn question_tree(&self) -> Self {
         let index = self.node_index();
         let is_chrome = |role: &str| {
             matches!(
@@ -253,7 +386,79 @@ impl A11yTree {
                 node.text.clear();
             }
         }
-        scoped.render(mode, budget)
+        scoped
+    }
+
+    /// Apply the same reading scope to structured model updates, display text
+    /// and region OCR. Focused reads contain the focus target, its ancestors
+    /// and direct children; they never expand to unrelated sibling content.
+    pub fn question_tree_for_mode(&self, mode: ReadMode) -> Self {
+        let mut scoped = self.question_tree();
+        let narrow = match mode {
+            ReadMode::Focused => true,
+            ReadMode::Auto => scoped
+                .nodes
+                .iter()
+                .rposition(|node| node.focused)
+                .is_some_and(|index| {
+                    !matches!(
+                        scoped.nodes[index].role.as_str(),
+                        "window" | "frame" | "application"
+                    )
+                }),
+            ReadMode::Tree | ReadMode::Text => false,
+        };
+        if narrow && let Some(indices) = scoped.focused_indices(&scoped.node_index()) {
+            let included: HashSet<u64> = indices
+                .into_iter()
+                .map(|index| scoped.nodes[index].id)
+                .collect();
+            scoped.nodes.retain(|node| included.contains(&node.id));
+            // Explicit focus projections preserve even empty direct children:
+            // their roles are part of the focused renderer's existing scope.
+            return scoped;
+        }
+        scoped.prune_empty_structural_branches();
+        scoped
+    }
+
+    /// Empty layout-only branches carry no readable content, but serializing
+    /// hundreds of them can exhaust the model budget before the question.
+    /// Keep every meaningful node and all its ancestors, so this projection
+    /// never reparents nodes or changes the order of surviving siblings.
+    fn prune_empty_structural_branches(&mut self) {
+        let parents: HashMap<u64, Option<u64>> = self
+            .nodes
+            .iter()
+            .map(|node| (node.id, node.parent))
+            .collect();
+        let mut retained: HashSet<u64> = self
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.parent.is_none()
+                    || !is_structural(&node.role)
+                    || !node.name.is_empty()
+                    || !node.text.is_empty()
+                    || node.focused
+                    || node.image
+            })
+            .map(|node| node.id)
+            .collect();
+        let mut pending: Vec<u64> = retained.iter().copied().collect();
+        while let Some(id) = pending.pop() {
+            if let Some(Some(parent)) = parents.get(&id)
+                && retained.insert(*parent)
+            {
+                pending.push(*parent);
+            }
+        }
+        self.nodes.retain(|node| retained.contains(&node.id));
+    }
+
+    /// Render the same scoped tree used by incremental screen updates.
+    pub fn render_question(&self, mode: ReadMode, budget: TokenBudget) -> A11yReading {
+        self.question_tree_for_mode(mode).render(mode, budget)
     }
 
     /// Render under a budget. Pure, deterministic, no I/O.
@@ -288,6 +493,7 @@ impl A11yTree {
         A11yReading {
             text,
             display,
+            content: self.content_text(budget),
             image_regions: self.image_regions(budget),
             focused_role: self
                 .nodes
@@ -305,6 +511,79 @@ impl A11yTree {
     /// question text rather than the shape of the accessibility tree.
     fn render_display(&self, budget: TokenBudget) -> String {
         self.render_flat(budget).0
+    }
+
+    /// Role-free text from content-bearing nodes, in document order. This is
+    /// the coverage surface: chrome leaves (tabs, buttons, links, entries) and
+    /// bare control labels are excluded, so they cannot satisfy the check that
+    /// a reading actually contains a task or question.
+    ///
+    /// Two ancestry rules keep real browser captures honest without touching
+    /// native applications:
+    ///
+    /// - when the tree contains a document branch, only that branch may satisfy
+    ///   coverage, so window title, tab strip, address bar, status bubbles and
+    ///   the rest of the application chrome are ignored;
+    /// - text inside a control/status subtree (a nav link, a button, a
+    ///   notification) never counts, even when the toolkit exposes the visible
+    ///   words as `static`.
+    ///
+    /// A native app with no document role keeps the previous behaviour, and
+    /// real page prose, headings and table headers stay in the surface.
+    pub fn content_text(&self, budget: TokenBudget) -> String {
+        let index = self.node_index();
+        let has_document = self
+            .nodes
+            .iter()
+            .any(|node| !node.protected && role_is_document(&node.role));
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut used_chars = 0usize;
+        let mut used_nodes = 0usize;
+        let mut out = Vec::new();
+        for node in &self.nodes {
+            if node.protected {
+                continue;
+            }
+            let label = label_of(node).trim();
+            if !role_text_is_content(&node.role, label) {
+                continue;
+            }
+            let mut in_document = false;
+            let mut blocked = false;
+            let mut current = Some(node.id);
+            let mut visited = HashSet::new();
+            while let Some(id) = current {
+                if !visited.insert(id) {
+                    break;
+                }
+                let Some(&position) = index.get(&id) else {
+                    break;
+                };
+                let ancestor = &self.nodes[position];
+                if ancestor.protected || role_is_control(&ancestor.role) {
+                    blocked = true;
+                    break;
+                }
+                if role_is_document(&ancestor.role) {
+                    in_document = true;
+                }
+                current = ancestor.parent;
+            }
+            if blocked || (has_document && !in_document) {
+                continue;
+            }
+            if used_nodes >= budget.max_nodes || !seen.insert(label.to_owned()) {
+                continue;
+            }
+            let line_chars = label.chars().count();
+            if used_chars + line_chars > budget.max_chars {
+                break;
+            }
+            used_chars += line_chars + 1;
+            used_nodes += 1;
+            out.push(label.to_owned());
+        }
+        out.join("\n")
     }
 
     /// Image/graphic nodes worth OCR, largest first, bounded by `max_nodes`.
@@ -400,13 +679,10 @@ impl A11yTree {
         (out.join("\n"), renderer.truncated || self.truncated)
     }
 
-    fn render_focused(&self, budget: TokenBudget) -> (String, bool) {
-        let index = self.node_index();
+    fn focused_indices(&self, index: &HashMap<u64, usize>) -> Option<Vec<usize>> {
         // Pre-order traversal marks ancestors before descendants; the last
         // focused node is the actual focus target.
-        let Some(focus_idx) = self.nodes.iter().rposition(|node| node.focused) else {
-            return self.render_tree(budget);
-        };
+        let focus_idx = self.nodes.iter().rposition(|node| node.focused)?;
         // Ancestor chain, root first.
         let mut chain = Vec::new();
         let mut guard = HashSet::new();
@@ -429,10 +705,18 @@ impl A11yTree {
             .enumerate()
             .filter(|(_, node)| node.parent == Some(focused_id))
             .map(|(idx, _)| idx);
+        chain.extend(children);
+        Some(chain)
+    }
 
+    fn render_focused(&self, budget: TokenBudget) -> (String, bool) {
+        let index = self.node_index();
+        let Some(indices) = self.focused_indices(&index) else {
+            return self.render_tree(budget);
+        };
         let mut renderer = Renderer::new(budget);
         let mut out = Vec::new();
-        for idx in chain.into_iter().chain(children) {
+        for idx in indices {
             let node = &self.nodes[idx];
             if node.protected {
                 continue;
@@ -912,5 +1196,124 @@ mod tests {
         let reading = tree.render_question(ReadMode::Text, TokenBudget::default());
         assert_eq!(reading.text, "Explain binary search.");
         assert!(reading.image_regions.is_empty());
+    }
+
+    #[test]
+    fn content_surface_ignores_browser_chrome_leaves() {
+        let tree = A11yTree::parse(
+            r#"{"schema":1,"source":"ax","nodes":[
+            {"id":1,"parent":null,"role":"frame"},
+            {"id":2,"parent":1,"role":"page tab list","text":"New Tab"},
+            {"id":3,"parent":1,"role":"toolbar","text":"Search Google or type a URL"},
+            {"id":4,"parent":3,"role":"entry","text":"Search Google or type a URL"},
+            {"id":5,"parent":1,"role":"push button","text":"Reload this page"},
+            {"id":6,"parent":1,"role":"link","text":"Most visited sites"},
+            {"id":7,"parent":1,"role":"generic","text":"Footer links: Privacy Terms Settings Help About"},
+            {"id":8,"parent":1,"role":"label","text":"Google"}
+        ]}"#,
+        )
+        .unwrap();
+        let reading = tree.render_question(ReadMode::Tree, TokenBudget::default());
+        assert_eq!(reading.content, "");
+        assert!(
+            !reading.display.is_empty(),
+            "the panel still shows what was on screen"
+        );
+    }
+
+    #[test]
+    fn content_surface_keeps_question_prose_and_ignores_a_lone_label() {
+        let tree = A11yTree::parse(
+            r#"{"schema":1,"source":"atspi","nodes":[
+            {"id":1,"parent":null,"role":"frame"},
+            {"id":2,"parent":1,"role":"label","text":"Sign in"},
+            {"id":3,"parent":1,"role":"paragraph","text":"Which algorithm searches a sorted array?"},
+            {"id":4,"parent":1,"role":"statictext","text":"Binary search"},
+            {"id":5,"parent":1,"role":"push button","text":"Submit"}
+        ]}"#,
+        )
+        .unwrap();
+        let reading = tree.render_question(ReadMode::Tree, TokenBudget::default());
+        assert!(
+            reading
+                .content
+                .contains("Which algorithm searches a sorted array?")
+        );
+        assert!(reading.content.contains("Binary search"));
+        assert!(!reading.content.contains("Submit"));
+        assert!(!reading.content.contains("Sign in"));
+    }
+
+    #[test]
+    fn content_surface_recognizes_canonical_atspi_text_roles() {
+        // Names are the real `Atspi.role_get_name` values a Linux helper emits.
+        let tree = A11yTree::parse(
+            r#"{"schema":1,"source":"atspi","nodes":[
+            {"id":1,"parent":null,"role":"frame"},
+            {"id":2,"parent":1,"role":"static","text":"Which option below answers the question?"},
+            {"id":3,"parent":1,"role":"block quote","text":"Caching reduces repeated model work."},
+            {"id":4,"parent":1,"role":"table cell","text":"Dynamic programming"},
+            {"id":5,"parent":1,"role":"column header","text":"Approach"},
+            {"id":6,"parent":1,"role":"tree item","text":"Chapter two"},
+            {"id":7,"parent":1,"role":"description value","text":"O(log n) lookup"},
+            {"id":8,"parent":1,"role":"footnote","text":"Assume the array is already sorted."}
+        ]}"#,
+        )
+        .unwrap();
+        let content = tree
+            .render_question(ReadMode::Tree, TokenBudget::default())
+            .content;
+        for expected in [
+            "Which option below answers the question?",
+            "Caching reduces repeated model work.",
+            "Dynamic programming",
+            "Approach",
+            "Chapter two",
+            "O(log n) lookup",
+            "Assume the array is already sorted.",
+        ] {
+            assert!(
+                content.contains(expected),
+                "missing {expected:?} in {content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn content_surface_ignores_real_chrome_role_names() {
+        // The Linux helper reports "tool bar"/"button"/"page tab list"; the
+        // macOS helper reports "toolbar"/"button"/"tab list". A static node
+        // inside chrome must stay chrome even though static is a content role.
+        let tree = A11yTree::parse(
+            r#"{"schema":1,"source":"atspi","nodes":[
+            {"id":1,"parent":null,"role":"frame"},
+            {"id":2,"parent":1,"role":"page tab list","text":"New Tab"},
+            {"id":3,"parent":1,"role":"tool bar","text":"Search Google or type a URL"},
+            {"id":4,"parent":3,"role":"static","text":"Search Google or type a URL"},
+            {"id":5,"parent":3,"role":"entry","text":"Search Google or type a URL"},
+            {"id":6,"parent":1,"role":"button","text":"Reload this page"},
+            {"id":7,"parent":1,"role":"link","text":"Most visited sites"},
+            {"id":8,"parent":1,"role":"label","text":"Google"}
+        ]}"#,
+        )
+        .unwrap();
+        let reading = tree.render_question(ReadMode::Tree, TokenBudget::default());
+        assert_eq!(reading.content, "");
+        assert!(!reading.display.is_empty());
+    }
+
+    #[test]
+    fn content_surface_keeps_text_alternatives_for_images() {
+        let tree = A11yTree::parse(
+            r#"{"schema":1,"source":"ax","nodes":[
+            {"id":1,"parent":null,"role":"frame"},
+            {"id":2,"parent":1,"role":"img","image":true,"bounds":[0,0,720,160],
+             "name":"What is 6 x 7?"}
+        ]}"#,
+        )
+        .unwrap();
+        let reading = tree.render_question(ReadMode::Tree, TokenBudget::default());
+        assert_eq!(reading.content, "What is 6 x 7?");
+        assert_eq!(reading.image_regions.len(), 1);
     }
 }

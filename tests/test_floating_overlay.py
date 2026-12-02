@@ -1,4 +1,5 @@
 """Tests for the floating overlay module (headless: no GTK required)."""
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -22,13 +23,30 @@ def event(kind, sequence, **fields):
 
 class ImportWithoutGtk(unittest.TestCase):
     def test_module_does_not_import_gtk(self):
-        self.assertNotIn("gi", sys.modules)
+        # Fresh interpreter: an earlier test in the session may already have
+        # imported ``gi`` for its own purposes, which would make an in-process
+        # sys.modules check meaningless. Importing floating_overlay must not
+        # pull GTK in at all, so prove it where nothing else has run.
+        probe = subprocess.run(
+            [sys.executable, "-c",
+             "import sys; sys.path.insert(0, %r); import floating_overlay; "
+             "sys.exit(1 if 'gi' in sys.modules else 0)" % str(UI)],
+            capture_output=True, text=True, timeout=120, check=False)
+        self.assertEqual(probe.returncode, 0, probe.stderr)
         self.assertTrue(hasattr(overlay, "FloatingOverlay"))
         self.assertTrue(callable(overlay.main))
 
     def test_no_gtk_means_main_reports_cleanly(self):
-        # On a machine without PyGObject, main() must fail gracefully, not crash.
-        if "gi" in sys.modules:
+        # On a machine without PyGObject, main() must fail gracefully, not
+        # crash. Probe availability in a subprocess: checking ``gi`` in
+        # sys.modules would both pollute this interpreter and misread another
+        # test's import as evidence that GTK is installed.
+        probe = subprocess.run(
+            [sys.executable, "-c",
+             "import gi; gi.require_version('Gtk', '3.0'); "
+             "from gi.repository import Gtk"],
+            capture_output=True, text=True, timeout=120, check=False)
+        if probe.returncode == 0:
             self.skipTest("GTK is installed on this machine")
         import contextlib
         import io
@@ -96,14 +114,15 @@ class InputShapePlanning(unittest.TestCase):
 class ConversationLayoutContract(unittest.TestCase):
     """Keep the native chat reader connected on Linux and macOS."""
 
-    def test_linux_panel_uses_bounded_history_reader(self):
+    def test_linux_panel_renders_stacked_question_answer_turns(self):
         source = (UI / "floating_overlay.py").read_text()
-        self.assertIn("from conversation_reader import ConversationReader", source)
-        self.assertIn("self.conversation.update(self._model.state.history()", source)
-        reader = (UI / "conversation_reader.py").read_text()
-        self.assertIn("Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)", reader)
-        self.assertIn("reorder_child(question, 0)", reader)
-        self.assertIn("def update(self, history", reader)
+        self.assertIn("conversation_turn_runs(item, raw)", source)
+        self.assertIn('set_name("Question and answer conversation")', source)
+        self.assertIn("_conversation_cache = {}", source)
+        self.assertIn("_new_turn = None", source)
+        runs = (UI / "answer_format.py").read_text()
+        self.assertIn("def conversation_turn_runs(item", runs)
+        self.assertIn('"turn_question"', runs)
 
     def test_macos_panel_has_scrollable_vertical_question_answer_feed(self):
         source = (UI / "mac-app.swift").read_text()
@@ -206,8 +225,11 @@ class OverlayModel(unittest.TestCase):
 
 class VisibilityControls(unittest.TestCase):
     class Window:
-        def __init__(self, visible=True):
+        def __init__(self, visible=True, iconified=False):
             self.visible = visible
+            self.iconified = iconified
+            self.restore_requests = 0
+            self.focus_requests = 0
 
         def get_visible(self):
             return self.visible
@@ -216,7 +238,18 @@ class VisibilityControls(unittest.TestCase):
             self.visible = False
 
         def show_all(self):
+            # GTK's visible property is independent of WM iconification.
             self.visible = True
+
+        def deiconify(self):
+            self.restore_requests += 1
+            self.iconified = False
+
+        def present(self):
+            self.focus_requests += 1
+
+        def present_with_time(self, _timestamp):
+            self.focus_requests += 1
 
     def make_overlay(self, *, user_hidden=False, visible=True):
         panel = overlay.FloatingOverlay.__new__(overlay.FloatingOverlay)
@@ -235,6 +268,48 @@ class VisibilityControls(unittest.TestCase):
         self.assertTrue(panel.show())
         self.assertTrue(panel.window.get_visible())
 
+    def test_automatic_reveal_maps_the_panel_on_a_default_first_start(self):
+        panel = self.make_overlay(visible=False)
+        panel._ever_shown = False
+
+        self.assertTrue(panel.reveal())
+
+        self.assertTrue(panel.window.get_visible())
+        self.assertFalse(panel._user_hidden)
+        self.assertTrue(panel._ever_shown)
+
+    def test_automatic_reveal_does_not_undo_an_explicit_hide(self):
+        panel = self.make_overlay(visible=True)
+        panel.hide()
+
+        self.assertFalse(panel.reveal())
+
+        self.assertFalse(panel.window.get_visible())
+        self.assertTrue(panel._user_hidden)
+
+    def test_close_stays_in_force_across_new_answers_until_explicit_show(self):
+        panel = self.make_overlay()
+        panel.hide()
+
+        # A new answer/start would arrive through reveal(); none of it reopens.
+        for _ in range(3):
+            self.assertFalse(panel.reveal())
+            self.assertFalse(panel.window.get_visible())
+
+        # Only an explicit Open/Show clears the Close intent.
+        self.assertTrue(panel.show())
+        self.assertTrue(panel.window.get_visible())
+        self.assertFalse(panel._user_hidden)
+        self.assertTrue(panel.reveal())
+
+    def test_reveal_after_explicit_show_then_close_hides_again(self):
+        panel = self.make_overlay()
+        self.assertTrue(panel.show())
+        panel.hide()
+
+        self.assertFalse(panel.reveal())
+        self.assertFalse(panel.window.get_visible())
+
     def test_explicitly_hidden_panel_stays_hidden_during_share_state_updates(self):
         panel = self.make_overlay(user_hidden=True, visible=False)
         panel.apply_share_state(True)
@@ -249,6 +324,58 @@ class VisibilityControls(unittest.TestCase):
         panel = self.make_overlay(visible=True)
         self.assertTrue(panel.apply_share_state(True))
         self.assertTrue(panel.window.get_visible())
+
+    def test_show_restores_a_logically_visible_iconified_panel_without_focus(self):
+        panel = self.make_overlay(visible=True)
+        panel.window.iconified = True
+
+        self.assertTrue(panel.show())
+
+        self.assertFalse(panel.window.iconified)
+        self.assertEqual(panel.window.restore_requests, 1)
+        self.assertEqual(panel.window.focus_requests, 0)
+
+    def test_hide_then_show_also_restores_prior_iconification(self):
+        panel = self.make_overlay(visible=True)
+        panel.window.iconified = True
+        panel.hide()
+
+        self.assertTrue(panel.show())
+
+        self.assertFalse(panel.window.iconified)
+        self.assertFalse(panel._user_hidden)
+        self.assertEqual(panel.window.focus_requests, 0)
+
+    def test_first_map_does_not_request_window_manager_restoration(self):
+        panel = self.make_overlay(visible=False)
+        panel._ever_shown = False
+
+        self.assertTrue(panel.show())
+
+        self.assertTrue(panel._ever_shown)
+        self.assertEqual(panel.window.restore_requests, 0)
+        self.assertEqual(panel.window.focus_requests, 0)
+
+    def test_passive_share_update_does_not_restore_an_iconified_panel(self):
+        panel = self.make_overlay(visible=True)
+        panel.window.iconified = True
+
+        panel.apply_share_state(True)
+        panel.apply_share_state(False)
+
+        self.assertTrue(panel.window.iconified)
+        self.assertEqual(panel.window.restore_requests, 0)
+        self.assertEqual(panel.window.focus_requests, 0)
+
+    def test_unsupported_restoration_keeps_explicit_show_usable(self):
+        panel = self.make_overlay(visible=False)
+
+        def unsupported():
+            raise RuntimeError("synthetic unsupported window manager operation")
+
+        panel.window.deiconify = unsupported
+        self.assertTrue(panel.show())
+        self.assertEqual(panel.window.focus_requests, 0)
 
 
 class PanelIdentity(unittest.TestCase):

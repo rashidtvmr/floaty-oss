@@ -36,6 +36,16 @@ from shortcuts import (  # noqa: E402  (path set just above)
     save_cursor_blending,
 )
 from answer_format import question_title  # noqa: E402
+from background_refresh import BackgroundRefresh  # noqa: E402
+from gnome_shortcut_fallback import (  # noqa: E402  (path set just above)
+    ROUTE_ENV,
+    ROUTE_GNOME_CUSTOM,
+    ROUTE_PORTAL,
+    apply_portal_status,
+    route_recognized,
+    shortcut_route,
+    should_offer,
+)
 from ui_theme import style  # noqa: E402
 from provider_settings import (  # noqa: E402  (path set just above)
     PROVIDER_SETTING_KEYS,
@@ -46,6 +56,7 @@ from provider_settings import (  # noqa: E402  (path set just above)
     load_provider_profiles,
     save_provider_profile,
 )
+from diagnostics import DiagnosticJournal  # noqa: E402
 
 
 def capture_status(proc, stopping=False):
@@ -83,11 +94,17 @@ def live_start_args(audio, screen, provider, interval=5, force_ocr=False,
             args.extend(["--read-screen", "--read-interval", str(interval)])
             if force_ocr:
                 args.append("--allow-ocr")
+                # Keep OCR local: do not attach captured pixels to provider
+                # requests. OCR text remains available for answering.
+                args.append("--no-vision")
+            if portal:
+                args.append("--portal")
         return args
     args = observe_args(provider, interval)
     args[0] = "observe-live"
     if force_ocr:
         args.append("--allow-ocr")
+        args.append("--no-vision")
     if portal:
         args.append("--portal")
     return args
@@ -131,6 +148,10 @@ _GTK_KEY_NAMES = {
     "right": "Right",
     "up": "Up",
     "down": "Down",
+    "pageup": "Page_Up",
+    "pagedown": "Page_Down",
+    "home": "Home",
+    "end": "End",
 }
 
 
@@ -185,7 +206,7 @@ def create_window():
     """Construct the real GTK controller without starting its main loop."""
     from live_state import LiveState
     from workspace_ui import build_workspace
-    from capture_rules import CaptureExclusion, CaptureRuleError
+    from capture_rules import CaptureExclusion, CaptureRuleError, RuleStatus
     from overlay_guard import (
         backend_is_x11, build_plan, capability_report, detect_session,
         ensure_panel_backend, ScreenShareWatcher,
@@ -203,12 +224,16 @@ def create_window():
         import gi
         gi.require_version("Gdk", "3.0")
         gi.require_version("Gtk", "3.0")
-        from gi.repository import Gtk, Gdk, GLib, Pango
+        from gi.repository import Gtk, Gdk, GLib, Gio, Pango
     except (ImportError, ValueError) as exc:
         raise SystemExit(f"GTK3 unavailable: {exc}. Install python3-gi and gir1.2-gtk-3.0.")
 
-    capture_exclusion = CaptureExclusion(session=session)
-    initial_capture_status = capture_exclusion.status()
+    # Even constructing a backend can query the compositor. The first window
+    # must not wait for D-Bus, systemd, package queries or runtime validation.
+    initial_capture_status = RuleStatus(
+        backend=session.compositor, supported=False, configured=False,
+        verified=False, detail="Checking compositor status in the background.",
+    )
     plan = build_plan(
         session, compositor_skip_capture=initial_capture_status.configured,
         xwayland_dock=panel_x11,
@@ -227,6 +252,12 @@ def create_window():
             self._stdin_live = False
             self._pause_pending = False
             self._accel_group = None
+            self._global_shortcuts = None
+            self._gnome_shortcut_fallback = None
+            self._portal_shortcuts_active = False
+            # Explicit opt-in route: "portal" (default) or "gnome-custom",
+            # which disables portal registration entirely (see SHORTCUTS.md).
+            self._shortcut_route = shortcut_route()
             self._recording_action = ""
             self._navigating = False
             self._syncing_blending = False
@@ -241,13 +272,22 @@ def create_window():
             self.audio_device = "default"
             self.speaker_role = "interviewer"
             self._starting = False
+            self._starting_generation = None
             self.live_state = LiveState()
+            from diagnostics import DiagnosticJournal
+            self.diagnostics = DiagnosticJournal(session_id="ui")
             self.share_timeout = None
             self.share_polls = 0
-            self.capture_exclusion = capture_exclusion
+            self.capture_exclusion = None
             self.capture_rules = initial_capture_status
+            self._capture_status_pending = True
+            self._capture_lock = threading.Lock()
             self.capture_busy = False
             self.share_watcher = ScreenShareWatcher(interval=2.0)
+            self._capture_refresh = BackgroundRefresh(
+                self._read_capture_status, self._capture_status_ready, GLib.idle_add)
+            self._share_refresh = BackgroundRefresh(
+                self._read_share_state, self._share_state_ready, GLib.idle_add)
             self.env = {
                 name: os.environ.get(name, default)
                 for name, default in {
@@ -286,6 +326,24 @@ def create_window():
             )
             build_workspace(self)
             self._install_shortcuts()
+            if not route_recognized():
+                self.write(f"Ignored unknown {ROUTE_ENV} value; "
+                           "using the default portal route.\n")
+            if session.session_type == "wayland" and self._shortcut_route == ROUTE_PORTAL:
+                from global_shortcuts import GlobalShortcutsPortal
+                self._global_shortcuts = GlobalShortcutsPortal(
+                    GLib, Gio, self._run_portal_shortcut, self._global_shortcut_status,
+                    self.shortcuts)
+                self._global_shortcuts.start()
+            else:
+                if self._shortcut_route == ROUTE_GNOME_CUSTOM:
+                    # Active-but-misrouted portal case: registration is
+                    # disabled, so the desktop-defined route owns shortcuts.
+                    self.write(f"Shortcut route: {ROUTE_ENV}={ROUTE_GNOME_CUSTOM} · "
+                               "GlobalShortcuts portal registration disabled.\n")
+                # No portal attempt on this session (or portal route chosen
+                # off Wayland): offer the opt-in GNOME custom shortcut route.
+                GLib.idle_add(self._offer_gnome_shortcut_fallback)
             self._fill_shortcut_form()
             self.preview_appearance()
             self._theme_settings = Gtk.Settings.get_default()
@@ -297,6 +355,7 @@ def create_window():
                         lambda *_: self.preview_appearance() if not self._exiting and self.theme_select.get_active_id() == "system" else None))
             self.sync_provider_label()
             self.refresh_session()
+            self.refresh_capture_status()
             self.report_capabilities()
             self.share_timeout = GLib.timeout_add_seconds(2, self.poll_share_state)
             self.poll_share_state()
@@ -662,11 +721,16 @@ def create_window():
                 "previous_question": lambda: self.floating.step_question(-1),
                 "next_question": lambda: self.floating.step_question(1),
                 "follow_latest": self.floating.follow_latest,
+                "capture_screen": self.manual_capture,
                 "scroll_answer_up": lambda: self.floating.scroll_answer(-1),
                 "scroll_answer_down": lambda: self.floating.scroll_answer(1),
+                "scroll_answer_top": self.floating.scroll_answer_to_top,
+                "scroll_answer_bottom": self.floating.scroll_answer_to_bottom,
             }
             for action in self.shortcuts.actions():
                 self.shortcuts.register(action, handlers[action])
+            capture = self.shortcuts.accelerator_for("capture_screen")
+            self.floating.set_capture_hint(capture.display() if capture and self.shortcuts_enabled else None)
             if self._accel_group is not None:
                 self.remove_accel_group(self._accel_group)
                 self.floating.window.remove_accel_group(self._accel_group)
@@ -701,6 +765,54 @@ def create_window():
             except Exception as exc:  # noqa: BLE001 - a shortcut must not crash the UI
                 self.write(f"Shortcut '{action}' failed: {exc}\n")
             return True
+
+        def _run_portal_shortcut(self, action):
+            if self._exiting or action not in self.shortcuts.actions():
+                return False
+            return self._run_shortcut(action)
+
+        def _global_shortcut_status(self, status):
+            if self._exiting:
+                return
+            self.write(status + "\n")
+            action = apply_portal_status(self._shortcut_route, status)
+            if action == "close-fallback":
+                # Mutual exclusion: the portal owns global shortcuts, so the
+                # GNOME custom shortcut endpoint must stay closed.
+                self._portal_shortcuts_active = True
+                if self._gnome_shortcut_fallback is not None:
+                    self._gnome_shortcut_fallback.set_portal_active(True)
+            elif action == "offer":
+                # The portal did not route: offer the opt-in GNOME custom
+                # shortcut fallback (user-defined desktop bindings only).
+                self._offer_gnome_shortcut_fallback()
+
+        def _gnome_fallback_actions(self):
+            """Same action allowlist the portal registers; never more."""
+            from global_shortcuts import DEFAULT_GLOBAL_SHORTCUTS
+            bound = set(self.shortcuts.actions())
+            return tuple(item.action for item in DEFAULT_GLOBAL_SHORTCUTS
+                         if item.action in bound)
+
+        def _offer_gnome_shortcut_fallback(self):
+            """Start the private endpoint that desktop-defined shortcuts call.
+
+            The desktop (GNOME Settings custom shortcut) owns the binding; the
+            app only listens for one authenticated same-user command and runs
+            it through the existing main-thread portal dispatch. No key grab,
+            no focus switch, no GNOME settings written.
+            """
+            if self._exiting or not should_offer(self._shortcut_route,
+                                                 self._portal_shortcuts_active,
+                                                 self.shortcuts_enabled):
+                return False
+            if self._gnome_shortcut_fallback is None:
+                from gnome_shortcut_fallback import GnomeShortcutFallback
+                self._gnome_shortcut_fallback = GnomeShortcutFallback(
+                    GLib, self._run_portal_shortcut, self._global_shortcut_status,
+                    self._gnome_fallback_actions())
+            self._gnome_shortcut_fallback.start()
+            return False
 
         def _fill_shortcut_form(self, shortcut_map=None, enabled=None):
             self._cancel_shortcut_recording()
@@ -789,6 +901,19 @@ def create_window():
                 self.feedback(self.shortcut_message, f"Could not save shortcuts: {exc}", error=True)
                 return
             self._install_shortcuts(shortcut_map, enabled)
+            if self._global_shortcuts is not None:
+                # Portal outcome is unknown until it answers; allow the
+                # fallback to be offered again if this attempt does not route.
+                self._portal_shortcuts_active = False
+                self._global_shortcuts.update_shortcuts(shortcut_map)
+            # The desktop-defined route follows rebinds and the enable switch.
+            if self._gnome_shortcut_fallback is not None:
+                self._gnome_shortcut_fallback.update_actions(
+                    self._gnome_fallback_actions())
+            if enabled:
+                self._offer_gnome_shortcut_fallback()
+            elif self._gnome_shortcut_fallback is not None:
+                self._gnome_shortcut_fallback.set_enabled(False)
             self._fill_shortcut_form()
             self.feedback(self.shortcut_message, "Shortcuts saved and applied." if enabled else "Saved · Shortcuts disabled.")
 
@@ -836,7 +961,10 @@ def create_window():
             self.floating.set_stealth(button.get_active())
 
         def report_capabilities(self):
-            status = self.refresh_capture_status()
+            status = self.capture_rules
+            if self._capture_status_pending:
+                self.write("Checking compositor capabilities in the background; capture exclusion is unverified.\n")
+                return
             report = capability_report(
                 detect_session(), compositor_skip_capture=status.configured,
                 capture_rule_supported=status.supported,
@@ -875,10 +1003,48 @@ def create_window():
                 "rule is not proof of exclusion until a real share is checked.\n")
 
         def refresh_capture_status(self):
-            """Read the compositor rule state and keep the row/buttons in sync."""
-            status = self.capture_exclusion.status()
+            """Request a coalesced background read and render the cached state."""
+            if not self._exiting and not self.capture_busy:
+                self._capture_refresh.request()
+            self._render_capture_status()
+            return self.capture_rules
+
+        def _read_capture_status(self):
+            # Serialize probes with explicit setup/remove; the lock is never
+            # acquired by the GTK thread. Backend construction is lazy too.
+            with self._capture_lock:
+                if self._exiting:
+                    return None
+                if self.capture_exclusion is None:
+                    self.capture_exclusion = CaptureExclusion(session=session)
+                return self.capture_exclusion.status()
+
+        def _capture_status_ready(self, status, error):
+            if self._exiting or self.capture_busy:
+                return False
+            if status is None or error:
+                status = RuleStatus(
+                    backend=session.compositor, supported=False, configured=False,
+                    verified=False, detail="Compositor status could not be checked.",
+                    guidance="Status will be checked again in the background.",
+                )
+            changed = self._capture_status_pending or status != self.capture_rules
+            self._capture_status_pending = False
             self.capture_rules = status
-            if status.backend == "gnome":
+            self._render_capture_status()
+            self._apply_capture_plan()
+            if changed:
+                self.report_capabilities()
+            return False
+
+        def _render_capture_status(self):
+            """GTK-only rendering; this method must never run a probe."""
+            if self._exiting:
+                return
+            status = self.capture_rules
+            if self._capture_status_pending:
+                text = "Capture exclusion: checking compositor status…"
+            elif status.backend == "gnome":
                 text = self._gnome_capture_text(status)
             elif status.configured:
                 text = f"Capture exclusion: {status.backend} rule installed"
@@ -893,9 +1059,9 @@ def create_window():
             self.capture_label.set_tooltip_text(
                 "\n".join(part for part in (status.detail, status.guidance) if part)
             )
-            self.capture_setup_button.set_sensitive(bool(status.can_install))
+            self.capture_setup_button.set_sensitive(bool(status.can_install) and not self.capture_busy)
             self.capture_setup_button.set_tooltip_text(status.guidance or status.detail)
-            self.capture_remove_button.set_sensitive(bool(status.can_remove))
+            self.capture_remove_button.set_sensitive(bool(status.can_remove) and not self.capture_busy)
             self.capture_restart.set_visible(bool(status.restart_required))
             if status.restart_required:
                 if status.configured:
@@ -910,7 +1076,6 @@ def create_window():
                         "with the current setup. SocketStream never restarts your desktop "
                         "or your session."
                     )
-            return status
 
         @staticmethod
         def _gnome_capture_text(status):
@@ -936,7 +1101,7 @@ def create_window():
 
         def _apply_capture_plan(self):
             """Recompute the plan after a rule is installed or removed."""
-            status = self.capture_exclusion.status()
+            status = self.capture_rules
             self.floating.plan = build_plan(
                 detect_session(), compositor_skip_capture=status.configured,
                 xwayland_dock=panel_x11,
@@ -951,9 +1116,12 @@ def create_window():
             loop.  The buttons are disabled while it runs so a second click
             cannot start a concurrent transaction.
             """
-            if getattr(self, "capture_busy", False):
+            if self._exiting or getattr(self, "capture_busy", False):
                 return
             self.capture_busy = True
+            # A result queued before this mutation may not overwrite its
+            # result, even if GTK receives that old callback afterwards.
+            self._capture_refresh.invalidate()
             self.capture_setup_button.set_sensitive(False)
             self.capture_remove_button.set_sensitive(False)
             if action == "install":
@@ -965,8 +1133,14 @@ def create_window():
 
             def worker():
                 try:
-                    status = getattr(self.capture_exclusion, action)()
-                    note = self.capture_exclusion.note()
+                    with self._capture_lock:
+                        if self._exiting:
+                            GLib.idle_add(finish, None, "", None)
+                            return
+                        if self.capture_exclusion is None:
+                            self.capture_exclusion = CaptureExclusion(session=session)
+                        status = getattr(self.capture_exclusion, action)()
+                        note = self.capture_exclusion.note()
                     error = None
                 except CaptureRuleError as exc:
                     status, note, error = None, "", str(exc)
@@ -981,9 +1155,10 @@ def create_window():
                     return False
                 if error is not None:
                     self.write(f"Capture exclusion was not {action}ed: {error}\n")
+                    self._capture_status_ready(None, "capture_action_failed")
                     self.refresh_capture_status()
                     return False
-                self.refresh_capture_status()
+                self._capture_status_ready(status, None)
                 if action == "install":
                     self.write(f"Capture exclusion: {status.detail}\n")
                     if note:
@@ -1003,8 +1178,6 @@ def create_window():
                             "  Activation changed: the running shell still uses the "
                             "previous setup, so log out and back in. SocketStream never "
                             "restarts your desktop or your session.\n")
-                self._apply_capture_plan()
-                self.report_capabilities()
                 return False
 
             threading.Thread(target=worker, daemon=True).start()
@@ -1043,12 +1216,24 @@ def create_window():
             self.navigate("tools")
 
         def poll_share_state(self):
-            active = self.share_watcher.poll()
-            self.floating.apply_share_state(active)
+            if self._exiting:
+                return False
+            self._share_refresh.request()
             self.share_polls += 1
             if self.share_polls % 10 == 0:
                 self.refresh_capture_status()
-            status = self.share_watcher.status()
+            return True
+
+        def _read_share_state(self):
+            active = self.share_watcher.poll()
+            return active, self.share_watcher.status()
+
+        def _share_state_ready(self, value, error):
+            if self._exiting:
+                return False
+            active, status = value if value is not None and not error else (
+                False, {"checked": False, "detail": "probe unavailable"})
+            self.floating.apply_share_state(active)
             if active:
                 text = "Screen share: detected — answer panel remains visible and may be captured"
             elif status.get("checked"):
@@ -1057,7 +1242,7 @@ def create_window():
                 text = "Screen share: none detected (probe unavailable)"
             detail = status.get("detail") or ""
             self.share_status.set_text(text + (f" · {detail}" if detail else ""))
-            return True
+            return False
 
         def selected_provider(self):
             return self.provider.get_active_text() or "mock"
@@ -1163,9 +1348,22 @@ def create_window():
             return False
 
         def show_answer_panel(self, _button=None):
+            """Explicit request to see the panel (Open answer panel, Preview).
+
+            An explicit show clears a previous Close, so it must stay in force
+            for new answers and later starts until the user closes it again.
+            """
             # Focus and share state never hide the panel; full-screen captures
             # may include it because Linux exclusion is only best effort.
             self.floating.show()
+
+        def reveal_answer_panel(self):
+            """Automatic presentation for Start, Ask, capture and answers.
+
+            The panel's own Close control wins: a startup that finishes later
+            must not pop the panel back over a Close clicked while it ran.
+            """
+            self.floating.reveal()
 
         def replay_demo(self, _button=None):
             fixture = ROOT / "tests/fixtures/live_practice/events.jsonl"
@@ -1180,11 +1378,22 @@ def create_window():
                 return False
             if not self.live_state.apply(event):
                 return False
-            if event.get("type") == "session_started":
+            session_id = event.get("session_id")
+            if isinstance(session_id, str):
+                self.diagnostics.set_session(session_id)
+            kind = event.get("type")
+            if kind in ("session_started", "session_paused", "session_resumed", "session_stopped"):
+                self.diagnostics.record(
+                    kind, source=event.get("source", ""), request_id=event.get("request_id", ""))
+            elif kind == "error":
+                self.diagnostics.record_error(
+                    event.get("message", ""), source=event.get("source", "system"),
+                    request_id=event.get("request_id", ""))
+            if kind == "session_started":
                 self.pause_supported = self.proc is not None and self.proc.stdin is not None
-            elif event.get("type") == "session_stopped":
+            elif kind == "session_stopped":
                 self.pause_supported = False
-            if event.get("type") in ("session_started", "session_paused", "session_resumed", "session_stopped", "error"):
+            if kind in ("session_started", "session_paused", "session_resumed", "session_stopped", "error"):
                 self._pause_pending = False
             self.floating.render_state(self.active_provider)
             self.refresh_session()
@@ -1226,6 +1435,7 @@ def create_window():
             except OSError as exc:
                 self.pause_supported = False
                 self._set_pause_controls(sensitive=False)
+                self.diagnostics.record_error(f"CLI launch failed: {exc}", source="ui")
                 self.write(f"CLI launch failed: {exc}\n")
                 self.set_status("Launch failed")
                 return False
@@ -1277,6 +1487,8 @@ def create_window():
                             try:
                                 event = json.loads(line)
                             except (ValueError, TypeError):
+                                self.diagnostics.record(
+                                    "ui_invalid_event", source="ui", reason="invalid_json")
                                 if not deliver(self.write, "Invalid live event received.\n"):
                                     break
                                 continue
@@ -1288,6 +1500,7 @@ def create_window():
                     returncode = proc.wait()
                 except Exception as exc:
                     returncode = -1
+                    self.diagnostics.record_error(f"Output reader error: {exc}", source="ui")
                     deliver(self.write, f"Output reader error: {exc}\n")
                     terminate_tree(proc)
                     try:
@@ -1326,6 +1539,9 @@ def create_window():
                     if self._exiting:
                         return False
                     self.set_status()
+                    self.diagnostics.record(
+                        "ui_process_exit", source="ui",
+                        status=returncode if isinstance(returncode, int) else None)
                     self.write(f"\nCommand exited with status {returncode}.\n")
                     if arguments[0] == "provider-test":
                         message = ("Mock test complete; no AI inference was requested." if self.selected_provider() == "mock"
@@ -1381,7 +1597,7 @@ def create_window():
                 return
             if self.run_cli(["ask", "--question", question,
                              "--provider", self.selected_provider()]):
-                self.show_answer_panel()
+                self.reveal_answer_panel()
 
         def next_question(self):
             proc = self.proc
@@ -1434,7 +1650,7 @@ def create_window():
                 args.remove("--allow-ocr")
                 args.append("--no-vision")
             if self.run_cli(args):
-                self.show_answer_panel()
+                self.reveal_answer_panel()
 
         def confirmation(self, title, explanation):
             dialog = Gtk.MessageDialog(
@@ -1468,11 +1684,12 @@ def create_window():
                 sources.append(f"selected window: {self.question_window_title} (accessibility only, no screenshots)"
                                if self.question_window_target is not None else "foreground screen reading")
             explanation = ("Start " + " and ".join(sources) + "? Answer provider: " + self.provider_display() + ". Audio uses local Moonshine; "
-                            "finalized speech is sent to your selected provider. Screen reads "
+                             "finalized speech is sent to your selected provider. Screen reads "
                              + ("only the selected window's accessibility text, even when unfocused; no screenshots or OCR. "
                                 if self.question_window_target is not None else
                                 "foreground accessibility text and may use local OCR when enabled. ") +
-                            "New screen questions are sent to the selected AI provider automatically. "
+                             ("Local OCR text only is sent to the selected provider; captured pixels stay local. "
+                              if self.force_ocr.get_active() else "New screen questions are sent to the selected AI provider automatically. ")
                             + (f"On failure, saved fallback {self.fallback_profile} may also receive the question/text and incur charges. " if self.fallback_profile else "") +
                             "Only selected sources are used, after confirmation. Only capture "
                            "applications where assistance is permitted.")
@@ -1482,27 +1699,47 @@ def create_window():
                 return
             self._starting = True
             generation = self._process_generation
+            self._starting_generation = generation
             self._live_mode = True
             self._events_closed = False
             self.live_state = LiveState()
             self.live_state.startup()
             self.floating.bind_state(self.live_state)
             self.update_start_button()
-            self.show_answer_panel()
+            # Automatic reveal: an explicit Close during the readiness check
+            # below must survive this start and its completion.
+            self.reveal_answer_panel()
             self.floating.set_status("Checking selected sources")
             self.control_stop_button.set_sensitive(True)
             self.floating.stop_button.set_sensitive(True)
             source, device = self.audio_source, self.audio_device
+            ocr = self.force_ocr.get_active()
 
             def check():
-                from source_preflight import check_sources
-                errors, notes = check_sources(audio, screen, source, device, ROOT)
+                try:
+                    from source_preflight import check_sources
+                    errors, notes = check_sources(audio, screen, source, device, ROOT, ocr=ocr)
+                except Exception:
+                    # An unexpected worker failure must still complete the
+                    # startup handshake and leave the visible panel usable.
+                    errors, notes = ["Source readiness check could not complete. Check the desktop services and retry."], []
 
                 def ready():
-                    if self._exiting or not self._starting or generation != self._process_generation:
+                    if self._exiting or not self._starting:
                         return False
-                    self._starting = False
-                    self.update_start_button()
+                    if generation == getattr(self, "_starting_generation", generation):
+                        # This preflight still owns the pending start: release
+                        # the flag even when a later operation moved the
+                        # process generation on, or Start deadlocks until the
+                        # app is relaunched.
+                        self._starting = False
+                        self._starting_generation = None
+                        self.update_start_button()
+                    if generation != self._process_generation:
+                        # A newer operation took over while readiness ran; it
+                        # owns the process, so never launch from this stale
+                        # completion.
+                        return False
                     if errors:
                         message = "\n".join(errors)
                         self.apply_live_event(dict(schema=1, type="error", source="system",
@@ -1515,7 +1752,9 @@ def create_window():
                     else:
                         self.write("Readiness checks passed. " + " ".join(notes) + "\n")
                         if start_if_consented(audio, screen, accepted, args, self.run_cli):
-                            self.show_answer_panel()
+                            # Same automatic path: never undo a Close clicked
+                            # while the readiness check was still running.
+                            self.reveal_answer_panel()
                     return False
 
                 GLib.idle_add(ready)
@@ -2235,6 +2474,14 @@ def create_window():
             if self._exiting:
                 return
             self._exiting = True
+            if self._global_shortcuts is not None:
+                self._global_shortcuts.close()
+                self._global_shortcuts = None
+            if self._gnome_shortcut_fallback is not None:
+                self._gnome_shortcut_fallback.stop()
+                self._gnome_shortcut_fallback = None
+            self._capture_refresh.close()
+            self._share_refresh.close()
             for handler in getattr(self, "_theme_signals", []):
                 self._theme_settings.disconnect(handler)
             self._theme_signals = []

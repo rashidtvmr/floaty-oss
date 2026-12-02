@@ -31,11 +31,13 @@ Both helpers accept `--mode tree|text` (default `tree`) and `--max-nodes N`, `--
   "source": "atspi",
   "app": "Firefox",
   "pid": 4321,
+  "window_id": "[\":1.42\",\"/org/a11y/atspi/accessible/1\"]",
   "truncated": false,
   "node_count": 42,
   "nodes": [
     {
       "id": 3,
+      "stable_id": "[\":1.42\",\"/org/a11y/atspi/accessible/3\"]",
       "parent": 1,
       "role": "paragraph",
       "name": "",
@@ -54,11 +56,16 @@ Rules:
 - `schema` is `1`. `source` is `atspi` (Linux) or `ax` (macOS).
 - `nodes` is a flat, pre-order list. `parent` is the `id` of the parent node or `null` for the
   application root. `id` is a stable integer within one response only.
+- Optional `window_id` and node `stable_id` identify native AT-SPI objects across
+  reads by unique bus name/object path. Missing or `null` identities retain the
+  legacy contract and use conservative replacement snapshots. See
+  [incremental session context](INCREMENTAL-SCREEN-CONTEXT.md).
 - `text` is the node's accessible text (may be empty). `name` is the accessible name/label.
 - `focused` marks the focused node. At most the focused node and its ancestors are `true`.
 - `bounds` is `[x, y, width, height]` in screen pixels, or `null` when unavailable.
 - `image` is `true` for image, canvas, graphic, icon, chart or drawing roles.
-- `protected` is `true` for password/secure fields. Protected nodes MUST NOT carry `text`.
+- `protected` is `true` for password/secure fields. Protected nodes MUST NOT carry
+  `name` or `text`, and their descendants must not be traversed.
 - Output is bounded by `--max-nodes`, `--max-depth`, `--max-chars`; `truncated` is `true` when
   any bound was hit.
 - Exit codes are unchanged: `0` ok, `2` backend unavailable, `3` read failure, `4` own window.
@@ -74,6 +81,8 @@ pub const A11Y_SCHEMA: u32 = 1;
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct A11yNode {
     pub id: u64,
+    #[serde(default)]
+    pub stable_id: Option<String>,
     pub parent: Option<u64>,
     pub role: String,
     #[serde(default)]
@@ -98,6 +107,8 @@ pub struct A11yTree {
     pub app: String,
     #[serde(default)]
     pub pid: Option<u32>,
+    #[serde(default)]
+    pub window_id: Option<String>,
     #[serde(default)]
     pub truncated: bool,
     #[serde(default)]
@@ -315,13 +326,13 @@ tool exists.
 
 ### 3.1 Actions (stable names, used in config and CLI)
 
-`start`, `stop`, `pause_resume`, `toggle_overlay`, `show_overlay`, `hide_overlay`,
+`start`, `stop`, `capture_screen`, `pause_resume`, `toggle_overlay`, `show_overlay`, `hide_overlay`,
 `copy_answer`, `compact_toggle`, `toggle_stealth`, `open_settings`, `refresh_question`, `quit`,
 `listen_audio`, `pin_question`, `previous_question`, `next_question`, `follow_latest`,
-`scroll_answer_up`, `scroll_answer_down`.
+`scroll_answer_up`, `scroll_answer_down`, `scroll_answer_top`, `scroll_answer_bottom`.
 
-The shared Rust/Python contract has nineteen actions; macOS Swift implements
-the original twelve. The seven Q&A/scroll actions and arrow-key bindings are Linux-only.
+The shared Rust/Python contract has twenty-two actions; macOS Swift implements
+the original twelve. The ten Q&A/scroll/capture actions and arrow-key bindings are Linux-only.
 
 `hide_overlay` is the "hide the app from screen" action. In the Linux GTK shell,
 the shortcut is intentionally show-only/reminder behavior: closing requires
@@ -331,7 +342,7 @@ Focus and screen-share state never automatically hide or restore it.
 ### 3.2 Rust contract — `crates/socket_stream_core/src/shortcuts.rs` (new)
 
 ```rust
-pub const ACTIONS: [&str; 19] = [ ... ]; // the names above, in order
+pub const ACTIONS: [&str; 22] = [ ... ]; // the names above, in order
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Accelerator {
@@ -381,11 +392,12 @@ Default bindings (also written to a fresh config file):
 |---|---|
 | start | `ctrl+alt+s` |
 | stop | `ctrl+alt+x` |
+| capture_screen | `ctrl+alt+c` |
 | pause_resume | `ctrl+alt+p` |
 | toggle_overlay | `ctrl+alt+o` |
 | show_overlay | `ctrl+alt+shift+o` |
 | hide_overlay | `ctrl+alt+h` |
-| copy_answer | `ctrl+alt+c` |
+| copy_answer | `ctrl+alt+shift+c` |
 | compact_toggle | `ctrl+alt+m` |
 | toggle_stealth | `ctrl+alt+k` |
 | open_settings | `ctrl+alt+comma` |
@@ -396,8 +408,18 @@ Default bindings (also written to a fresh config file):
 | previous_question | `ctrl+alt+left` |
 | next_question | `ctrl+alt+right` |
 | follow_latest | `ctrl+alt+l` |
-| scroll_answer_up | `ctrl+alt+up` |
-| scroll_answer_down | `ctrl+alt+down` |
+| scroll_answer_up | `ctrl+alt+pageup` |
+| scroll_answer_down | `ctrl+alt+pagedown` |
+| scroll_answer_top | `ctrl+alt+home` |
+| scroll_answer_bottom | `ctrl+alt+end` |
+
+`pageup`/`pagedown` also accept the `page_up`/`page_down` spellings; both
+collapse onto one key for duplicate checks. The scroll defaults deliberately
+avoid `Ctrl+Alt+Up`/`Ctrl+Alt+Down` because GNOME grabs those (and
+`Ctrl+Alt+Left`/`Ctrl+Alt+Right`) for workspace switching before an application
+sees them. A saved value identical to an older default (arrow scroll or
+`Ctrl+Alt+C` for copy) is upgraded in memory on load and written on the next
+Save; any other custom value is preserved.
 
 ### 3.3 CLI — `apps/socket_stream/src/hotkeys.rs` (new)
 
@@ -410,13 +432,13 @@ Default bindings (also written to a fresh config file):
   atomic replace with the GTK editor; malformed/non-object files are refused.
 - `hotkeys print` — print the platform-native registration snippet (an `sxhkdrc` block for X11,
   a note about `org.freedesktop.portal.GlobalShortcuts` for Wayland, and the in-app equivalents
-  for macOS). It never installs anything by itself.
+  for macOS). It uses the resolved config bindings and never installs anything by itself.
 
 ### 3.4 Desktop integration
 
 - `apps/socket_stream_desktop/ui/shortcuts.py` (new, pure stdlib): parse accelerators, hold the
   action -> callback map, and dispatch a key event. GTK-agnostic so it is unit testable.
-- `linux-gtk.py`: register nineteen GTK accelerators (`Gtk.AccelGroup`) on the
+- `linux-gtk.py`: register twenty-two GTK accelerators (`Gtk.AccelGroup`) on the
   control window and answer panel and provide a Shortcuts page with recording, validation,
   enable/disable, Save and Reset. Save applies immediately; Reset edits the form
   until saved. `open_settings` opens Appearance. `hide_overlay` retains its

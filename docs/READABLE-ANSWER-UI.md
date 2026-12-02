@@ -5,11 +5,18 @@
 The Linux control window is a light workspace with five pages: **Session**,
 **Capture sources**, **Appearance**, **Shortcuts**, and **Tools & diagnostics**.
 The floating window pairs a dark command capsule with a separate translucent
-answer card. The blue, right-aligned question stays above its answer.
+answer card. The reading area is a single chronological conversation. Each
+question appears once, directly above its formatted answer, with an accessible
+inline pin control. The former separate question disclosure and duplicate
+Questions list are removed from the panel. Source previews remain available
+under Sources.
 
-- **Pin question** holds that Q&A pair as newer speech/questions arrive. Incoming
-  tokens still belong to the active request. **N new · Latest** returns to the
-  current pair; history rows and previous/next shortcuts select retained pairs.
+- Click the pin beside any question to select that retained pair for review
+  and copying. New turns remain in the same conversation, and incoming tokens
+  still belong to the active request. Only one review selection is pinned at
+  a time. **N new · Latest** returns to the latest pair; previous/next review
+  actions continue to work. This is presentation state, not model context.
+  The compact activity line reports status without repeating prompt content.
 - Up to 24 pairs stay in memory, preserving a pinned pair during eviction.
   Restarting capture creates a fresh session/history. Stop retains the visible
   answer and its completion/partial status while stopping the live session.
@@ -19,6 +26,9 @@ answer card. The blue, right-aligned question stays above its answer.
   the captured accessibility tree. Model content is never executed.
 - Answers follow the bottom during streaming only if the reader is already at
   the bottom. Reading higher in a long answer preserves that scroll position.
+  **Ctrl+Alt+PageUp** and **Ctrl+Alt+PageDown** move one readable page (80% of the
+  viewport, at least 40 px) and clamp at both ends; a scroll taken while an
+  answer streams is not undone by a pending render.
 - Background opacity defaults to **90%**, configurable **55–100%**. Text stays
   opaque at rest. Text size defaults to **16 px**, adjustable **13–22 px**.
   Preferences preview immediately and persist on Save.
@@ -42,7 +52,7 @@ answer card. The blue, right-aligned question stays above its answer.
 - Map fades are **140 ms**, stack/revealer transitions **160 ms**, and button
   transitions **120 ms**. Reduced motion and GTK's animation preference disable
   these effects. There is no perpetual typing animation.
-- All seventeen Linux shortcuts can be typed or recorded in-app. Their scope is
+- All twenty-two Linux shortcuts can be typed or recorded in-app. Their scope is
   the focused **control window**. Save applies immediately; Reset edits the form
   until saved. See [SHORTCUTS.md](SHORTCUTS.md) for defaults and persistence.
 
@@ -79,7 +89,10 @@ uses the existing XWayland dock path.
 
 1. CSS/layout, all workspace pages and compact reading space.
 2. Shared pin/history state, new-question counts, transcript and copied Markdown.
-3. Long-answer scroll retention and horizontal code access.
+3. Long-answer scroll retention, horizontal code access, Ctrl+Alt+PageUp/Down
+   and Ctrl+Alt+Home/End on the panel and control window, page-step math, top/bottom
+   boundaries, focus in the answer/prompt, disable and rebinding, and the
+   stream-restore race that could undo a keyboard scroll.
 4. Appearance preview, Save, reduced motion and GTK animation preference.
 5. Shortcut recording, conflicts, Save, Reset and enabled state.
 6. Pause/Resume, Stop, new-process identity and pipe cleanup.
@@ -178,3 +191,14 @@ from automated received-share-pixel evidence, which remains incomplete.
   Cursor-only saves intentionally preserve existing appearance values without
   numerically normalizing unrelated fields. Packaging and the bounded restoration
   of the temporary GDM auto-login setting received separate read-only review.
+
+
+## Visible conversation regression — 2026-11-29
+
+The HP's native GNOME Wayland session passed
+`tests/gtk_conversation_checks.py` with two generated-event tests. Capture,
+concealment and provider requests are disabled for this check. It verifies
+chronological rendering, a single question per turn, individual pin controls,
+stream updates, copy selection, history reset, and long-answer scroll
+retention. The generated widget image was visually reviewed. No real desktop
+screen contents were captured. The 24-pair history bound is unchanged.

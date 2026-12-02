@@ -25,6 +25,18 @@ jobs:
           scripts/build-macos-helpers.sh
           target/native-helpers/socket_stream_gui --self-test
           swiftc -parse-as-library -typecheck scripts/macos-system-audio.swift
+      - name: macOS native helper build
+        if: runner.os == 'macOS'
+        run: |
+          sh scripts/build-macos-helpers.sh
+          test -x target/native-helpers/socket_stream_a11y
+          test -x target/native-helpers/socket_stream_ocr
+          test -x target/native-helpers/socket_stream_gui
+          test -x target/native-helpers/socket_stream_system_audio
+          test -x target/native-helpers/socket_stream_audio_stream
+          status=0
+          target/native-helpers/socket_stream_audio_stream --help >/dev/null 2>&1 || status=$?
+          test "$status" -eq 2
       - name: Python helper syntax and runner tests
         if: runner.os != 'Windows'
         run: |

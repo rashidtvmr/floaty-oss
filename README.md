@@ -6,7 +6,7 @@ A permission-based, lightweight screen-text and audio assistant for **coding pra
 
 **Status:** Rust CLI, native macOS GUI and offline Ollama/Whisper tests pass. Linux
 GTK now has a light workspace, translucent reading panel, pinned Q&A history and
-seventeen editable **in-app** shortcuts. The native GTK layout and process flows
+twenty-two editable **in-app** shortcuts. The native GTK layout and process flows
 are tested on Ubuntu GNOME/XWayland and Xvfb; see
 [the UI design and verification record](docs/READABLE-ANSWER-UI.md). The private
 GNOME capture runtime is active and the user confirmed working sharing exclusion;
@@ -24,6 +24,25 @@ remain pending.
 5. User chooses: OpenAI-compatible cloud endpoint with their own API key, local Ollama, or official Codex CLI with their existing authorization.
 
 No vision LLM is required for the OCR path; it works by sending extracted text.
+Combined `audio-live --read-screen` capture is text-only by default and only
+attaches an approved frame after the separate `--vision` opt-in. `--portal`
+selects the user-approved ScreenCast chooser on X11 too, and a denied portal
+fails closed without a root-window capture.
+
+### Incremental screen sessions on Linux
+
+`observe-live` and `audio-live --read-screen` now keep session context and send
+keyed accessibility updates: one initial snapshot, then changed/added/moved/
+removed nodes. Successful model responses acknowledge updates; failed or
+cancelled requests retain the previous baseline. Bounded checkpoints preserve
+the current screen and recent dialogue. Compatible chat APIs replay the required
+history alongside the latest patch.
+
+Ubuntu/Wayland foreground selection, AT-SPI interface calls, native object
+identities, distro Python selection and startup diagnostics are hardened. See
+[the protocol, Ubuntu setup and coverage gate](docs/INCREMENTAL-SCREEN-CONTEXT.md).
+Actual Ubuntu/GNOME desktop validation remains pending; the isolated native
+fixture cannot run in an executor that blocks Unix sockets.
 
 ## Try it
 
@@ -60,7 +79,7 @@ draft and rerunning the failed job; the workflow never overwrites a release.
 - `cargo run -p socket_stream -- doctor`
 - `cargo run -p socket_stream -- analyze-file --file examples/sample-question.txt --provider mock`
 - macOS GUI: `./scripts/start-macos.sh` opens the installed `~/Applications/SocketStream.app` (the bundle has the stable TCC identity). Build or refresh it with `./scripts/build-macos-app.sh`; use `./scripts/start-macos.sh --dev` for the raw development GUI. See `docs/MACOS-TESTING.md`.
-- Linux GUI: `./scripts/start-linux.sh` (native GTK3; requires `python3-gi`, `gir1.2-gtk-3.0`).
+- Linux GUI: `./scripts/start-linux.sh` (native GTK3; requires `python3-gi`, `python3-cairo`, `python3-gi-cairo`, `gir1.2-gtk-3.0`).
 - `cargo run -p socket_stream -- observe --authorized --provider mock` (explicit on-screen session required).
 - `cargo run -p socket_stream -- observe --authorized --force-ocr --provider mock` to skip accessibility for canvas-based editors.
 - `cargo run -p socket_stream -- a11y --authorized` to inspect current foreground app accessible text (after OS authorization).
@@ -78,7 +97,7 @@ For a cloud OpenAI-compatible endpoint set `SOCKET_STREAM_BASE_URL`, `SOCKET_STR
 
 ## Development
 
-`docs/FEATURES.md`, `docs/ARCHITECTURE.md`, `docs/ACCEPTANCE.md`, `tasks/backlog.json`, `AGENTS.md`.
+`docs/FEATURES.md`, `docs/ARCHITECTURE.md`, `docs/ACCEPTANCE.md`, `docs/DIAGNOSTICS.md`, `tasks/backlog.json`, `AGENTS.md`.
 
 Contributions welcome. Actual lightweight native UI shells are AppKit and GTK3; the excluded Slint prototype is unused.
 
@@ -168,11 +187,13 @@ System audio requires a user-approved OS capture permission. Explicitly exported
 
 ## Linux Wayland dependencies
 
-On recent Ubuntu/Debian install `python3-dbus`, `python3-gi`, `gir1.2-atspi-2.0`, `gir1.2-gtk-3.0`, `gir1.2-gstreamer-1.0`, `gstreamer1.0-pipewire`, `gstreamer1.0-plugins-good`, `xdg-desktop-portal`, `tesseract-ocr`, `ffmpeg` and `imagemagick`. The `--portal` flag explicitly selects the XDG ScreenCast chooser for authorized OCR:
+On recent Ubuntu/Debian install `python3-dbus`, `python3-gi`, `python3-cairo`, `python3-gi-cairo`, `gir1.2-atspi-2.0`, `gir1.2-gtk-3.0`, `gir1.2-gstreamer-1.0`, `gstreamer1.0-pipewire`, `gstreamer1.0-plugins-good`, `xdg-desktop-portal`, `tesseract-ocr`, `ffmpeg` and `imagemagick`. The GTK answer panel needs the separate `python3-gi-cairo` bridge even when `import cairo` succeeds. `./scripts/linux-check-dependencies.sh` checks both. The `--portal` flag explicitly selects the XDG ScreenCast chooser for authorized OCR:
 
 ```bash
 cargo run -p socket_stream -- observe --authorized --portal --force-ocr --provider mock
 ```
+
+On a GNOME/KDE Wayland session the ScreenCast portal is used automatically even without `--portal`, because `grim` cannot capture that compositor; the portal chooser decides the single window or monitor that is shared. If Tesseract is not on `PATH` (for example a bundled private runtime), point `SOCKET_STREAM_TESSERACT` at its executable. Without ImageMagick, image-region crops are skipped and the whole approved frame is read instead.
 
 **Linux portal runtime is unverified** until a real GNOME/KDE Wayland GUI test can be completed. macOS Vision OCR fast mode sometimes misreads code punctuation; try `SOCKET_STREAM_OCR_ACCURATE=1` for slower experimental accurate recognition.
 

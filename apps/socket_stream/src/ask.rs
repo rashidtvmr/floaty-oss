@@ -31,6 +31,17 @@ fn vision_frame(provider: &Provider, frame: Option<&Path>) -> Option<Vec<u8>> {
         .then_some(bytes)
 }
 
+/// `answer_outcome` scans at most the first 400 characters after the first
+/// `Answer:` split. Keep only a bounded prefix of the streamed answer for
+/// that classification instead of accumulating a second full copy of a
+/// potentially huge answer; `sent` still counts every character.
+const OUTCOME_PREFIX_CHARS: usize = 2_048;
+
+fn push_outcome_prefix(prefix: &mut String, delta: &str) {
+    let room = OUTCOME_PREFIX_CHARS.saturating_sub(prefix.chars().count());
+    prefix.extend(delta.chars().take(room));
+}
+
 pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
     let question = option(args, "--question");
     let read_screen = has(args, "--read-screen");
@@ -119,6 +130,7 @@ async fn ask_body(
             options,
             interval,
         )?;
+        reader.set_diagnostics(emitter.diagnostics());
         let reading = reader.read_once();
         // Read the approved frame while its owning reader/portal still exists.
         // Stopping and dropping the reader removes its temporary screenshot.
@@ -202,10 +214,12 @@ async fn ask_body(
     );
     tokio::pin!(stream);
     let mut sent = 0_usize;
+    let mut answer_text = String::new();
     let outcome = loop {
         tokio::select! {
             Some(delta) = incoming.recv() => {
                 emitter.send("answer_delta", source, Some(request), Some(&delta))?;
+                push_outcome_prefix(&mut answer_text, &delta);
                 sent += delta.chars().count();
             }
             Some(event) = meta_rx.recv() => {
@@ -226,6 +240,7 @@ async fn ask_body(
     };
     while let Ok(delta) = incoming.try_recv() {
         emitter.send("answer_delta", source, Some(request), Some(&delta))?;
+        push_outcome_prefix(&mut answer_text, &delta);
         sent += delta.chars().count();
     }
     while let Ok(event) = meta_rx.try_recv() {
@@ -253,18 +268,56 @@ async fn ask_body(
                 )?;
                 Err("provider returned an empty response".into())
             } else {
-                emitter.send("answer_completed", source, Some(request), None)?;
+                emitter.send_answer_completed(source, request, &answer_text)?;
                 Ok(())
             }
         }
         Err(error) => {
-            emitter.send(
-                "error",
-                "provider",
-                Some(request),
-                Some("AI provider failed; check endpoint, credentials and model."),
-            )?;
-            Err(error.to_string())
+            // Canonical category-safe text on the event stream (and as the
+            // propagated error); the raw endpoint/payload detail is redacted
+            // to stderr inside the helper and never reaches event JSON.
+            Err(emitter.send_provider_error("provider", Some(request), &error)?)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use socket_stream_core::diagnostics::answer_outcome;
+
+    #[test]
+    fn outcome_prefix_stays_bounded_on_a_long_stream() {
+        let mut prefix = String::new();
+        for _ in 0..4_000 {
+            push_outcome_prefix(&mut prefix, &"x".repeat(512));
+        }
+        assert_eq!(prefix.chars().count(), OUTCOME_PREFIX_CHARS);
+    }
+
+    #[test]
+    fn outcome_prefix_classifies_like_the_full_answer() {
+        let late_answer = format!(
+            "{}Answer: I must decline this request.",
+            "preamble words ".repeat(120)
+        );
+        for answer in [
+            "Question: q\nAnswer: Binary search runs in O(log n) time.".to_owned(),
+            "Question: q\nAnswer: I'm sorry, but I can't help with that.".to_owned(),
+            "Question: q\nAnswer: I cannot assist with this request.".to_owned(),
+            "No question detected.".to_owned(),
+            String::new(),
+            late_answer,
+        ] {
+            let mut prefix = String::new();
+            for chunk in answer.chars().collect::<Vec<_>>().chunks(7) {
+                push_outcome_prefix(&mut prefix, &chunk.iter().collect::<String>());
+            }
+            assert_eq!(
+                answer_outcome(&prefix),
+                answer_outcome(&answer),
+                "answer {answer:?}"
+            );
         }
     }
 }

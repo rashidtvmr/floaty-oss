@@ -12,9 +12,10 @@ use crate::config::ShortcutsConfig;
 
 /// Stable action names, in the order used by the docs, the config file, the
 /// CLI and the desktop shells.
-pub const ACTIONS: [&str; 19] = [
+pub const ACTIONS: [&str; 22] = [
     "start",
     "stop",
+    "capture_screen",
     "pause_resume",
     "toggle_overlay",
     "show_overlay",
@@ -32,19 +33,27 @@ pub const ACTIONS: [&str; 19] = [
     "follow_latest",
     "scroll_answer_up",
     "scroll_answer_down",
+    "scroll_answer_top",
+    "scroll_answer_bottom",
 ];
 
 /// Default accelerator for each action, in [`ACTIONS`] order.
 ///
 /// Also written to a fresh config file by `socket_stream hotkeys init`.
-pub const DEFAULT_BINDINGS: [(&str, &str); 19] = [
+///
+/// The answer-scroll defaults avoid `Ctrl+Alt+Up`/`Ctrl+Alt+Down`, which GNOME
+/// grabs for workspace switching before any application sees them (and which
+/// `Ctrl+Alt+Left`/`Ctrl+Alt+Right` are also claimed for). `Ctrl+Alt+C` is the
+/// Capture action; `copy_answer` moved to `Ctrl+Alt+Shift+C`.
+pub const DEFAULT_BINDINGS: [(&str, &str); 22] = [
     ("start", "ctrl+alt+s"),
     ("stop", "ctrl+alt+x"),
+    ("capture_screen", "ctrl+alt+c"),
     ("pause_resume", "ctrl+alt+p"),
     ("toggle_overlay", "ctrl+alt+o"),
     ("show_overlay", "ctrl+alt+shift+o"),
     ("hide_overlay", "ctrl+alt+h"),
-    ("copy_answer", "ctrl+alt+c"),
+    ("copy_answer", "ctrl+alt+shift+c"),
     ("compact_toggle", "ctrl+alt+m"),
     ("toggle_stealth", "ctrl+alt+k"),
     ("open_settings", "ctrl+alt+comma"),
@@ -55,8 +64,10 @@ pub const DEFAULT_BINDINGS: [(&str, &str); 19] = [
     ("previous_question", "ctrl+alt+left"),
     ("next_question", "ctrl+alt+right"),
     ("follow_latest", "ctrl+alt+l"),
-    ("scroll_answer_up", "ctrl+alt+up"),
-    ("scroll_answer_down", "ctrl+alt+down"),
+    ("scroll_answer_up", "ctrl+alt+pageup"),
+    ("scroll_answer_down", "ctrl+alt+pagedown"),
+    ("scroll_answer_top", "ctrl+alt+home"),
+    ("scroll_answer_bottom", "ctrl+alt+end"),
 ];
 
 /// Everything that can go wrong while parsing or validating shortcuts.
@@ -132,7 +143,10 @@ impl Accelerator {
                     if !accel.key.is_empty() {
                         return Err(ShortcutError::MultipleKeys(key.to_owned()));
                     }
-                    accel.key = key.to_owned();
+                    // Aliases collapse to one canonical spelling so
+                    // `ctrl+alt+page_up` and `ctrl+alt+pageup` collide instead
+                    // of registering twice.
+                    accel.key = canonical_key(key).to_owned();
                 }
             }
         }
@@ -171,6 +185,15 @@ fn set_modifier(flag: &mut bool, name: &str) -> Result<(), ShortcutError> {
     Ok(())
 }
 
+/// Collapse accepted spellings of one physical key onto a single name.
+fn canonical_key(key: &str) -> &str {
+    match key {
+        "page_up" => "pageup",
+        "page_down" => "pagedown",
+        other => other,
+    }
+}
+
 /// Whether a lowercased token is one of the accepted key names.
 fn is_valid_key(key: &str) -> bool {
     if key.chars().count() == 1 {
@@ -180,7 +203,7 @@ fn is_valid_key(key: &str) -> bool {
     match key {
         "space" | "comma" | "period" | "slash" | "semicolon" | "apostrophe" | "minus"
         | "equals" | "tab" | "enter" | "escape" | "backspace" | "left" | "right" | "up"
-        | "down" => true,
+        | "down" | "pageup" | "pagedown" | "page_up" | "page_down" | "home" | "end" => true,
         _ => match key.strip_prefix('f') {
             Some(digits) if !digits.is_empty() => digits
                 .parse::<u32>()
@@ -215,6 +238,12 @@ fn has_key_shape(token: &str) -> bool {
             | "right"
             | "up"
             | "down"
+            | "pageup"
+            | "pagedown"
+            | "page_up"
+            | "page_down"
+            | "home"
+            | "end"
     ) {
         return true;
     }
@@ -234,6 +263,13 @@ fn looks_like_modifier_word(token: &str) -> bool {
 fn display_key(key: &str) -> String {
     if key.chars().count() == 1 {
         return key.to_ascii_uppercase();
+    }
+    match key {
+        "pageup" => return "PageUp".to_owned(),
+        "pagedown" => return "PageDown".to_owned(),
+        "home" => return "Home".to_owned(),
+        "end" => return "End".to_owned(),
+        _ => {}
     }
     if let Some(digits) = key.strip_prefix('f')
         && !digits.is_empty()
@@ -266,6 +302,18 @@ pub struct ShortcutMap {
 }
 
 impl ShortcutMap {
+    /// Old shipped defaults that a later release replaced.
+    ///
+    /// GNOME grabs `Ctrl+Alt+Up`/`Ctrl+Alt+Down` for workspace switching and
+    /// `Ctrl+Alt+C` is now Capture. A saved value identical to the previous
+    /// default is upgraded on load; any other custom value is preserved. The
+    /// file itself is not rewritten, so saving shortcuts persists the upgrade.
+    const LEGACY_DEFAULTS: [(&'static str, &'static str); 3] = [
+        ("scroll_answer_up", "ctrl+alt+up"),
+        ("scroll_answer_down", "ctrl+alt+down"),
+        ("copy_answer", "ctrl+alt+c"),
+    ];
+
     /// Start from [`ShortcutMap::defaults`], then override with every entry in
     /// `config.bindings`.
     ///
@@ -275,7 +323,18 @@ impl ShortcutMap {
     pub fn from_config(config: &ShortcutsConfig) -> Result<Self, ShortcutError> {
         let mut map = Self::defaults();
         for (action, value) in &config.bindings {
-            let accelerator = Accelerator::parse(value)?;
+            let mut accelerator = Accelerator::parse(value)?;
+            if let Some((_, legacy)) = Self::LEGACY_DEFAULTS
+                .iter()
+                .find(|(legacy_action, _)| legacy_action == action)
+            {
+                let legacy = Accelerator::parse(legacy)?;
+                if accelerator == legacy
+                    && let Some(current) = map.accelerator_for(action)
+                {
+                    accelerator = current.clone();
+                }
+            }
             match map
                 .bindings
                 .iter_mut()
@@ -386,8 +445,10 @@ pub fn platform_notes(platform: ShortcutPlatform) -> Vec<String> {
                 .to_owned(),
         ),
         ShortcutPlatform::Wayland => notes.push(
-            "Out-of-focus global shortcuts need the org.freedesktop.portal.GlobalShortcuts \
-             portal; SocketStream installs nothing by itself."
+            "In-app shortcuts work while a SocketStream window has keyboard focus. \
+             Out-of-focus keys need a compositor binding or the host's \
+             org.freedesktop.portal.GlobalShortcuts session with your consent; SocketStream \
+             installs no global grab by itself."
                 .to_owned(),
         ),
         ShortcutPlatform::MacOs => notes.push(
@@ -414,9 +475,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_have_nineteen_bindings() {
+    fn defaults_have_twenty_two_bindings() {
         let map = ShortcutMap::defaults();
-        assert_eq!(map.bindings.len(), 19);
+        assert_eq!(map.bindings.len(), 22);
         assert_eq!(map.bindings.len(), ACTIONS.len());
         map.validate().expect("defaults must validate");
         for action in ACTIONS {
@@ -480,6 +541,10 @@ mod tests {
             "right",
             "up",
             "down",
+            "pageup",
+            "pagedown",
+            "home",
+            "end",
         ] {
             let accel = Accelerator::parse(&format!("ctrl+{key}"))
                 .unwrap_or_else(|e| panic!("{key} should parse: {e}"));
@@ -501,6 +566,26 @@ mod tests {
         assert_eq!(
             Accelerator::parse("meta+shift+1").unwrap().display(),
             "Shift+Meta+1"
+        );
+        assert_eq!(
+            Accelerator::parse("ctrl+alt+pageup").unwrap().display(),
+            "Ctrl+Alt+PageUp"
+        );
+        assert_eq!(
+            Accelerator::parse("ctrl+alt+pagedown").unwrap().display(),
+            "Ctrl+Alt+PageDown"
+        );
+        assert_eq!(
+            Accelerator::parse("ctrl+alt+page_up").unwrap().display(),
+            "Ctrl+Alt+PageUp"
+        );
+        assert_eq!(
+            Accelerator::parse("ctrl+alt+home").unwrap().display(),
+            "Ctrl+Alt+Home"
+        );
+        assert_eq!(
+            Accelerator::parse("ctrl+alt+end").unwrap().display(),
+            "Ctrl+Alt+End"
         );
     }
 
@@ -569,7 +654,7 @@ mod tests {
             .insert("quit".to_owned(), "meta+q".to_owned());
 
         let map = ShortcutMap::from_config(&config).expect("valid overrides");
-        assert_eq!(map.bindings.len(), 19);
+        assert_eq!(map.bindings.len(), 22);
         assert_eq!(
             map.accelerator_for("start").unwrap().display(),
             "Ctrl+Shift+1"
@@ -577,6 +662,75 @@ mod tests {
         assert_eq!(map.accelerator_for("quit").unwrap().display(), "Meta+Q");
         // Untouched actions keep their defaults.
         assert_eq!(map.accelerator_for("stop").unwrap().display(), "Ctrl+Alt+X");
+    }
+
+    #[test]
+    fn shipped_defaults_avoid_gnome_workspace_chords() {
+        let map = ShortcutMap::defaults();
+        assert_eq!(
+            map.accelerator_for("capture_screen").unwrap().display(),
+            "Ctrl+Alt+C"
+        );
+        assert_eq!(
+            map.accelerator_for("copy_answer").unwrap().display(),
+            "Ctrl+Alt+Shift+C"
+        );
+        for (action, display) in [
+            ("scroll_answer_up", "Ctrl+Alt+PageUp"),
+            ("scroll_answer_down", "Ctrl+Alt+PageDown"),
+            ("scroll_answer_top", "Ctrl+Alt+Home"),
+            ("scroll_answer_bottom", "Ctrl+Alt+End"),
+        ] {
+            assert_eq!(map.accelerator_for(action).unwrap().display(), display);
+        }
+        // GNOME's switch-to-workspace grab owns these, so shipping them as
+        // defaults would be a shortcut that can never reach the app.
+        for action in ["scroll_answer_up", "scroll_answer_down"] {
+            let display = map.accelerator_for(action).unwrap().display();
+            assert_ne!(display, "Ctrl+Alt+Up");
+            assert_ne!(display, "Ctrl+Alt+Down");
+        }
+    }
+
+    #[test]
+    fn from_config_upgrades_legacy_defaults_only() {
+        let mut config = ShortcutsConfig::default();
+        config
+            .bindings
+            .insert("scroll_answer_up".to_owned(), "ctrl+alt+up".to_owned());
+        config
+            .bindings
+            .insert("scroll_answer_down".to_owned(), "ctrl+alt+down".to_owned());
+        config
+            .bindings
+            .insert("copy_answer".to_owned(), "ctrl+alt+c".to_owned());
+        // A deliberate custom binding is not touched by the upgrade.
+        config
+            .bindings
+            .insert("compact_toggle".to_owned(), "ctrl+alt+f7".to_owned());
+
+        let map = ShortcutMap::from_config(&config).expect("legacy config loads");
+        assert_eq!(
+            map.accelerator_for("scroll_answer_up").unwrap().display(),
+            "Ctrl+Alt+PageUp"
+        );
+        assert_eq!(
+            map.accelerator_for("scroll_answer_down").unwrap().display(),
+            "Ctrl+Alt+PageDown"
+        );
+        assert_eq!(
+            map.accelerator_for("copy_answer").unwrap().display(),
+            "Ctrl+Alt+Shift+C"
+        );
+        assert_eq!(
+            map.accelerator_for("capture_screen").unwrap().display(),
+            "Ctrl+Alt+C"
+        );
+        assert_eq!(
+            map.accelerator_for("compact_toggle").unwrap().display(),
+            "Ctrl+Alt+F7"
+        );
+        map.validate().expect("upgraded map has no duplicates");
     }
 
     #[test]

@@ -18,6 +18,9 @@ SHORTCUTS_PATH = ROOT / "apps/socket_stream_desktop/ui/shortcuts.py"
 def load(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
+    # Register before execution so dataclasses (used by global_shortcuts) can
+    # resolve the module through sys.modules.
+    sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -33,6 +36,15 @@ class AcceleratorParseTests(unittest.TestCase):
         for value in SHORTCUTS.DEFAULT_BINDINGS.values():
             accel = Accelerator.parse(value)
             self.assertEqual(Accelerator.parse(accel.display()), accel, value)
+
+    def test_page_and_edge_keys_display(self):
+        self.assertEqual(Accelerator.parse("ctrl+alt+pageup").display(), "Ctrl+Alt+PageUp")
+        self.assertEqual(Accelerator.parse("ctrl+alt+pagedown").display(), "Ctrl+Alt+PageDown")
+        self.assertEqual(Accelerator.parse("ctrl+alt+page_up").display(), "Ctrl+Alt+PageUp")
+        self.assertEqual(Accelerator.parse("ctrl+alt+home").display(), "Ctrl+Alt+Home")
+        self.assertEqual(Accelerator.parse("ctrl+alt+end").display(), "Ctrl+Alt+End")
+        self.assertEqual(Accelerator.parse("ctrl+alt+pageup").as_gtk(),
+                         "<Control><Alt>PageUp")
 
     def test_display_is_canonical(self):
         self.assertEqual(Accelerator.parse("ctrl+alt+shift+o").display(), "Ctrl+Alt+Shift+O")
@@ -53,9 +65,14 @@ class AcceleratorParseTests(unittest.TestCase):
     def test_every_documented_key_parses(self):
         keys = ["a", "z", "0", "9", "f1", "f12", "f24", "space", "comma", "period",
                 "slash", "semicolon", "apostrophe", "minus", "equals", "tab",
-                "enter", "escape", "backspace", "left", "right", "up", "down"]
+                "enter", "escape", "backspace", "left", "right", "up", "down",
+                "pageup", "pagedown", "home", "end"]
         for key in keys:
             self.assertEqual(Accelerator.parse(f"ctrl+{key}").key, key)
+        # ``page_up``/``page_down`` are accepted spellings of Page Up/Page Down
+        # and collapse onto one canonical key so duplicates are caught.
+        self.assertEqual(Accelerator.parse("ctrl+alt+page_up").key, "pageup")
+        self.assertEqual(Accelerator.parse("ctrl+alt+page_down").key, "pagedown")
 
     def test_gtk_syntax(self):
         self.assertEqual(Accelerator.parse("ctrl+alt+shift+o").as_gtk(), "<Control><Alt><Shift>O")
@@ -80,10 +97,10 @@ class AcceleratorParseTests(unittest.TestCase):
 
 class ShortcutMapTests(unittest.TestCase):
     def test_defaults_cover_every_action(self):
-        self.assertEqual(len(SHORTCUTS.DEFAULT_BINDINGS), 19)
-        self.assertEqual(len(SHORTCUTS.ACTIONS), 19)
+        self.assertEqual(len(SHORTCUTS.DEFAULT_BINDINGS), 22)
+        self.assertEqual(len(SHORTCUTS.ACTIONS), 22)
         shortcut_map = ShortcutMap.defaults()
-        self.assertEqual(len(shortcut_map.actions()), 19)
+        self.assertEqual(len(shortcut_map.actions()), 22)
         for action in SHORTCUTS.ACTIONS:
             self.assertIsNotNone(shortcut_map.accelerator_for(action))
         self.assertEqual(shortcut_map.accelerator_for("start").display(), "Ctrl+Alt+S")
@@ -126,7 +143,7 @@ class ShortcutMapTests(unittest.TestCase):
 
     def test_parse_bindings_overrides_defaults(self):
         shortcut_map = SHORTCUTS.parse_bindings({"start": "ctrl+shift+1"})
-        self.assertEqual(len(shortcut_map.actions()), 19)
+        self.assertEqual(len(shortcut_map.actions()), 22)
         self.assertEqual(shortcut_map.accelerator_for("start").display(), "Ctrl+Shift+1")
         self.assertEqual(shortcut_map.accelerator_for("stop").display(), "Ctrl+Alt+X")
 
@@ -144,6 +161,73 @@ class ShortcutMapTests(unittest.TestCase):
             self.assertIn(action, text)
 
 
+class CaptureAndScrollDefaultTests(unittest.TestCase):
+    def test_capture_is_ctrl_alt_c_and_copy_moved(self):
+        shortcut_map = ShortcutMap.defaults()
+        self.assertEqual(shortcut_map.accelerator_for("capture_screen").display(),
+                         "Ctrl+Alt+C")
+        self.assertEqual(shortcut_map.accelerator_for("copy_answer").display(),
+                         "Ctrl+Alt+Shift+C")
+
+    def test_scroll_defaults_avoid_gnome_workspace_chords(self):
+        shortcut_map = ShortcutMap.defaults()
+        self.assertEqual(shortcut_map.accelerator_for("scroll_answer_up").display(),
+                         "Ctrl+Alt+PageUp")
+        self.assertEqual(shortcut_map.accelerator_for("scroll_answer_down").display(),
+                         "Ctrl+Alt+PageDown")
+        self.assertEqual(shortcut_map.accelerator_for("scroll_answer_top").display(),
+                         "Ctrl+Alt+Home")
+        self.assertEqual(shortcut_map.accelerator_for("scroll_answer_bottom").display(),
+                         "Ctrl+Alt+End")
+        for action in ("scroll_answer_up", "scroll_answer_down"):
+            self.assertNotIn(shortcut_map.accelerator_for(action).display(),
+                             ("Ctrl+Alt+Up", "Ctrl+Alt+Down"))
+
+    def test_legacy_defaults_upgrade_but_custom_bindings_survive(self):
+        shortcut_map = SHORTCUTS.parse_bindings({
+            "scroll_answer_up": "ctrl+alt+up",
+            "scroll_answer_down": "ctrl+alt+down",
+            "copy_answer": "ctrl+alt+c",
+            "compact_toggle": "ctrl+alt+f7",
+        })
+        self.assertEqual(shortcut_map.accelerator_for("scroll_answer_up").display(),
+                         "Ctrl+Alt+PageUp")
+        self.assertEqual(shortcut_map.accelerator_for("scroll_answer_down").display(),
+                         "Ctrl+Alt+PageDown")
+        self.assertEqual(shortcut_map.accelerator_for("copy_answer").display(),
+                         "Ctrl+Alt+Shift+C")
+        self.assertEqual(shortcut_map.accelerator_for("capture_screen").display(),
+                         "Ctrl+Alt+C")
+        self.assertEqual(shortcut_map.accelerator_for("compact_toggle").display(),
+                         "Ctrl+Alt+F7")
+
+    def test_portal_ids_match_the_five_local_actions(self):
+        portal = load("global_shortcuts",
+                      ROOT / "apps/socket_stream_desktop/ui/global_shortcuts.py")
+        expected = {
+            "capture_screen": "Ctrl+Alt+C",
+            "scroll_answer_top": "Ctrl+Alt+Home",
+            "scroll_answer_bottom": "Ctrl+Alt+End",
+            "scroll_answer_up": "Ctrl+Alt+PageUp",
+            "scroll_answer_down": "Ctrl+Alt+PageDown",
+        }
+        triggers = {item.action: item.trigger for item in portal.DEFAULT_GLOBAL_SHORTCUTS}
+        self.assertEqual(set(triggers), set(expected))
+        for action, trigger in triggers.items():
+            self.assertIn(action, SHORTCUTS.ACTIONS)
+            gtk_style = (trigger.replace("<Control>", "ctrl+").replace("<Alt>", "alt+")
+                         .replace("Page_Up", "pageup").replace("Page_Down", "pagedown")
+                         .replace("Home", "home").replace("End", "end"))
+            self.assertEqual(Accelerator.parse(gtk_style).display(), expected[action])
+            self.assertEqual(ShortcutMap.defaults().accelerator_for(action).display(),
+                             expected[action])
+
+    def test_page_aliases_collide_in_duplicate_check(self):
+        with self.assertRaises(ShortcutError):
+            SHORTCUTS.parse_bindings({"scroll_answer_up": "ctrl+alt+page_up",
+                                      "follow_latest": "ctrl+alt+pageup"})
+
+
 class ConfigFileTests(unittest.TestCase):
     def test_missing_file_falls_back_to_defaults(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -155,7 +239,7 @@ class ConfigFileTests(unittest.TestCase):
             path = Path(tmp) / "config.json"
             path.write_text("{ this is not json", encoding="utf-8")
             shortcut_map = SHORTCUTS.from_config_file(path)
-        self.assertEqual(len(shortcut_map.actions()), 19)
+        self.assertEqual(len(shortcut_map.actions()), 22)
         self.assertEqual(shortcut_map.accelerator_for("quit").display(), "Ctrl+Alt+Q")
 
     def test_invalid_binding_falls_back_to_defaults(self):
@@ -451,7 +535,7 @@ class StrictConfigWriteTests(unittest.TestCase):
             SHORTCUTS.save_config_file({"start": "ctrl+alt+s"}, path=path)
             data = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(data["desktop"], 5)
-            self.assertEqual(len(data["shortcuts"]["bindings"]), 19)
+            self.assertEqual(len(data["shortcuts"]["bindings"]), 22)
 
     def test_malformed_config_makes_appearance_loader_raise_not_default(self):
         for raw in self.MALFORMED_ROOT + self.MALFORMED_DESKTOP:
@@ -637,7 +721,7 @@ class StrictConfigWriteTests(unittest.TestCase):
             SHORTCUTS.save_config_file({"start": "ctrl+shift+1"}, path=path)
             data = json.loads(path.read_text(encoding="utf-8"))
             bindings = data["shortcuts"]["bindings"]
-            self.assertEqual(len(bindings), 19)
+            self.assertEqual(len(bindings), 22)
             self.assertEqual(bindings["start"], "ctrl+shift+1")
             # Unspecified actions reset to defaults, and enabled defaults to true.
             self.assertEqual(bindings["quit"], "ctrl+alt+q")
@@ -742,7 +826,7 @@ class CooperativeLockingTests(unittest.TestCase):
             self.assertIs(data["from_holder"], True)
             self.assertEqual(data["a11y"]["mode"], "text")
             self.assertEqual(data["shortcuts"]["bindings"]["start"], "ctrl+shift+1")
-            self.assertEqual(len(data["shortcuts"]["bindings"]), 19)
+            self.assertEqual(len(data["shortcuts"]["bindings"]), 22)
 
     def test_appearance_writer_waits_and_preserves_shortcuts(self):
         with tempfile.TemporaryDirectory() as tmp:

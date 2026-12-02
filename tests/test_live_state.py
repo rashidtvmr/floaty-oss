@@ -41,6 +41,19 @@ class LiveStateTests(unittest.TestCase):
         self.state.apply(ev("screen_read", 3, status="ok", text="What is binary search?"))
         self.assertNotIn("Screen unavailable", self.state.flow_text())
 
+    def test_compact_status_omits_duplicate_content_and_explains_ambiguous_source(self):
+        self.state.apply(ev("question_detected", 2, "q1", text="What is a tree?"))
+        self.state.apply(ev("ai_input", 3, "q1", text="Generated practice prompt"))
+        self.state.apply(ev("screen_read", 4, status="unavailable",
+                            text="AT-SPI read failed: Multiple accessible windows report focus/active state."))
+        compact = self.state.flow_text(include_content=False)
+        self.assertIn("select the intended source explicitly", compact)
+        self.assertNotIn("Generated practice prompt", compact)
+        self.assertIn("Generated practice prompt", self.state.flow_text())
+        self.assertIn("Multiple accessible windows", self.state.snapshot()["screen"])
+        self.state.apply(ev("screen_read", 5, status="ok", text="New practice source"))
+        self.assertNotIn("Screen unavailable", self.state.flow_text(include_content=False))
+
     def test_live_flow_tracks_heard_gating_actual_input_and_waiting(self):
         self.state.apply(ev("transcript_updated", 2, text="Explain\nbinary search"))
         self.state.apply(ev("speech_status", 3, text="Not sent · My answers mode"))
@@ -211,6 +224,22 @@ class LiveStateTests(unittest.TestCase):
         self.state.apply(ev("session_stopped", 3))
         self.assertTrue(self.state.apply(ev("session_started", 4, sid="second")))
         self.assertEqual(self.state.snapshot()["session_id"], "second")
+
+    def test_canonical_provider_error_text_categorizes_from_any_source(self):
+        # The engine's canonical error text (no URL, no `provider error:`
+        # prefix) must still be recognized as a provider problem when the
+        # event source is `system` or a speech label.
+        self.state.apply(ev(
+            "error", 2, source="system",
+            message="Provider unreachable. Check the endpoint and that the "
+                    "provider service is running.",
+        ))
+        self.assertEqual(self.state.snapshot()["error_kind"], "provider request")
+        self.state.apply(ev(
+            "error", 3, source="manual",
+            message="Provider unavailable (HTTP 503). Retry shortly.",
+        ))
+        self.assertEqual(self.state.snapshot()["error_kind"], "provider unavailable")
 
     def test_provider_preflight_error_before_capture(self):
         state = mod.LiveState()

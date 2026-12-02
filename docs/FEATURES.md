@@ -39,5 +39,5 @@
 | Region OCR for graphics | Implemented, E2E pending | OCRs only image/graphic nodes found in the accessibility tree; opt-in; bounded cache. |
 | Optional Agent Browser reader | Researched; adapter pending | Native accessibility remains default; existing-CDP authorization, protected-value handling, lifecycle and read-only scope require integration verification |
 | Config file | Implemented; shared persistence tested | Accessibility/OCR, shortcuts and GTK appearance; Python/Rust share a POSIX lock, no-follow regular-file reads and atomic 0600 writes that preserve unrelated fields |
-| Configurable shortcuts | Seventeen Linux in-app actions; twelve on macOS | GTK editor supports recording, validation and immediate Save; control-window focus required on Linux; out-of-focus registration is user-managed. See [SHORTCUTS.md](SHORTCUTS.md) |
+| Configurable shortcuts | Twenty-two Linux in-app actions; twelve on macOS | GTK editor supports recording, validation and immediate Save; control-window focus required on Linux; out-of-focus registration is user-managed. See [SHORTCUTS.md](SHORTCUTS.md) |
 | Codex device authorization | Implemented, real-account test pending | Native official device flow, no Codex CLI required; credentials stored 0600; tokens never logged. |

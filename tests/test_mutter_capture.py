@@ -90,6 +90,10 @@ def build_runtime(base, *, version=VERSION, shell_version=None, tamper=None,
                   non_executable=()):
     """Create a small but contract-faithful schema-2 runtime directory."""
     root = Path(base) / name
+    # Explicit modes: ambient umask must never leave a walked directory
+    # group-writable, or the product's ownership/permission check refuses it.
+    Path(base).mkdir(parents=True, exist_ok=True, mode=0o755)
+    root.mkdir(parents=True, exist_ok=True, mode=0o755)
     for directory in ("lib", "typelib"):
         (root / directory).mkdir(parents=True, exist_ok=True)
         (root / directory).chmod(0o755)
@@ -174,6 +178,10 @@ def build_proc(base, *, pid=PID, uid=UID, unit=UNIT, environ=None, mapped=(),
     directory = proc / str(pid)
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "comm").write_text(comm + "\n", encoding="utf-8")
+    # Field 22 (index 19 after the closing command name) binds observations to
+    # one process generation; keep fixture identity as a real /proc record.
+    (directory / "stat").write_text(
+        f"{pid} ({comm}) S " + " ".join(["0"] * 18) + " 12345\n", encoding="ascii")
     (directory / "status").write_text(
         f"Name:\t{comm}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n", encoding="utf-8")
     (directory / "cgroup").write_text(
@@ -383,7 +391,7 @@ class Base(unittest.TestCase):
         self.addCleanup(self._temp.cleanup)
         self.base = Path(self._temp.name).resolve()
         self.config_home = self.base / "config"
-        self.config_home.mkdir()
+        self.config_home.mkdir(mode=0o755)
         self.runtime = build_runtime(self.base)
         self.manifest = self.runtime / "runtime.json"
         self.root = os.path.realpath(self.runtime)
@@ -957,11 +965,22 @@ class LiveEvidence(Base):
     def test_a_replaced_file_behind_the_mapping_is_stale(self):
         runtime = self.load()
         target = self.libs[1]
+        # Capture map while original runtime object is still present; the
+        # mapped object survives pathname replacement in a real process.
+        proc = self.proc()
+        maps = proc / str(PID) / "maps"
+        original_maps = maps.read_text(encoding="utf-8")
         # Replacing the file gives the mapping a different inode than the
         # build that was validated, which is exactly the stale case.
         target.unlink()
+        # Some filesystems immediately reuse the just-freed inode.  Occupy it
+        # briefly so this fixture models a real mapped old object rather than
+        # accidentally making pathname replacement look identity-preserving.
+        inode_blocker = target.with_name(target.name + ".inode-blocker")
+        inode_blocker.write_bytes(b"hold the former inode")
         target.write_bytes(b"a different build than the manifest records")
-        proc = self.proc()
+        inode_blocker.unlink()
+        maps.write_text(original_maps, encoding="utf-8")
         shell = mc.detect_shell(
             runner=self.systemd(), which=which_all("gdbus", "systemctl"),
             proc_root=proc, uid=UID, environ=self.environ())
@@ -1528,7 +1547,10 @@ class GuardedStartupTransactions(Base):
             record.update(invocation_id="a" * 32, boot_id="b" * 32, pid=PID, starttime=100)
         record.update(changes)
         path = Path(self.guard_state())
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Pin the walked chain: ambient umask must not make the state
+        # ancestors group-writable, or the guard refuses the directory.
+        path.parent.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        path.parent.mkdir(mode=0o700, exist_ok=True)
         path.write_text(json.dumps(record))
         path.chmod(0o600)
         return path

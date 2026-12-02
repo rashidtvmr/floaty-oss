@@ -5,7 +5,7 @@ After=graphical-session.target
 [Service]
 Type=simple
 Environment=GDK_BACKEND=x11
-ExecStart=/usr/bin/python3 /home/rashid/SocketStream-Screen-Test/security-lab/demo_answer_panel.py
+ExecStart=/usr/bin/python3 /home/rashid/projects/floaty-oss/security-lab/demo_answer_panel.py
 Restart=no
 NoNewPrivileges=true
 

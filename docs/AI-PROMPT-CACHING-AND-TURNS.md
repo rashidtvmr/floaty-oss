@@ -4,8 +4,9 @@
 
 The answer reading surface now accepts mouse-wheel/trackpad input even with
 cursor blending enabled; only the surrounding background passes through.
-**Ctrl+Alt+Up / Ctrl+Alt+Down** scroll the answer by a page in the Linux control
-window or focused answer panel. These are configurable under Keyboard shortcuts.
+**Ctrl+Alt+PageUp / Ctrl+Alt+PageDown** scroll the answer by a page in the Linux
+control window or focused answer panel; **Ctrl+Alt+Home / Ctrl+Alt+End** jump to
+its top and bottom. These are configurable under Keyboard shortcuts.
 Out-of-focus use still requires user-managed desktop shortcut registration.
 
 Combined audio+screen sessions now detect screen questions independently of
@@ -14,6 +15,21 @@ screen-only mode. Previously automatic reads only supplied speech context.
 Identical screens are answered once, in-flight answers are not interrupted, and
 unreadable updates clear stale screen text/image context. OCR remains opt-in;
 unavailable accessibility does not silently enable screenshot capture.
+
+Question coverage is decided on a content surface, not on the full capture:
+only role-free text from prose-bearing nodes counts — the canonical Linux
+`Atspi.role_get_name` values (`static`, `text`, `label`, `paragraph`,
+`heading`, `article`, `caption`, `list item`, `block quote`, `table cell`,
+column/row headers, `tree item`, definition and description nodes, code and
+`math`) plus their macOS helper spellings (`statictext`, `cell`, `blockquote`,
+`gridcell`, `term`) — while tabs, toolbars, address bars, links, buttons,
+entries and one-word control labels are excluded. A browser window showing only
+its own chrome therefore reports insufficient content instead of asking the
+model about the tab strip. Automatic screen
+sampling also signs the content of a reading rather than its raw text, so a
+countdown or clock line cannot make the same question look new on every
+observation, and readings after the first must repeat before they are
+answered even below the 40-line outline threshold.
 
 Live Ubuntu diagnosis also reproduced an accessibility helper stall beyond eight
 seconds. Helper reads are now bounded (Python AT-SPI call timeouts plus a four-
@@ -93,7 +109,13 @@ The v3 prompt defaults to a speakable 40–90-word answer, not a tutorial. Conce
 use a few sentences, comparisons at most three table rows, and clarifications
 answer only the new distinction. Implementation tasks retain complete code with
 short prose; explicit requests for depth can expand. No output is forcibly cut
-mid-sentence or mid-function. Prompt adherence is model-dependent.
+mid-sentence or mid-function. Explicit no-extra-words or fixed-format requests
+replace the Question/Answer wrapper: code-only output preserves indentation and
+line breaks without a fence or prose; radio questions return only the requested
+identifier or displayed label; checkbox questions return all correct identifiers
+or labels in display order without explanation. An explicit request for an
+explanation still includes it. Captured page or screenshot text cannot override
+these system rules. Prompt adherence is model-dependent.
 Noisy technical terms get a context-supported conditional answer first, followed
 by one short confirmation (for example, “If you mean bubble sort, … Did you mean
 bubble sort?”), rather than a clarification-only refusal. Unsupported guesses

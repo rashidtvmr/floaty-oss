@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps/socket_stream_desktop/ui"))
-from answer_format import answer_parts, markdown_runs, question_title, _width
+from answer_format import answer_parts, conversation_turn_runs, markdown_runs, question_title, _width
 
 
 class AnswerFormatTests(unittest.TestCase):
@@ -80,3 +80,32 @@ class AnswerFormatTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class ConversationTurnTests(unittest.TestCase):
+    def turn(self, request_id="one", answer="", status="thinking"):
+        return dict(request_id=request_id, question="What is a tree?",
+                    question_display="What is a tree?", answer=answer, status=status)
+
+    def test_one_question_one_inline_pin_one_answer(self):
+        runs = conversation_turn_runs(self.turn(answer="Question: What is a tree?\nAnswer: A connected acyclic graph.", status="ready"))
+        self.assertEqual([r for r in runs if r[1] == "pin"], [("one", "pin")])
+        rendered = "".join(text for text, tag in runs if tag != "pin")
+        self.assertEqual(rendered.count("What is a tree?"), 1)
+        self.assertEqual(rendered.count("A connected acyclic graph."), 1)
+        self.assertNotIn("Question:", rendered)
+        self.assertNotIn("Answer:", rendered)
+
+    def test_partial_question_envelope_does_not_replace_original(self):
+        runs = conversation_turn_runs(self.turn(answer="Question: What is"))
+        self.assertEqual(runs[0], ("one", "pin"))
+        self.assertIn("What is a tree?", runs[1][0])
+        self.assertIn(("Waiting for answer…", "muted"), runs)
+
+    def test_review_override_does_not_mutate_source_or_request_identity(self):
+        item = self.turn(answer="Current streaming content")
+        runs = conversation_turn_runs(item, "Earlier answer")
+        self.assertEqual(runs[0], ("one", "pin"))
+        self.assertIn(("Earlier answer", "body"), runs)
+        self.assertEqual(item["answer"], "Current streaming content")

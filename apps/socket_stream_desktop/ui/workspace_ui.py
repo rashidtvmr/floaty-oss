@@ -293,7 +293,7 @@ def build_workspace(app):
     shortcuts.pack_start(app.shortcut_message, False, False, 0)
     save_shortcuts, _ = buttons(shortcuts, [("Save shortcuts", app.save_shortcuts), ("Reset to defaults", app.reset_shortcuts)])
     style(save_shortcuts, "ss-primary")
-    shortcuts.pack_start(label("Use Ctrl, Alt, Shift or Meta with a letter, number, arrow or function key. Duplicates are checked before saving. Reset takes effect when saved."), False, False, 0)
+    shortcuts.pack_start(label("Use Ctrl, Alt, Shift or Meta with a letter, number, arrow, Page Up, Page Down, Home, End or function key. Duplicates are checked before saving. Reset takes effect when saved."), False, False, 0)
 
     tools = page("tools", "Tools & diagnostics", "Import a practice question, check a provider, or inspect a session.")
     imports = card(tools, "Practice material")

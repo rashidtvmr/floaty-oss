@@ -103,11 +103,18 @@ fn helper_output(
 }
 
 fn run_helper(command: Command) -> Result<std::process::Output, AccessibilityError> {
+    // Degraded Chromium AT-SPI trees need ~10.6s for useful content; keep a
+    // bounded cancellation window that also covers helper serialization.
+    const LINUX_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(18);
     #[cfg(unix)]
     {
         helper_output(
             command,
-            std::time::Duration::from_secs(if cfg!(target_os = "macos") { 15 } else { 6 }),
+            if cfg!(target_os = "macos") {
+                std::time::Duration::from_secs(15)
+            } else {
+                LINUX_TIMEOUT
+            },
         )
     }
     #[cfg(not(unix))]
@@ -149,7 +156,9 @@ fn accessibility_command(helper_root: &Path) -> Result<Command, AccessibilityErr
         } else {
             let helper = helper_root.join("scripts/macos-accessibility.swift");
             let mut command = Command::new("swift");
-            command.arg(helper);
+            command
+                .args(["-D", "SOCKET_STREAM_ACCESSIBILITY_STANDALONE"])
+                .arg(helper);
             Ok(command)
         }
     } else if cfg!(target_os = "linux") {
@@ -343,6 +352,10 @@ mod tests {
         fn exit_four_is_own_window() {
             let dir = tempfile::tempdir().unwrap();
             fake_script(dir.path(), "exit 4", "import sys\nsys.exit(4)");
+            assert!(matches!(
+                read_foreground_text(dir.path()),
+                Err(AccessibilityError::OwnWindow)
+            ));
             assert!(matches!(
                 read_foreground_tree(dir.path(), 50, 4, 1000),
                 Err(AccessibilityError::OwnWindow)

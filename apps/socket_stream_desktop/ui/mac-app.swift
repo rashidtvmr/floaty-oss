@@ -4,6 +4,31 @@ import UniformTypeIdentifiers
 import ApplicationServices
 import CoreGraphics
 
+func resetPermissionEntries(bundleID: String, tool: URL, report: (String) -> Void) -> Bool {
+    var allSucceeded = true
+    for service in ["Accessibility", "ScreenCapture"] {
+        let process = Process()
+        process.executableURL = tool
+        process.arguments = ["reset", service, bundleID]
+        process.standardOutput = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            report("\nCould not launch tccutil for \(service): \(error.localizedDescription)\n")
+            allSucceeded = false
+            continue
+        }
+        process.waitUntilExit()
+        guard process.terminationReason == .exit && process.terminationStatus == 0 else {
+            report("\nCould not reset \(service) for \(bundleID) (tccutil status \(process.terminationStatus)).\n")
+            allSucceeded = false
+            continue
+        }
+        report("\nReset \(service) for \(bundleID).\n")
+    }
+    return allSucceeded
+}
+
 /// Stable action names, in the order used by the docs, the config file and the
 /// Rust core (see docs/A11Y-TREE-SHORTCUTS.md section 3).
 let shortcutActions = [
@@ -19,7 +44,7 @@ let defaultShortcutBindings: [String: String] = [
     "toggle_overlay": "ctrl+alt+o",
     "show_overlay": "ctrl+alt+shift+o",
     "hide_overlay": "ctrl+alt+h",
-    "copy_answer": "ctrl+alt+c",
+    "copy_answer": "ctrl+alt+shift+c",
     "compact_toggle": "ctrl+alt+m",
     "toggle_stealth": "ctrl+alt+k",
     "open_settings": "ctrl+alt+comma",
@@ -1293,17 +1318,11 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// edits the TCC database directly.
     @objc func repairPermissions() {
         let bundleID = Bundle.main.bundleIdentifier ?? "dev.socket_stream.app"
-        for service in ["Accessibility", "ScreenCapture"] {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
-            process.arguments = ["reset", service, bundleID]
-            process.standardOutput = Pipe()
-            process.standardError = Pipe()
-            try? process.run()
-            process.waitUntilExit()
+        if resetPermissionEntries(bundleID: bundleID, tool: URL(fileURLWithPath: "/usr/bin/tccutil"), report: append) {
+            requestPermissions()
+        } else {
+            refreshPermissions()
         }
-        append("\nStale permission entries cleared for \(bundleID). Grant both toggles again in System Settings.\n")
-        requestPermissions()
     }
 
     func openPrivacyPane(_ anchor: String) {
@@ -1570,6 +1589,7 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func childEnvironment() -> [String: String] {
         var environment = ProcessInfo.processInfo.environment
+        environment["SOCKET_STREAM_GUI_PID"] = String(ProcessInfo.processInfo.processIdentifier)
         environment["SOCKET_STREAM_BASE_URL"] = providerEndpoint
         environment["SOCKET_STREAM_MODEL"] = providerModel
         environment["SOCKET_STREAM_API_KEY"] = providerApiKey

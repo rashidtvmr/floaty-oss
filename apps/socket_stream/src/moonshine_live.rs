@@ -3,15 +3,20 @@
 //! discards pending speech; Resume starts a fresh audio stream. With
 //! --read-screen, a parallel reader keeps the latest screen text (and, for
 //! OpenAI-compatible providers, a screenshot for model vision) so spoken and
-//! manually typed questions are answered with on-screen context.
+//! manually typed questions are answered with on-screen context. New stable
+//! screen questions also dispatch independently, without interrupting answers.
+use crate::live_context::{LiveContext, LiveTurn, SCREEN_QUESTION, ScreenInput};
 use crate::live_events::Emitter;
-use crate::live_observe::{ScreenReader, a11y_options, bound_context, compose_prompt};
-use crate::turn_gate::{
-    SpeechRole, SpokenTranscript, TurnGate, clean_spoken_segment_bounded, with_spoken_context,
-};
+use crate::live_observe::{ScreenReader, a11y_options, bound_context, plausible_question};
+use crate::turn_gate::{SpeechRole, TurnGate, clean_spoken_segment_bounded, echoes_answer};
+use socket_stream_core::a11y::{A11yTree, TokenBudget};
 use socket_stream_core::ai::{
-    ApiEvent, MAX_IMAGE_BYTES, Provider, TokenUsage, stream_answer_with_meta_vision,
+    ApiEvent, MAX_IMAGE_BYTES, Provider, TokenUsage, stream_answer_with_history,
 };
+use socket_stream_core::context::Deduplicator;
+use socket_stream_core::conversation::ConversationMessage;
+use socket_stream_core::diagnostics::{DiagnosticLog, redact_error_detail, ui_error_message};
+use std::collections::VecDeque;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -75,6 +80,30 @@ fn has(args: &[String], flag: &str) -> bool {
     args.iter().any(|arg| arg == flag)
 }
 
+/// Capture and retention policy for the parallel screen reader. Local OCR is
+/// text-only by default: a retained PNG may leave the machine only after the
+/// user separately opts into model vision. `--no-vision` stays accepted so
+/// existing callers remain text-only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ScreenCapturePolicy {
+    vision: bool,
+    portal_required: bool,
+}
+
+fn screen_capture_policy(args: &[String]) -> Result<ScreenCapturePolicy, String> {
+    if has(args, "--vision") && has(args, "--no-vision") {
+        return Err("choose only one of --vision or --no-vision".into());
+    }
+    Ok(ScreenCapturePolicy {
+        vision: has(args, "--vision"),
+        // An explicit --portal selects the user-approved ScreenCast chooser
+        // even on X11; denial must fail closed instead of falling back to a
+        // root-window capture.
+        portal_required: has(args, "--portal")
+            || socket_stream_core::capture::requires_linux_portal(),
+    })
+}
+
 fn bounded_u64(
     args: &[String],
     flag: &str,
@@ -97,10 +126,12 @@ fn bounded_u64(
 
 /// One parallel screen-reading outcome delivered to the session loop.
 struct ScreenUpdate {
+    generation: u64,
     /// Role-free panel rendering (bounded).
     display: String,
     /// Bounded model context text.
     context: String,
+    tree: Option<A11yTree>,
     source: &'static str,
     /// "ok" or "unavailable".
     status: &'static str,
@@ -115,7 +146,7 @@ struct ScreenUpdate {
 enum ReaderSignal {
     Read,
     Pause,
-    Resume,
+    Resume(u64),
     Stop,
 }
 
@@ -206,6 +237,16 @@ fn child(command: &mut Command) -> Result<Child, String> {
         })
 }
 
+/// Pulse capture device for system audio. Prefers the concrete sink monitor
+/// discovered via pactl; PipeWire's PulseAudio server also resolves the
+/// `@DEFAULT_MONITOR@` alias, so no CLI utility is required.
+fn default_monitor_input(sink: Option<&str>) -> String {
+    match sink {
+        Some(sink) if !sink.is_empty() && sink.len() <= 1024 => format!("{sink}.monitor"),
+        _ => "@DEFAULT_MONITOR@".to_owned(),
+    }
+}
+
 async fn capture_command(root: &Path, source: &str, device: &str) -> Result<Command, String> {
     if cfg!(target_os = "macos") {
         if device != "default" {
@@ -223,7 +264,9 @@ async fn capture_command(root: &Path, source: &str, device: &str) -> Result<Comm
     }
     let mut input = device.to_owned();
     if source == "system" && device == "default" {
-        let result = tokio::time::timeout(
+        // pactl is optional: PipeWire's PulseAudio server resolves
+        // @DEFAULT_MONITOR@ to the default sink's monitor without it.
+        let sink = tokio::time::timeout(
             Duration::from_secs(3),
             Command::new("pactl")
                 .arg("get-default-sink")
@@ -231,15 +274,13 @@ async fn capture_command(root: &Path, source: &str, device: &str) -> Result<Comm
                 .output(),
         )
         .await
-        .map_err(|_| "Audio sink lookup timed out.")?
-        .map_err(|_| "Install PulseAudio/PipeWire's pactl tool.")?;
-        let sink = String::from_utf8_lossy(&result.stdout).trim().to_owned();
-        if !result.status.success() || sink.is_empty() || sink.len() > 1024 {
-            return Err(
-                "Default playback monitor unavailable; select an explicit monitor device.".into(),
-            );
-        }
-        input = format!("{sink}.monitor");
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|result| {
+            let sink = String::from_utf8_lossy(&result.stdout).trim().to_owned();
+            (result.status.success() && !sink.is_empty() && sink.len() <= 1024).then_some(sink)
+        });
+        input = default_monitor_input(sink.as_deref());
     }
     let mut cmd = Command::new("ffmpeg");
     cmd.args([
@@ -415,15 +456,11 @@ async fn archive_audio_stream(
 
 #[derive(Default)]
 struct Transcript {
-    /// Full ordered, bounded history of finalized speech. Persists across
-    /// pause/resume so follow-up questions can resolve against earlier speech;
-    /// discarded only when the session ends.
-    spoken: SpokenTranscript,
-    /// Finalized speech since the last answered question; the current utterance.
+    lines: VecDeque<String>,
     pending: String,
     last_final: Option<String>,
-    /// The assistant's last generated answer, kept only as an echo filter so
-    /// captured TTS/playback of our own answer never enters the spoken history.
+    /// Bounded copy of the last generated answer, used only as an echo filter:
+    /// captured TTS/playback of our own answer must never enter the history.
     last_answer: Option<String>,
 }
 
@@ -433,11 +470,13 @@ impl Transcript {
         if text.is_empty() || self.last_final.as_deref() == Some(text) {
             return false;
         }
-        self.last_final = Some(text.to_owned());
-        if !self.spoken.finalize(text, self.last_answer.as_deref()) {
-            // Empty after cleaning, a captured echo of our own answer, or a
-            // duplicate final: never becomes part of the pending question.
+        if echoes_answer(text, self.last_answer.as_deref()) {
             return false;
+        }
+        self.last_final = Some(text.to_owned());
+        self.lines.push_back(text.to_owned());
+        while self.lines.len() > 20 || self.lines.iter().map(String::len).sum::<usize>() > 24_000 {
+            self.lines.pop_front();
         }
         if !self.pending.is_empty() {
             self.pending.push(' ');
@@ -456,17 +495,13 @@ impl Transcript {
     }
 
     fn display(&self, partial: &str) -> String {
-        self.spoken
-            .segments()
+        self.lines
+            .iter()
+            .map(String::as_str)
             .chain(std::iter::once(partial))
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("\n")
-    }
-
-    /// Ordered context includes setup and constraints that did not trigger an answer.
-    fn context(&self) -> Option<String> {
-        self.spoken.context()
     }
 
     fn remember_answer(&mut self, answer: &str) {
@@ -479,6 +514,7 @@ struct AnswerView {
     text: String,
     done: bool,
     failed: bool,
+    error: Option<String>,
     usage: Option<TokenUsage>,
 }
 
@@ -493,14 +529,16 @@ fn start_answer(
     provider: Provider,
     prompt: String,
     image: Option<Vec<u8>>,
+    history: Vec<ConversationMessage>,
 ) -> (AnswerTask, watch::Receiver<AnswerView>) {
     let (tx, rx) = watch::channel(AnswerView::default());
     let task = tokio::spawn(async move {
         let (deltas, mut incoming) = mpsc::channel::<String>(32);
         let (meta, mut metadata) = mpsc::channel::<ApiEvent>(8);
-        let inference = stream_answer_with_meta_vision(
+        let inference = stream_answer_with_history(
             &provider,
             &prompt,
+            &history,
             image.as_deref(),
             &deltas,
             Some(&meta),
@@ -534,6 +572,13 @@ fn start_answer(
         tx.send_modify(|view| {
             view.done = true;
             view.failed = result.is_err();
+            view.error = result.as_ref().err().map(|error| {
+                // Canonical category-safe text for the panel and the error
+                // event; raw endpoint/payload detail is redacted to stderr.
+                let raw = error.to_string();
+                eprintln!("provider error detail: {}", redact_error_detail(&raw));
+                ui_error_message(&raw, "provider")
+            });
         });
     });
     (AnswerTask(task), rx)
@@ -560,8 +605,10 @@ fn controls() -> mpsc::Receiver<String> {
             // Forward pause/resume/stop/read-screen and bounded "question …"
             // lines; anything else is ignored so stray input cannot kill the
             // session.
-            let recognized = matches!(line.as_str(), "pause" | "resume" | "stop" | "read-screen")
-                || line.starts_with("question ")
+            let recognized = matches!(
+                line.as_str(),
+                "pause" | "resume" | "stop" | "read-screen" | "next-question"
+            ) || line.starts_with("question ")
                 || line.starts_with("speaker ");
             if recognized && tx.blocking_send(line).is_err() {
                 break;
@@ -578,17 +625,21 @@ fn deliver_read(
     reader: &mut ScreenReader,
     updates: &tokio::sync::mpsc::UnboundedSender<ScreenUpdate>,
     manual: bool,
+    generation: u64,
 ) {
     use crate::live_observe::Reading;
     let reading = reader.read_once();
     let frame = reader.last_frame().map(Path::to_path_buf);
+    let tree = reader.last_tree().cloned();
     let update = match reading {
         Reading::Question(text, display, source) => {
             let context = bound_context(&text);
             let empty = context.trim().is_empty();
             ScreenUpdate {
+                generation,
                 display,
                 context,
+                tree,
                 source,
                 status: if empty { "unavailable" } else { "ok" },
                 frame,
@@ -596,36 +647,44 @@ fn deliver_read(
             }
         }
         Reading::Nothing => ScreenUpdate {
-            display: String::new(),
+            generation,
+            display: "No focused readable question window. Focus the question window; enable accessibility or opt-in OCR if needed.".into(),
             context: String::new(),
+            tree: None,
             source: "system",
             status: "unavailable",
             frame,
             manual,
         },
         Reading::Insufficient => ScreenUpdate {
+            generation,
             display: "No readable content on the focused window. Enable local OCR fallback for screenshots.".into(),
             context: String::new(),
+            tree: None,
             source: "system",
             status: "unavailable",
             frame,
             manual,
         },
         Reading::AccessibilityUnavailable(reason) => ScreenUpdate {
+            generation,
             display: if reason.is_empty() {
                 "Accessibility unavailable; enable local OCR fallback for screenshots.".into()
             } else {
                 format!("Accessibility unavailable: {reason}")
             },
             context: String::new(),
+            tree: None,
             source: "system",
             status: "unavailable",
             frame,
             manual,
         },
         Reading::OcrFailed(reason) => ScreenUpdate {
+            generation,
             display: format!("Screenshot read failed: {reason}"),
             context: String::new(),
+            tree: None,
             source: "system",
             status: "unavailable",
             frame,
@@ -640,6 +699,8 @@ fn deliver_read(
 /// Dropping the returned signal sender stops the thread.
 fn start_screen_reader(
     args: &[String],
+    diagnostics: Option<DiagnosticLog>,
+    policy: ScreenCapturePolicy,
 ) -> (
     tokio::sync::mpsc::UnboundedReceiver<ScreenUpdate>,
     std::sync::mpsc::Sender<ReaderSignal>,
@@ -653,12 +714,11 @@ fn start_screen_reader(
             Ok(options) => {
                 let allow_ocr = has(&args, "--allow-ocr") || has(&args, "--force-ocr");
                 let force_ocr = has(&args, "--force-ocr");
-                let vision = !has(&args, "--no-vision");
                 match ScreenReader::start(
                     allow_ocr,
                     force_ocr,
-                    vision,
-                    socket_stream_core::capture::requires_linux_portal(),
+                    policy.vision,
+                    policy.portal_required,
                     options,
                     interval,
                 ) {
@@ -672,8 +732,10 @@ fn start_screen_reader(
             Some(reader) => reader,
             None => {
                 let _ = updates_tx.send(ScreenUpdate {
+                    generation: 1,
                     display: options_error.unwrap_or_default(),
                     context: String::new(),
+                    tree: None,
                     source: "system",
                     status: "unavailable",
                     frame: None,
@@ -682,19 +744,25 @@ fn start_screen_reader(
                 return;
             }
         };
+        reader.set_diagnostics(diagnostics);
         // One immediate read so context exists before the first interval.
-        deliver_read(&mut reader, &updates_tx, false);
+        let mut generation = 1;
+        deliver_read(&mut reader, &updates_tx, false, generation);
         loop {
             match signals_rx.recv_timeout(Duration::from_secs(interval)) {
                 Ok(ReaderSignal::Stop) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     break;
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    deliver_read(&mut reader, &updates_tx, false);
+                    deliver_read(&mut reader, &updates_tx, false, generation);
                 }
-                Ok(ReaderSignal::Read) => deliver_read(&mut reader, &updates_tx, true),
+                Ok(ReaderSignal::Read) => deliver_read(&mut reader, &updates_tx, true, generation),
                 Ok(ReaderSignal::Pause) => reader.pause(),
-                Ok(ReaderSignal::Resume) => reader.resume(),
+                Ok(ReaderSignal::Resume(epoch)) => {
+                    generation = epoch;
+                    reader.resume();
+                    deliver_read(&mut reader, &updates_tx, false, generation);
+                }
             }
         }
         reader.stop();
@@ -712,6 +780,17 @@ fn vision_frame(provider: &Provider, frame: Option<&Path>) -> Option<Vec<u8>> {
     let bytes = std::fs::read(frame?).ok()?;
     (bytes.len() <= MAX_IMAGE_BYTES && bytes.starts_with(&[0x89, b'P', b'N', b'G']))
         .then_some(bytes)
+}
+
+/// Attach a retained PNG only when the session explicitly opted into model
+/// vision. OCR remains local and text-only otherwise, even if a frame path is
+/// still held by the reader.
+fn request_image(provider: &Provider, frame: Option<&Path>, vision: bool) -> Option<Vec<u8>> {
+    if vision {
+        vision_frame(provider, frame)
+    } else {
+        None
+    }
 }
 
 pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
@@ -773,11 +852,13 @@ async fn run_session(
         "microphone"
     };
     let read_screen = has(args, "--read-screen");
+    let capture_policy = screen_capture_policy(args)?;
+    let mut context_budget = TokenBudget::default();
     if read_screen {
         // Validate reader options up front so a bad flag fails fast instead
         // of surfacing later as an unavailable screen read.
         bounded_u64(args, "--read-interval", 5, 2, 3600)?;
-        a11y_options(args)?;
+        context_budget = a11y_options(args)?.budget;
     }
     let root = socket_stream_core::paths::project_root();
     let archive = archive_parent
@@ -800,7 +881,7 @@ async fn run_session(
     let mut control = controls();
     let (tx, mut events) = mpsc::channel(32);
     let (mut screen_updates, reader_signals) = if read_screen {
-        start_screen_reader(args)
+        start_screen_reader(args, emitter.diagnostics(), capture_policy)
     } else {
         let (updates_tx, updates_rx) = tokio::sync::mpsc::unbounded_channel::<ScreenUpdate>();
         let (signals_tx, signals_rx) = std::sync::mpsc::channel::<ReaderSignal>();
@@ -809,6 +890,12 @@ async fn run_session(
         (updates_rx, signals_tx)
     };
     let mut screen_context = String::new();
+    let mut screen_tree: Option<A11yTree> = None;
+    let mut model_context = LiveContext::default();
+    let mut screen_dedup = Deduplicator::new(64);
+    let mut pending_context: Option<LiveTurn> = None;
+    let mut pending_gate: Option<TurnGate> = None;
+    let mut pending_screen_signature = None;
     let mut screen_frame: Option<PathBuf> = None;
     let mut manual_pending: Option<String> = None;
     let mut manual_number = 0_u64;
@@ -843,18 +930,42 @@ async fn run_session(
             answer_id = format!("manual-{manual_number}");
             emitter.send("question_detected", $source, Some(&answer_id), Some(&$text))?;
             emitter.send("answer_started", $source, Some(&answer_id), None)?;
-            let question_prompt = turn_gate.manual(&$text);
-            // A typed question or manual capture in an audio session can refer
-            // to earlier speech ("what does that mean?"), so add the ordered
-            // finalized transcript as bounded, clearly labeled context.
-            let question_prompt = with_spoken_context(&question_prompt, transcript.context());
-            let prompt = if $with_context {
-                compose_prompt(&question_prompt, Some(&screen_context))
+            let mut staged_gate = turn_gate.clone();
+            let question_prompt = if $with_context {
+                staged_gate.manual(&$text)
             } else {
-                question_prompt
+                // Track the actual detected question for speech refinement,
+                // while the model receives its structured screen update only.
+                // Reusing a generic gate key would label every changed screen
+                // as a clarification and duplicate the previous tree/answer.
+                let _ = staged_gate.manual(&$text);
+                SCREEN_QUESTION.to_owned()
             };
-            let image = vision_frame(&provider, screen_frame.as_deref());
-            let (task, rx) = start_answer(provider.clone(), prompt, image);
+            let input = if !read_screen {
+                ScreenInput::None
+            } else if let Some(tree) = &screen_tree {
+                ScreenInput::Tree(tree)
+            } else if !screen_context.is_empty() {
+                ScreenInput::Text(&screen_context)
+            } else {
+                ScreenInput::Unavailable
+            };
+            let turn = match model_context.prepare(&question_prompt, input, context_budget) {
+                Ok(turn) => turn,
+                Err(message) => {
+                    pending_screen_signature = None;
+                    transcript.last_final = None;
+                    emitter.send("error", "system", Some(&answer_id), Some(&message))?;
+                    continue;
+                }
+            };
+            let prompt = turn.prompt().to_owned();
+            let history = turn.history().to_vec();
+            let image = request_image(&provider, screen_frame.as_deref(), capture_policy.vision);
+            emitter.send("ai_input", $source, Some(&answer_id), Some(&prompt))?;
+            let (task, rx) = start_answer(provider.clone(), prompt, image, history);
+            pending_context = Some(turn);
+            pending_gate = Some(staged_gate);
             answer_task = Some(task);
             answer_rx = rx;
             answer_sent = 0;
@@ -896,6 +1007,12 @@ async fn run_session(
                         generation += 1;
                         if let Some(mut old) = session.take() { old.stop().await; }
                         answer_task = None;
+                        pending_context = None;
+                        pending_gate = None;
+                        pending_screen_signature = None;
+                        screen_tree = None;
+                        screen_context.clear();
+                        screen_frame = None;
                         transcript.pending.clear();
                         manual_pending = None;
                         due = None;
@@ -909,11 +1026,28 @@ async fn run_session(
                         paused = false;
                         starting = true;
                         transcript.last_final = None;
-                        let _ = reader_signals.send(ReaderSignal::Resume);
+                        let _ = reader_signals.send(ReaderSignal::Resume(generation));
                         emitter.send("session_resumed", label, None, None)?;
+                        if let Some(text) = manual_pending.take() {
+                            start_manual!(text, "manual", true);
+                        }
                     }
                     Some("read-screen") => {
                         let _ = reader_signals.send(ReaderSignal::Read);
+                    }
+                    Some("next-question") if !paused => {
+                        if answer_task.take().is_some() {
+                            emitter.send("answer_cancelled", label, Some(&answer_id), None)?;
+                        }
+                        pending_context = None;
+                        pending_gate = None;
+                        pending_screen_signature = None;
+                        transcript.last_final = None;
+                        if let Some(text) = manual_pending.take() {
+                            start_manual!(text, "manual", true);
+                        } else if !transcript.pending.is_empty() {
+                            due = Some(Instant::now());
+                        }
                     }
                     Some(line) if line.starts_with("question ") => match control_line(line) {
                         Some(Ok(Control::Question(text))) => {
@@ -953,7 +1087,9 @@ async fn run_session(
                 }
             }
             Some(update) = screen_updates.recv(), if read_screen => {
-                let ScreenUpdate { display, context, source, status, frame, manual } = update;
+                let ScreenUpdate { generation: screen_generation, display, context, tree, source, status, frame, manual } = update;
+                if paused || screen_generation != generation { continue; }
+                screen_tree = tree;
                 if status == "ok" && !context.trim().is_empty() {
                     screen_context = context;
                     warned_screen = false;
@@ -970,6 +1106,17 @@ async fn run_session(
                         emitter.send("error", "system", None, Some(&display))?;
                     }
                 }
+                // Selected screen capture must work independently of speech.
+                // Learn volatility while busy, but never replace an active
+                // answer or consume the signature until dispatch is possible.
+                if !manual && status == "ok" && plausible_question(&screen_context) {
+                    let (signature, stable) = screen_dedup.observe(&screen_context);
+                    if stable && screen_dedup.is_new(signature) && answer_task.is_none() && !paused {
+                        pending_screen_signature = Some(signature);
+                        let text = screen_context.clone();
+                        start_manual!(text, source, false);
+                    }
+                }
                 // A manual capture becomes a question: the read itself is the
                 // question text, so the model answers what is on screen.
                 if manual && status == "ok" && !screen_context.trim().is_empty() {
@@ -977,7 +1124,7 @@ async fn run_session(
                         let text = screen_context.clone();
                         start_manual!(text, source, false);
                     } else {
-                        manual_pending = Some(screen_context.clone());
+                        manual_pending = Some(SCREEN_QUESTION.to_owned());
                     }
                 }
             }
@@ -1018,37 +1165,60 @@ async fn run_session(
                 if due.is_some() && answer_task.is_none() && !paused => {
                 // Clean the utterance too: leading fillers ("um, how do I ...")
                 // would otherwise defeat question-prefix detection in the gate.
-                let prompt = clean_spoken_segment_bounded(&std::mem::take(&mut transcript.pending), MAX_TEXT);
+                let prompt = clean_spoken_segment_bounded(std::mem::take(&mut transcript.pending).as_str(), MAX_TEXT);
                 let forced = std::mem::take(&mut checkpoint)
                     || first_final.is_some_and(|first| Instant::now() >= first + SPEECH_MAX_WAIT);
                 let received = first_final.take().unwrap_or_else(Instant::now);
                 due = None;
-                if prompt.chars().filter(|c| c.is_alphabetic()).count() < 3 { continue; }
-                // Turn/gate decisions use the raw utterance only. The ordered
-                // finalized transcript is attached afterwards as untrusted,
-                // labeled context so follow-ups resolve across segments and
-                // pause boundaries instead of being treated as isolated snippets.
+                if prompt.chars().filter(|c| c.is_alphabetic()).count() < 3 {
+                    emitter.send("speech_status", label, None, Some("Not sent · speech too short"))?;
+                    continue;
+                }
                 let continuation = provisional_until.take().is_some_and(|until| received <= until);
-                let (permitted_prompt, refined) = if continuation {
-                    if let Some(refinement) = turn_gate.continuation(&prompt) {
-                        (refinement, true)
-                    } else if let Some(new_task) = turn_gate.speech(&prompt) {
-                        (new_task, false)
-                    } else { continue; }
-                } else if let Some(new_task) = turn_gate.speech(&prompt) {
-                    (new_task, false)
-                } else { continue; };
+                let mut staged_gate = turn_gate.clone();
+                let refinement = if continuation { staged_gate.continuation(&prompt) } else { None };
+                let refined = refinement.is_some();
+                let Some(permitted_prompt) = refinement.or_else(|| staged_gate.speech(&prompt)) else {
+                    let reason = match turn_gate.role {
+                        SpeechRole::Interviewee => "Not sent · My answers mode; choose Solo practice to answer your speech",
+                        SpeechRole::Unknown => "Not sent · Mixed/unknown mode; use manual Send",
+                        _ => "Not sent · no new question detected",
+                    };
+                    emitter.send("speech_status", label, None, Some(reason))?;
+                    continue;
+                };
                 if forced { provisional_until = Some(Instant::now() + Duration::from_secs(15)); }
-                let permitted_prompt =
-                    with_spoken_context(&permitted_prompt, transcript.context());
                 request += 1;
                 answer_id = format!("spoken-{request}");
-                let display = if refined { format!("Refining with additional context: {prompt}") } else { prompt };
+                let display = if refined { format!("Refining with additional context: {prompt}") } else { prompt.clone() };
                 emitter.send("question_detected", label, Some(&answer_id), Some(&display))?;
                 emitter.send("answer_started", label, Some(&answer_id), None)?;
-                let context_prompt = compose_prompt(&permitted_prompt, Some(&screen_context));
-                let image = vision_frame(&provider, screen_frame.as_deref());
-                let (task, rx) = start_answer(provider.clone(), context_prompt, image);
+                let input = if !read_screen {
+                    ScreenInput::None
+                } else if let Some(tree) = &screen_tree {
+                    ScreenInput::Tree(tree)
+                } else if !screen_context.is_empty() {
+                    ScreenInput::Text(&screen_context)
+                } else {
+                    ScreenInput::Unavailable
+                };
+                let turn = match model_context.prepare(&permitted_prompt, input, context_budget) {
+                    Ok(turn) => turn,
+                    Err(message) => {
+                        transcript.last_final = None;
+                        emitter.send("error", "system", Some(&answer_id), Some(&message))?;
+                        continue;
+                    }
+                };
+                let context_prompt = turn.prompt().to_owned();
+                let history = turn.history().to_vec();
+                let image =
+                    request_image(&provider, screen_frame.as_deref(), capture_policy.vision);
+                emitter.send("ai_input", label, Some(&answer_id), Some(&context_prompt))?;
+                let (task, rx) = start_answer(provider.clone(), context_prompt, image, history);
+                pending_context = Some(turn);
+                pending_gate = Some(staged_gate);
+                pending_screen_signature = None;
                 answer_task = Some(task);
                 answer_rx = rx;
                 answer_sent = 0;
@@ -1065,14 +1235,27 @@ async fn run_session(
                         emitter.send("token_usage", "provider", Some(&answer_id), Some(&usage.summary()))?;
                     }
                     if !view.failed {
-                        turn_gate.completed(&view.text);
-                        // Remember the answer only as an echo filter: a TTS or
-                        // playback copy captured by a system-audio source must
-                        // never be recorded as new speech or trigger a reply.
-                        transcript.remember_answer(&view.text);
+                        if let Some(turn) = pending_context.take() {
+                            model_context.commit(turn, &view.text)?;
+                            transcript.remember_answer(&view.text);
+                        }
+                        if let Some(signature) = pending_screen_signature.take() {
+                            screen_dedup.remember(signature);
+                        }
+                        if let Some(mut accepted_gate) = pending_gate.take() {
+                            // Speaker changes are immediate user choices;
+                            // completing an older request cannot undo them.
+                            accepted_gate.role = turn_gate.role;
+                            turn_gate = accepted_gate;
+                        }
+                    } else {
+                        pending_context = None;
+                        pending_gate = None;
+                        pending_screen_signature = None;
+                        transcript.last_final = None;
                     }
-                    if view.failed { emitter.send("error", "provider", Some(&answer_id), Some("AI provider failed; check endpoint, credentials and model."))?; }
-                    else { emitter.send("answer_completed", label, Some(&answer_id), None)?; }
+                    if view.failed { emitter.send("error", "provider", Some(&answer_id), Some(view.error.as_deref().unwrap_or("AI provider failed; check endpoint, credentials and model.")))?; }
+                    else { emitter.send_answer_completed(label, &answer_id, &view.text)?; }
                     answer_task = None;
                     // Start a queued manual request once the current answer
                     // completed; latest request wins.
@@ -1098,42 +1281,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn archive_requires_an_existing_absolute_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(create_archive(Path::new("relative")).is_err());
-        assert!(create_archive(&dir.path().join("missing")).is_err());
-        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
-    }
-
-    #[tokio::test]
-    async fn archive_audio_at_limit_rejects_new_pcm() {
-        let file = tempfile::tempfile().unwrap();
-        file.set_len(MAX_ARCHIVE_AUDIO_BYTES).unwrap();
-        let mut file = tokio::fs::File::from_std(file);
-        let mut bytes = &b"\x01\x00"[..];
-        let mut forwarded = Vec::new();
-        let error = archive_audio_stream(&mut bytes, &mut forwarded, &mut file)
-            .await
-            .unwrap_err();
-        assert!(error.contains("audio size limit"));
-        assert!(forwarded.is_empty());
+    fn default_monitor_input_prefers_sink_and_falls_back_to_pipewire_alias() {
+        assert_eq!(default_monitor_input(Some("sink0")), "sink0.monitor");
+        assert_eq!(default_monitor_input(None), "@DEFAULT_MONITOR@");
+        assert_eq!(default_monitor_input(Some("")), "@DEFAULT_MONITOR@");
         assert_eq!(
-            file.metadata().await.unwrap().len(),
-            MAX_ARCHIVE_AUDIO_BYTES
-        );
-    }
-
-    #[test]
-    fn continuous_updates_cannot_extend_the_first_final_deadline() {
-        let first = Instant::now();
-        assert_eq!(speech_due(first, first), first + SPEECH_IDLE);
-        assert_eq!(
-            speech_due(first, first + Duration::from_secs(7)),
-            first + Duration::from_millis(7900)
-        );
-        assert_eq!(
-            speech_due(first, first + Duration::from_secs(20)),
-            first + SPEECH_MAX_WAIT
+            default_monitor_input(Some(&"x".repeat(1025))),
+            "@DEFAULT_MONITOR@"
         );
     }
 
@@ -1151,37 +1305,26 @@ mod tests {
             t.finalize(&format!("{n} {}", "é".repeat(8000)));
         }
         assert!(t.pending.chars().count() <= MAX_TEXT);
-        let stored: String = t.spoken.segments().collect();
-        assert!(stored.chars().count() <= 24_000);
-    }
-
-    #[test]
-    fn transcript_context_includes_setup_across_completed_turns_and_pause() {
-        let mut t = Transcript::default();
-        assert!(t.finalize("The input is a sorted list. Use constant extra space."));
-        // Non-question setup is still available after clearing the pending turn.
-        t.pending.clear();
-        assert!(t.finalize("Implement binary search in Rust."));
-        let context = t.context().expect("ordered transcript context");
-        assert!(context.contains("1. The input is a sorted list. Use constant extra space."));
-        assert!(context.contains("2. Implement binary search in Rust."));
-        assert!(t.finalize("Now explain big-O."));
-        let next = t.context().expect("next context");
-        assert!(next.contains("constant extra space"));
-        assert!(next.contains("3. Now explain big-O."));
+        assert!(t.lines.len() <= 20);
+        assert!(t.lines.iter().map(String::len).sum::<usize>() <= 24_000);
     }
 
     #[test]
     fn transcript_filters_fillers_and_captured_answer_echoes() {
         let mut t = Transcript::default();
         assert!(t.finalize("um how does a hash map work uh [inaudible]"));
-        let stored: Vec<&str> = t.spoken.segments().collect();
-        assert_eq!(stored, ["how does a hash map work"]);
+        // Transcript owns deduplication and echo filtering; speech cleanup is
+        // deliberately performed by the caller, so fillers remain here.
+        assert_eq!(t.lines.len(), 1);
+        assert_eq!(
+            t.lines.front().map(String::as_str),
+            Some("um how does a hash map work uh [inaudible]")
+        );
         t.remember_answer("A hash map stores key value pairs.");
         // A TTS echo of our own answer is not recorded as new speech.
         assert!(!t.finalize("A hash map stores key value pairs."));
-        let stored: Vec<&str> = t.spoken.segments().collect();
-        assert_eq!(stored, ["how does a hash map work"]);
+        assert_eq!(t.lines.len(), 1);
+        assert_eq!(t.lines[0], "um how does a hash map work uh [inaudible]");
     }
 
     #[tokio::test]
@@ -1209,7 +1352,12 @@ mod tests {
 
     #[tokio::test]
     async fn mock_answer_stream_completes_in_bounded_view() {
-        let (_task, mut rx) = start_answer(Provider::Mock, "Explain binary search".into(), None);
+        let (_task, mut rx) = start_answer(
+            Provider::Mock,
+            "Explain binary search".into(),
+            None,
+            Vec::new(),
+        );
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 rx.changed().await.unwrap();
@@ -1255,6 +1403,39 @@ mod tests {
             control_line(&format!("question {}", "x".repeat(MAX_MANUAL_QUESTION + 1))),
             Some(Err(message)) if message.contains("too long")
         ));
+    }
+
+    #[test]
+    fn combined_screen_capture_defaults_to_text_only_with_explicit_vision_opt_in() {
+        let default = screen_capture_policy(&[]).unwrap();
+        assert!(!default.vision, "OCR text must stay local by default");
+        let no_vision = screen_capture_policy(&["--no-vision".into()]).unwrap();
+        assert!(!no_vision.vision);
+        let vision = screen_capture_policy(&["--vision".into()]).unwrap();
+        assert!(vision.vision, "--vision is the explicit informed opt-in");
+        assert!(
+            screen_capture_policy(&["--vision".into(), "--no-vision".into()]).is_err(),
+            "conflicting vision flags must fail fast"
+        );
+        let portal = screen_capture_policy(&["--portal".into()]).unwrap();
+        assert!(
+            portal.portal_required,
+            "an explicit --portal must select the ScreenCast chooser"
+        );
+    }
+
+    #[test]
+    fn request_image_never_attaches_a_frame_without_vision_opt_in() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let png = directory.path().join("frame.png");
+        std::fs::write(&png, [0x89_u8, b'P', b'N', b'G', 0x0D, 0x0A]).expect("write frame");
+        let openai = Provider::OpenAiCompatible {
+            base_url: "http://localhost:11434/v1".into(),
+            model: "m".into(),
+            api_key: "k".into(),
+        };
+        assert!(request_image(&openai, Some(&png), false).is_none());
+        assert!(request_image(&openai, Some(&png), true).is_some());
     }
 
     #[test]

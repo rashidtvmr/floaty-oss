@@ -14,13 +14,17 @@ set -eu
 
 BUNDLE_ID="${SOCKET_STREAM_BUNDLE_ID:-dev.socket_stream.app}"
 
+status=0
 for service in Accessibility ScreenCapture; do
   if tccutil reset "$service" "$BUNDLE_ID" >/dev/null 2>&1; then
     echo "reset $service for $BUNDLE_ID"
   else
-    echo "could not reset $service for $BUNDLE_ID (already clear?)" >&2
+    echo "could not reset $service for $BUNDLE_ID (tccutil status $?)" >&2
+    status=1
   fi
 done
+
+[ "$status" -eq 0 ] || exit "$status"
 
 echo
 echo "Next: quit and reopen SocketStream, click Request permissions, and grant both"

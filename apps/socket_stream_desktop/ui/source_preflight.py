@@ -44,15 +44,36 @@ def _probe(args, *, timeout=3, env=None, **_kwargs):
         child.stdout.close()
 
 
+def x11_capture_backend(env=None, which=shutil.which):
+    """X11 root-capture backend the Rust core will use; None when not X11.
+
+    Mirrors ``capture.rs``: ImageMagick ``import`` first, then ffmpeg's
+    x11grab. Wayland and portal selection are deliberately untouched.
+    """
+    env = os.environ if env is None else env
+    if env.get("WAYLAND_DISPLAY") or not env.get("DISPLAY"):
+        return None
+    if which("import"):
+        return "import"
+    if which("ffmpeg"):
+        return "ffmpeg"
+    return "unavailable"
+
+
 def check_sources(audio, screen, source, device, root, *, run=_probe,
-                  which=shutil.which):
+                  which=shutil.which, env=None, ocr=True):
+    env = os.environ if env is None else env
     errors = []
     notes = ["OS access may still require approval; a readiness check is not a permission grant."]
     if not audio and not screen:
         return ["Select audio and/or screen."], notes
     if audio:
-        if not which("ffmpeg") or not which("pactl"):
-            errors.append("Audio needs FFmpeg and PulseAudio/PipeWire's pactl. Run dependency setup.")
+        if not which("ffmpeg"):
+            errors.append("Audio needs FFmpeg. Run dependency setup.")
+        elif not which("pactl"):
+            notes.append("PulseAudio CLI tools are unavailable; default audio devices use "
+                         "PipeWire's pulse-compatible monitor. Install pulseaudio-utils to "
+                         "select explicit devices.")
         else:
             try:
                 result = run(["pactl", "list", "short", "sources"], capture_output=True,
@@ -77,7 +98,8 @@ def check_sources(audio, screen, source, device, root, *, run=_probe,
             errors.append("Bundled Moonshine speech engine is missing or not executable. Reinstall the release.")
     if screen:
         try:
-            result = run([sys.executable, "-c",
+            python = "/usr/bin/python3" if Path("/usr/bin/python3").is_file() else sys.executable
+            result = run([python, "-c",
                           "import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi"],
                          capture_output=True, text=True, timeout=3, check=False)
             if result.returncode:
@@ -91,9 +113,34 @@ def check_sources(audio, screen, source, device, root, *, run=_probe,
                           capture_output=True, text=True, timeout=3, check=False)
                 if bus.returncode != 0:
                     errors.append("Cannot reach the desktop accessibility bus. Enable Accessibility in the logged-in desktop session.")
+                else:
+                    status = run(["gdbus", "call", "--session", "--dest", "org.a11y.Bus",
+                                  "--object-path", "/org/a11y/bus", "--method",
+                                  "org.freedesktop.DBus.Properties.Get", "org.a11y.Status", "IsEnabled"],
+                                 capture_output=True, text=True, timeout=3, check=False)
+                    if status.returncode == 0 and "false" in status.stdout.lower():
+                        notes.append("Desktop toolkit accessibility is disabled. Enable it in the desktop "
+                                     "accessibility settings, or run: gsettings set org.gnome.desktop.interface "
+                                     "toolkit-accessibility true. Restart an application if it still exposes no text.")
+                    elif status.returncode != 0:
+                        notes.append("The accessibility bus is reachable, but its toolkit status could not be checked.")
             except (OSError, subprocess.TimeoutExpired):
                 errors.append("Accessibility bus check could not run. Check the desktop session.")
         else:
             notes.append("Accessibility bus connectivity was not checked because gdbus is unavailable.")
-        notes.append("Screen reading prefers accessibility. When authorized OCR needs pixels, approve the OS screen chooser; cancelling stops that read.")
+        # Accessibility-only reads must not be blocked by a pixel backend. A
+        # backend is needed only when the user explicitly enabled local OCR.
+        if ocr:
+            backend = x11_capture_backend(env, which)
+            if backend == "unavailable":
+                errors.append(
+                    "X11 screen capture needs ImageMagick's import or ffmpeg with x11grab. "
+                    "Install either, then start again.")
+            elif backend == "ffmpeg":
+                notes.append(
+                    "X11 capture uses ffmpeg x11grab because ImageMagick's import is unavailable.")
+            notes.append("Authorized local OCR needs pixels; approve the OS screen chooser. Cancelling stops that read.")
+        else:
+            notes.append("Screen reading uses accessibility text first; local OCR remains disabled.")
+        notes.append("ScreenCast consent selects only approved window or monitor; cancelling stops that read.")
     return errors, notes
