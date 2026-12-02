@@ -3,7 +3,9 @@
 //! metadata-only diagnostic journal shares the same session ID; see
 //! [`socket_stream_core::diagnostics`].
 use serde_json::{Value, json};
-use socket_stream_core::diagnostics::{DiagnosticLog, classify_error, utc_timestamp};
+use socket_stream_core::diagnostics::{
+    DiagnosticLog, answer_outcome, classify_error, utc_timestamp,
+};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -139,6 +141,32 @@ impl Emitter {
         let event = api_response_event(&self.session_id, self.sequence, request, status, text);
         self.write(&event)?;
         self.log_event("api_response", "provider", Some(request), status, None);
+        Ok(())
+    }
+
+    /// A finished answer. The journal records only a fixed outcome code from
+    /// [`answer_outcome`] (`answered`, `refusal`, `empty`, …); the answer text
+    /// itself is never written to the log.
+    pub fn send_answer_completed(
+        &mut self,
+        source: &str,
+        request: &str,
+        answer: &str,
+    ) -> Result<(), String> {
+        self.sequence += 1;
+        let event = json!({
+            "schema": 1, "type": "answer_completed", "session_id": self.session_id,
+            "sequence": self.sequence, "source": source, "timestamp": utc_timestamp(),
+            "request_id": request,
+        });
+        self.write(&event)?;
+        self.log_event(
+            "answer_completed",
+            source,
+            Some(request),
+            None,
+            Some(answer_outcome(answer)),
+        );
         Ok(())
     }
 

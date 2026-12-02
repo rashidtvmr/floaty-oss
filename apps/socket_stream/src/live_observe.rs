@@ -1529,10 +1529,29 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
                         } else {
                             pending_signature = None;
                         }
-                        match committed {
-                            true => emit!("answer_completed", "system", Some(&request), None),
-                            false => emit!("error", "system", Some(&request),
-                                Some("Model unavailable. Check provider settings, login or quota.")),
+                        // Surface the real provider reason instead of a fixed
+                        // login/quota hint: the hint matched every failure and
+                        // masked the actual outcome in the diagnostic journal.
+                        // AiError strings are static or endpoint-only, so no
+                        // captured text leaves this branch.
+                        if committed {
+                            if let Err(error) = events.send_answer_completed(
+                                "system",
+                                &request,
+                                &answer,
+                            ) {
+                                event_error = Some(error);
+                                break;
+                            }
+                        } else {
+                            let message = match outcome {
+                                Err(error) => error.to_string(),
+                                Ok(()) => {
+                                    "Answer could not be added to the conversation context."
+                                        .to_owned()
+                                }
+                            };
+                            emit!("error", "system", Some(&request), Some(&message));
                         }
                         if observations >= max { break; }
                         // Start a queued manual question once the current

@@ -1099,7 +1099,7 @@ async fn run_session(
                         transcript.last_final = None;
                     }
                     if view.failed { emitter.send("error", "provider", Some(&answer_id), Some(view.error.as_deref().unwrap_or("AI provider failed; check endpoint, credentials and model.")))?; }
-                    else { emitter.send("answer_completed", label, Some(&answer_id), None)?; }
+                    else { emitter.send_answer_completed(label, &answer_id, &view.text)?; }
                     answer_task = None;
                     // Start a queued manual request once the current answer
                     // completed; latest request wins.

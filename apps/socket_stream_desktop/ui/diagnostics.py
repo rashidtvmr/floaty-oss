@@ -79,6 +79,43 @@ def http_status(message):
     return code if 100 <= code <= 599 else None
 
 
+def _provider_failure_code(text):
+    """Split provider failures into the outcome families a session can see.
+
+    Mirrors `provider_failure_code` in the Rust diagnostics module. Refusal
+    wording is checked first so a blocked answer is never reported as
+    transport or parsing trouble; anything unrecognised returns None and keeps
+    the generic provider_error code, so a new message is never silently
+    reported as a refusal.
+    """
+    if any(marker in text for marker in (
+            "blocked by the provider", "content filter", "content_filter",
+            "model refused", "refused to answer", "declined to answer")):
+        return "provider_refusal"
+    if any(marker in text for marker in (
+            "cannot reach", "connection", "transport", "interrupted",
+            "redirect", "http client")):
+        # Timeouts keep the pre-existing shared `timeout` code.
+        return "provider_network"
+    if any(marker in text for marker in (
+            "valid json", "invalid model response", "invalid stream",
+            "invalid chat-completions", "inference error",
+            "unsupported completion reason", "tool call")):
+        return "provider_parse"
+    if any(marker in text for marker in (
+            "missing response content", "empty response",
+            "empty provider answer", "output limit", "exceeds size limit",
+            "oversized", "ended before completion")):
+        return "provider_extraction"
+    return None
+
+
+def _is_provider_message(source, text):
+    """Provider failures are recognised from the source or the fixed
+    `provider error:` prefix every Rust AiError::Provider message carries."""
+    return source == "provider" or "provider error:" in text
+
+
 def classify_error(message="", source=""):
     """Return a fixed reason code and optional HTTP status; never the message."""
     text = (message or "").lower()
@@ -91,6 +128,10 @@ def classify_error(message="", source=""):
         return "provider_unavailable", status
     if status is not None:
         return "provider_http", status
+    if _is_provider_message(source, text):
+        code = _provider_failure_code(text)
+        if code is not None:
+            return code, None
     if any(word in text for word in ("authentication", "unauthorized", "signed out", "login")):
         return "provider_auth", None
     if any(word in text for word in ("rate limit", "quota", "credits")):

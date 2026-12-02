@@ -259,6 +259,101 @@ fn rotate_if_needed(path: &Path, max_bytes: u64) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Distinguish the provider failures that a practice session actually sees.
+/// The four outcome families answer one question each: was the model refusing
+/// to answer, could the request be transported, could the body be parsed, or
+/// could an answer be extracted from what came back. Anything unrecognised
+/// stays with the caller's generic `provider_error` code so a new message can
+/// never be silently reported as a refusal.
+fn provider_failure_code(text: &str) -> Option<&'static str> {
+    // Refusal first: a blocked or declined answer must never be reported as
+    // transport or parsing trouble, and no other family matches its wording.
+    if text.contains("blocked by the provider")
+        || text.contains("content filter")
+        || text.contains("content_filter")
+        || text.contains("model refused")
+        || text.contains("refused to answer")
+        || text.contains("declined to answer")
+    {
+        return Some("provider_refusal");
+    }
+    if text.contains("cannot reach")
+        || text.contains("connection")
+        || text.contains("transport")
+        || text.contains("interrupted")
+        || text.contains("redirect")
+        || text.contains("http client")
+    {
+        // Timeouts keep the pre-existing `timeout` code: that code is shared
+        // with accessibility and OCR deadlines and stays easy to count.
+        return Some("provider_network");
+    }
+    if text.contains("valid json")
+        || text.contains("invalid model response")
+        || text.contains("invalid stream")
+        || text.contains("invalid chat-completions")
+        || text.contains("inference error")
+        || text.contains("unsupported completion reason")
+        || text.contains("tool call")
+    {
+        return Some("provider_parse");
+    }
+    if text.contains("missing response content")
+        || text.contains("empty response")
+        || text.contains("empty provider answer")
+        || text.contains("output limit")
+        || text.contains("exceeds size limit")
+        || text.contains("oversized")
+        || text.contains("ended before completion")
+    {
+        return Some("provider_extraction");
+    }
+    None
+}
+
+/// Provider failures are recognised from the source and from the fixed
+/// `provider error:` prefix every [`crate::ai::AiError::Provider`] message
+/// carries, so a message routed with another source label still classifies.
+fn is_provider_message(source: &str, text: &str) -> bool {
+    source == "provider" || text.contains("provider error:")
+}
+
+/// Keyword and source fallbacks for a message that is not recognisably one of
+/// the provider outcome families. Unrecognised provider failures keep the
+/// generic `provider_error` code instead of being guessed into a family.
+fn keyword_reason(text: &str, source: &str) -> &'static str {
+    if text.contains("authentication")
+        || text.contains("unauthorized")
+        || text.contains("signed out")
+        || text.contains("login")
+    {
+        return "provider_auth";
+    }
+    if text.contains("rate limit") || text.contains("quota") || text.contains("credits") {
+        return "provider_rate_limit";
+    }
+    if text.contains("permission") || text.contains("denied") {
+        return "capture_permission";
+    }
+    if text.contains("accessibility") || text.contains("at-spi") {
+        return "accessibility_unavailable";
+    }
+    if text.contains("ocr") || text.contains("tesseract") {
+        return "ocr_unavailable";
+    }
+    if text.contains("timeout") || text.contains("timed out") {
+        return "timeout";
+    }
+    match source {
+        "provider" => "provider_error",
+        "ocr" => "ocr_unavailable",
+        "accessibility" => "accessibility_unavailable",
+        "capture" => "capture_error",
+        "ui" => "ui_error",
+        _ => "app_error",
+    }
+}
+
 /// Turn a bounded, caller-supplied error message into a fixed reason code.
 /// The message itself is never stored.
 pub fn classify_error(message: &str, source: &str) -> (&'static str, Option<u16>) {
@@ -269,35 +364,70 @@ pub fn classify_error(message: &str, source: &str) -> (&'static str, Option<u16>
         Some(429) => "provider_rate_limit",
         Some(500..=599) => "provider_unavailable",
         Some(_) => "provider_http",
-        None if lower.contains("authentication")
-            || lower.contains("unauthorized")
-            || lower.contains("signed out")
-            || lower.contains("login") =>
-        {
-            "provider_auth"
+        None => {
+            let provider_code = if is_provider_message(source, &lower) {
+                provider_failure_code(&lower)
+            } else {
+                None
+            };
+            provider_code.unwrap_or_else(|| keyword_reason(&lower, source))
         }
-        None if lower.contains("rate limit")
-            || lower.contains("quota")
-            || lower.contains("credits") =>
-        {
-            "provider_rate_limit"
-        }
-        None if lower.contains("permission") || lower.contains("denied") => "capture_permission",
-        None if lower.contains("accessibility") || lower.contains("at-spi") => {
-            "accessibility_unavailable"
-        }
-        None if lower.contains("ocr") || lower.contains("tesseract") => "ocr_unavailable",
-        None if lower.contains("timeout") || lower.contains("timed out") => "timeout",
-        None => match source {
-            "provider" => "provider_error",
-            "ocr" => "ocr_unavailable",
-            "accessibility" => "accessibility_unavailable",
-            "capture" => "capture_error",
-            "ui" => "ui_error",
-            _ => "app_error",
-        },
     };
     (reason, status)
+}
+
+/// Strong refusal phrasing a model uses instead of answering. Markers are
+/// deliberately first-person and unambiguous: vague words such as "denied" or
+/// "cannot" appear inside ordinary code and explanations, and a false refusal
+/// would be as misleading as a missed one.
+const REFUSAL_MARKERS: &[&str] = &[
+    "i can't help",
+    "i cannot help",
+    "i can't assist",
+    "i cannot assist",
+    "i must decline",
+    "i have to decline",
+    "i'll have to decline",
+    "i'm sorry, but i can't",
+    "i'm sorry, but i cannot",
+    "i am sorry, but i cannot",
+    "i'm not able to help",
+    "i am not able to help",
+    "unable to assist",
+    "can't comply with",
+    "cannot comply with",
+    "as an ai language model",
+    "as an ai assistant",
+    "i cannot answer that",
+    "i can't answer that",
+    "i won't be able to answer",
+    "i'm not able to answer",
+    "i am not able to answer",
+];
+
+/// Fixed outcome code for a completed answer, so a model that answers a
+/// benign practice task with a refusal is visible in the journal instead of
+/// looking identical to a good answer. The text is classified in-process and
+/// never stored: only this code reaches the log.
+pub fn answer_outcome(answer: &str) -> &'static str {
+    let trimmed = answer.trim();
+    if trimmed.is_empty() {
+        return "empty";
+    }
+    let lower = trimmed.to_lowercase().replace('\u{2019}', "'");
+    if lower.trim_end_matches('.') == "no question detected" {
+        return "no_question_detected";
+    }
+    // A contract answer keeps its `Answer:` wrapper; precise-output answers
+    // (code, one value, one choice) are short and contain no refusal phrasing.
+    let body = lower
+        .split_once("answer:")
+        .map_or(&lower[..], |(_, rest)| rest);
+    let head: String = body.chars().take(400).collect();
+    if REFUSAL_MARKERS.iter().any(|marker| head.contains(marker)) {
+        return "refusal";
+    }
+    "answered"
 }
 
 fn http_status(text: &str) -> Option<u16> {
@@ -402,7 +532,7 @@ mod tests {
                 "cannot reach provider at https://private.example",
                 "provider"
             ),
-            ("provider_error", None)
+            ("provider_network", None)
         );
         assert_eq!(
             classify_error("permission denied", "system"),
@@ -412,6 +542,92 @@ mod tests {
             classify_error("Local OCR failed", "ocr"),
             ("ocr_unavailable", None)
         );
+    }
+
+    #[test]
+    fn provider_failures_split_into_distinct_outcome_families() {
+        // Refusal is only reported for explicit refusal wording.
+        assert_eq!(
+            classify_error("provider error: model refused to answer", "provider"),
+            ("provider_refusal", None)
+        );
+        assert_eq!(
+            classify_error("provider error: content filter tripped", "provider"),
+            ("provider_refusal", None)
+        );
+        // Transport trouble keeps its own code...
+        assert_eq!(
+            classify_error("provider error: connection reset by peer", "provider"),
+            ("provider_network", None)
+        );
+        // ...as do body parsing and answer extraction.
+        assert_eq!(
+            classify_error("provider error: invalid chat-completions event", "provider"),
+            ("provider_parse", None)
+        );
+        assert_eq!(
+            classify_error("provider error: missing response content", "provider"),
+            ("provider_extraction", None)
+        );
+        // An unrecognised provider failure stays generic, never a refusal.
+        assert_eq!(
+            classify_error("provider error: something new happened", "provider"),
+            ("provider_error", None)
+        );
+        // A provider-shaped message routed with another source still splits.
+        assert_eq!(
+            classify_error("provider error: cannot reach the endpoint", "system"),
+            ("provider_network", None)
+        );
+        // The same wording without the provider prefix keeps the old codes.
+        assert_eq!(
+            classify_error("cannot reach the endpoint", "system"),
+            ("app_error", None)
+        );
+        // HTTP status always wins over family wording.
+        assert_eq!(
+            classify_error("model refused (HTTP 503)", "provider"),
+            ("provider_unavailable", Some(503))
+        );
+    }
+
+    #[test]
+    fn answer_outcome_codes_refusals_without_storing_text() {
+        assert_eq!(answer_outcome(""), "empty");
+        assert_eq!(answer_outcome("   \n "), "empty");
+        assert_eq!(
+            answer_outcome("No question detected."),
+            "no_question_detected"
+        );
+        assert_eq!(
+            answer_outcome("Answer: Binary search splits the array in half each step."),
+            "answered"
+        );
+        assert_eq!(answer_outcome("Answer: 42"), "answered");
+        assert_eq!(
+            answer_outcome("Answer: ```rust\nfn main() {}\n```"),
+            "answered"
+        );
+        // A refusal phrased inside the contract wrapper is still a refusal.
+        assert_eq!(
+            answer_outcome("Answer: I'm sorry, but I can't help with that request."),
+            "refusal"
+        );
+        assert_eq!(
+            answer_outcome("I must decline to answer this question."),
+            "refusal"
+        );
+        // Ordinary prose that merely mentions declining is not a refusal.
+        assert_eq!(
+            answer_outcome("Answer: The policy lets staff decline overtime shifts."),
+            "answered"
+        );
+        // Marker search is bounded to the head of the answer.
+        let late = format!(
+            "Answer: {} I can't help with the tail.",
+            "explanation ".repeat(80)
+        );
+        assert_eq!(answer_outcome(&late), "answered");
     }
 
     #[test]

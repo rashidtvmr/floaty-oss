@@ -189,15 +189,12 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
         match response {
             Some(Ok(text)) => {
                 emitter.send("answer_delta", label, Some(&id), Some(&text))?;
-                emitter.send("answer_completed", label, Some(&id), None)?;
+                emitter.send_answer_completed(label, &id, &text)?;
             }
-            Some(Err(_)) => {
-                emitter.send(
-                    "error",
-                    label,
-                    Some(&id),
-                    Some("AI provider failed; check endpoint, login and available credits."),
-                )?;
+            Some(Err(error)) => {
+                // The real reason replaces the fixed login/credits hint so the
+                // journal can tell refusal, transport and parsing failures apart.
+                emitter.send("error", label, Some(&id), Some(&error.to_string()))?;
             }
             None => break,
         }

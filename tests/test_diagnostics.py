@@ -42,6 +42,26 @@ class DiagnosticJournalTests(unittest.TestCase):
         self.assertEqual(mod.classify_error("boom", "provider"),
                          ("provider_error", None))
 
+    def test_provider_failures_split_into_outcome_families(self):
+        cases = [
+            ("provider error: model refused to answer", "provider_refusal"),
+            ("provider error: content filter tripped", "provider_refusal"),
+            ("provider error: connection reset by peer", "provider_network"),
+            ("provider error: invalid chat-completions event", "provider_parse"),
+            ("provider error: missing response content", "provider_extraction"),
+            ("provider error: something new happened", "provider_error"),
+            # Provider-shaped message routed with another source still splits.
+            ("provider error: cannot reach the endpoint", "provider_network"),
+        ]
+        for message, reason in cases:
+            self.assertEqual(mod.classify_error(message, "provider")[0], reason, message)
+        # Without the provider prefix the pre-family keyword codes still win.
+        self.assertEqual(mod.classify_error("cannot reach the endpoint", "system"),
+                         ("app_error", None))
+        # HTTP status always beats family wording.
+        self.assertEqual(mod.classify_error("model refused (HTTP 503)", "provider"),
+                         ("provider_unavailable", 503))
+
     def test_rotation_and_private_permissions(self):
         with tempfile.TemporaryDirectory() as directory:
             nested = Path(directory) / "logs"

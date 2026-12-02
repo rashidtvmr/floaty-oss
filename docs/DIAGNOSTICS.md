@@ -50,8 +50,13 @@ Engine examples:
   `ocr_attempt`, `ocr_result`, `capture_error`
 - provider outcomes: `api_request`, `api_response` (HTTP status only), and
   `error` with a fixed `reason` such as `provider_auth`,
-  `provider_rate_limit`, `provider_unavailable`, `capture_permission`,
+  `provider_rate_limit`, `provider_unavailable`, `provider_refusal`,
+  `provider_network`, `provider_parse`, `provider_extraction`,
+  `provider_error` (unrecognised provider failure), `capture_permission`,
   `accessibility_unavailable`, `ocr_unavailable`, `timeout`
+- answers: `answer_completed` with a fixed `reason` for the outcome only —
+  `answered`, `refusal`, `empty` or `no_question_detected`; the answer text
+  is classified in-process and never stored
 - questions: `question_detected` with `source` and `request_id` only
 
 UI examples:

@@ -203,10 +203,12 @@ async fn ask_body(
     );
     tokio::pin!(stream);
     let mut sent = 0_usize;
+    let mut answer_text = String::new();
     let outcome = loop {
         tokio::select! {
             Some(delta) = incoming.recv() => {
                 emitter.send("answer_delta", source, Some(request), Some(&delta))?;
+                answer_text.push_str(&delta);
                 sent += delta.chars().count();
             }
             Some(event) = meta_rx.recv() => {
@@ -227,6 +229,7 @@ async fn ask_body(
     };
     while let Ok(delta) = incoming.try_recv() {
         emitter.send("answer_delta", source, Some(request), Some(&delta))?;
+        answer_text.push_str(&delta);
         sent += delta.chars().count();
     }
     while let Ok(event) = meta_rx.try_recv() {
@@ -254,17 +257,15 @@ async fn ask_body(
                 )?;
                 Err("provider returned an empty response".into())
             } else {
-                emitter.send("answer_completed", source, Some(request), None)?;
+                emitter.send_answer_completed(source, request, &answer_text)?;
                 Ok(())
             }
         }
         Err(error) => {
-            emitter.send(
-                "error",
-                "provider",
-                Some(request),
-                Some("AI provider failed; check endpoint, credentials and model."),
-            )?;
+            // Surface the provider's own bounded message instead of a fixed
+            // credentials hint; the hint matched every failure and collapsed
+            // distinct outcomes into provider_auth.
+            emitter.send("error", "provider", Some(request), Some(&error.to_string()))?;
             Err(error.to_string())
         }
     }
