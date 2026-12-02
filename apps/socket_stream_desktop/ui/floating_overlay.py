@@ -22,7 +22,6 @@ import signal
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
@@ -31,6 +30,7 @@ if str(_HERE) not in sys.path:
 
 from live_state import LiveState  # noqa: E402  (path set above)
 from answer_format import answer_parts, markdown_runs, question_title  # noqa: E402
+from conversation_reader import ConversationReader  # noqa: E402
 from ui_theme import install_theme, style  # noqa: E402
 from capture_rules import PANEL_APP_ID, PANEL_WM_CLASS  # noqa: E402  (path set above)
 from overlay_guard import (  # noqa: E402  (path set above)
@@ -299,9 +299,7 @@ class FloatingOverlay:
                  on_copy=None, on_minimize=None, on_settings=None, state=None,
                  on_selection_changed=None, font_size=16, reduced_motion=False,
                  on_ask=None, on_capture=None, cursor_blending=True,
-                   on_cursor_blending=None, on_next_question=None, theme="light",
-                  on_start=None, on_sources=None, on_profile=None, on_model=None,
-                  on_providers=None, on_window=None, on_models=None, on_audio=None):
+                 on_cursor_blending=None):
         import gi
 
         gi.require_version("Gdk", "3.0")
@@ -337,7 +335,6 @@ class FloatingOverlay:
         self.opacity = parse_opacity(opacity)
         self.font_size = max(13, min(22, int(font_size)))
         self.reduced_motion = bool(reduced_motion)
-        self.theme = theme
         self._on_stop = on_stop
         self._on_pause = on_pause
         self._on_copy = on_copy
@@ -347,10 +344,6 @@ class FloatingOverlay:
         self._on_ask = on_ask
         self._on_capture = on_capture
         self._on_cursor_blending = on_cursor_blending
-        self._on_next_question = on_next_question
-        self._syncing_session = False
-        self._frozen_display = None
-        self._skip_request_id = ""
         # Cursor blending: on X11/XWayland the panel's background is removed
         # from the input shape so hover and clicks reach the site below while
         # the interactive controls stay usable. Off restores full input for
@@ -483,67 +476,8 @@ class FloatingOverlay:
         self.hide_button.set_valign(Gtk.Align.CENTER)
         command_row.pack_start(self.hide_button, False, False, 0)
 
-        self.session_controls = style(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6), "ss-footer")
-        self.session_controls.set_no_show_all(on_start is None)
-        self.session_expander = Gtk.Expander(label="Session & provider")
-        self.session_expander.set_expanded(not self.compact)
-        self.session_expander.add(self.session_controls)
-        if on_start is not None:
-            layout.pack_start(self.session_expander, False, False, 0)
-        session_row = Gtk.Box(spacing=6)
-        self.session_controls.pack_start(session_row, False, False, 0)
-        self.start_button = style(Gtk.Button(label="Start fresh"), "ss-primary")
-        self.start_button.set_tooltip_text("Start a new session after confirmation. Previous session answers are cleared only when the new session starts.")
-        self.start_button.connect("clicked", lambda *_: on_start() if on_start else None)
-        session_row.pack_start(self.start_button, False, False, 0)
-        self.audio_toggle = Gtk.CheckButton(label="Playback")
-        self.screen_toggle = Gtk.CheckButton(label="Screen")
-        for widget in (self.audio_toggle, self.screen_toggle):
-            widget.connect("toggled", lambda *_: on_sources(self.audio_toggle.get_active(), self.screen_toggle.get_active())
-                           if on_sources and not self._syncing_session else None)
-            session_row.pack_start(widget, False, False, 0)
-        self.window_button = Gtk.Button(label="Window…")
-        self.window_button.connect("clicked", lambda *_: on_window() if on_window else None)
-        session_row.pack_end(self.window_button, False, False, 0)
-        self.audio_options_button = Gtk.Button(label="Audio…")
-        self.audio_options_button.connect("clicked", lambda *_: on_audio() if on_audio else None)
-        session_row.pack_end(self.audio_options_button, False, False, 0)
-        provider_row = Gtk.Box(spacing=6)
-        self.session_controls.pack_start(provider_row, False, False, 0)
-        self.profile_select = Gtk.ComboBoxText()
-        self.profile_select.get_accessible().set_name("Answer panel saved provider")
-        self.profile_select.set_tooltip_text("Choose a saved provider profile. Stop the current operation before changing providers or models.")
-        self.profile_select.set_hexpand(True)
-        for renderer in self.profile_select.get_cells():
-            renderer.set_property("ellipsize", Pango.EllipsizeMode.END)
-            renderer.set_property("max-width-chars", 22)
-        self.profile_select.connect("changed", lambda combo: on_profile(combo)
-                                    if on_profile and not self._syncing_session else None)
-        provider_row.pack_start(self.profile_select, True, True, 0)
-        self.model_combo = Gtk.ComboBoxText.new_with_entry()
-        self.model_entry = self.model_combo.get_child()
-        for renderer in self.model_combo.get_cells():
-            renderer.set_property("ellipsize", Pango.EllipsizeMode.END)
-            renderer.set_property("max-width-chars", 20)
-        self.model_entry.set_width_chars(12)
-        self.model_entry.set_placeholder_text("Model ID / default")
-        self.model_entry.get_accessible().set_name("Answer panel model")
-        self.model_combo.set_tooltip_text("Fetch models or enter an ID, then Use model to save it to this profile. Stop before changing models.")
-        self.model_entry.connect("button-press-event", lambda widget, event: self.permit_focus(event, widget))
-        self.model_entry.connect("activate", lambda entry: on_model(entry.get_text()) if on_model else None)
-        provider_row.pack_start(self.model_combo, True, True, 0)
-        self.models_button = self._icon_button("view-refresh-symbolic", "Fetch provider models", lambda *_: on_models() if on_models else None)
-        provider_row.pack_start(self.models_button, False, False, 0)
-        self.model_save_button = Gtk.Button(label="Use model")
-        self.model_save_button.connect("clicked", lambda *_: on_model(self.model_entry.get_text()) if on_model else None)
-        provider_row.pack_start(self.model_save_button, False, False, 0)
-        self.providers_button = Gtk.Button(label="Providers…")
-        self.providers_button.connect("clicked", lambda *_: on_providers() if on_providers else None)
-        provider_row.pack_end(self.providers_button, False, False, 0)
-
-        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4 if self.compact else 10)
-        body.set_border_width(12 if self.compact else 18)
-        self.body = body
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        body.set_border_width(18)
         layout.pack_start(body, True, True, 0)
         meta = Gtk.Box(spacing=8)
         self.source_label = style(Gtk.Label(label="Ready"), "ss-chip")
@@ -553,43 +487,8 @@ class FloatingOverlay:
         self.pin_button.connect("toggled", self._on_pin)
         meta.pack_end(self.pin_button, False, False, 0)
         body.pack_start(meta, False, False, 0)
-        self.question = style(Gtk.Label(label="Ready for your next question"), "ss-question")
-        self.question.set_xalign(1)
-        self.question.set_justify(Gtk.Justification.RIGHT)
-        self.question.set_line_wrap(True)
-        self.question.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        self.question.set_lines(3)
-        self.question.set_ellipsize(Pango.EllipsizeMode.END)
-        self.question.set_width_chars(1)
-        self.question.set_hexpand(True)
-        self.question_button = style(Gtk.Button(), "ss-question-bubble")
-        self.question_button.set_margin_start(36)
-        self.question_button.add(self.question)
-        self.question_button.set_tooltip_text("Show the full recognized question")
-        self.question_button.connect("clicked", lambda *_: self.question_revealer.set_reveal_child(
-            not self.question_revealer.get_reveal_child()))
-        body.pack_start(self.question_button, False, False, 0)
-        self.question_revealer = Gtk.Revealer()
-        self.question_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_DOWN)
-        question_scroll = Gtk.ScrolledWindow()
-        question_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        question_scroll.set_min_content_height(100)
-        self.full_question = style(Gtk.Label(), "ss-muted")
-        self.full_question.set_xalign(0)
-        self.full_question.set_line_wrap(True)
-        self.full_question.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        self.full_question.set_selectable(True)
-        self.full_question.set_max_width_chars(60)
-        self.full_question.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
-        self.full_question.connect("button-press-event", self._on_selectable_press)
-        question_scroll.add(self.full_question)
-        self.question_revealer.add(question_scroll)
-        body.pack_start(self.question_revealer, False, False, 0)
-
         answer_meta = Gtk.Box(spacing=8)
         self.answer_label = style(Gtk.Label(label="ANSWER"), "ss-eyebrow")
-        self.answer_label.set_ellipsize(Pango.EllipsizeMode.END)
-        self.answer_label.set_max_width_chars(28)
         answer_meta.pack_start(self.answer_label, False, False, 0)
         self.provider_label = style(Gtk.Label(), "ss-muted")
         self.provider_label.set_ellipsize(Pango.EllipsizeMode.END)
@@ -602,17 +501,6 @@ class FloatingOverlay:
         # Share the metadata row rather than stealing vertical reading space in
         # compact mode. The tooltip retains the full counts when ellipsized.
         answer_meta.pack_start(self.token_usage_label, True, True, 0)
-        self.activity_button = style(Gtk.Button(label="Details"), "ss-quiet")
-        self.activity_button.set_tooltip_text("Capture and AI request status (no prompt or credentials)")
-        self.activity_button.connect("clicked", self._show_activity)
-        answer_meta.pack_end(self.activity_button, False, False, 0)
-        self.flow_label = style(Gtk.Label(), "ss-muted")
-        self.flow_label.set_xalign(0)
-        self.flow_label.set_ellipsize(Pango.EllipsizeMode.END)
-        self.flow_label.set_hexpand(True)
-        self.flow_label.set_max_width_chars(1)
-        self.flow_label.get_accessible().set_name("Live audio to AI flow")
-        body.pack_start(self.flow_label, False, False, 0)
         self.answer_stack = Gtk.Stack()
         self.answer_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
         self.answer_stack.set_vexpand(True)
@@ -633,6 +521,15 @@ class FloatingOverlay:
         self.answer.connect("button-press-event", self._on_selectable_press)
         self.answer_scroll.add(self.answer)
         self.answer_stack.add_named(self.answer_scroll, "answer")
+        # The production reader is a vertically stacked, scrollable chat feed.
+        # Keep the legacy answer widgets as an inert compatibility surface; the
+        # reader owns presentation and preserves each question/answer pair.
+        self.chat_scroll = Gtk.ScrolledWindow()
+        self.chat_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.answer_stack.add_named(self.chat_scroll, "conversation")
+        self.conversation = ConversationReader(
+            self.chat_scroll, self.pin_question, self.follow_latest,
+            lambda: self._motion_enabled, on_press=self._on_selectable_press)
         empty = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         empty.set_valign(Gtk.Align.CENTER)
         self.empty_title = Gtk.Label(label="A little space to think.")
@@ -736,14 +633,6 @@ class FloatingOverlay:
         self.latest_button.set_no_show_all(True)
         self.latest_button.connect("clicked", lambda *_: self.follow_latest())
         self.controls.pack_start(self.latest_button, False, False, 0)
-        self.answer_pause_button = style(Gtk.Button(label="Pause answer"), "ss-quiet")
-        self.answer_pause_button.set_tooltip_text("Freeze the displayed answer. Capture and provider generation may continue; Continue catches up.")
-        self.answer_pause_button.connect("clicked", self._toggle_answer_pause)
-        self.controls.pack_start(self.answer_pause_button, False, False, 0)
-        self.next_question_button = style(Gtk.Button(label="Next question"), "ss-quiet")
-        self.next_question_button.set_tooltip_text("Cancel the current live answer and move on. When viewing an older answer, show the latest instead. Capture stays on; remote billing may continue.")
-        self.next_question_button.connect("clicked", self._next_question_clicked)
-        self.controls.pack_start(self.next_question_button, False, False, 0)
         spacer = Gtk.Box()
         self.controls.pack_start(spacer, True, True, 0)
         self.copy_button = self._icon_button("edit-copy-symbolic", "Copy answer", lambda *_: self.copy_answer())
@@ -768,7 +657,7 @@ class FloatingOverlay:
         self._surface_css = Gtk.CssProvider()
         Gtk.StyleContext.add_provider_for_screen(self.window.get_screen(), self._surface_css,
                                                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
-        self.set_appearance(self.opacity, self.font_size, self.reduced_motion, theme=self.theme)
+        self.set_appearance(self.opacity, self.font_size, self.reduced_motion)
         self.render_state()
 
         self.window.connect("delete-event", self._on_delete)
@@ -781,7 +670,6 @@ class FloatingOverlay:
         # whenever geometry or reveal state changes.
         self.window.connect("map", lambda *_: self._schedule_input_shape())
         self.window.connect("size-allocate", lambda *_: self._schedule_input_shape())
-        self.question_button.connect("size-allocate", lambda *_: self._schedule_input_shape())
         self.history_revealer.connect("notify::reveal-child", lambda *_: self._schedule_input_shape())
 
         # GTK3 on Wayland derives ``xdg_toplevel.app_id`` from
@@ -794,32 +682,6 @@ class FloatingOverlay:
 
         if self.stealth:
             self._apply_plan()
-
-        self._activity_timer = self._GLib.timeout_add_seconds(1, self._activity_tick)
-
-    def _activity_tick(self):
-        if getattr(self, "_destroyed", False):
-            return False
-        self._model.state.tick(time.monotonic())
-        self._show_progress()
-        return True
-
-    def _show_progress(self):
-        paused = self._frozen_display is not None
-        self.answer_label.set_text("Display paused" if paused else self._model.state.progress_text())
-        self.answer_label.set_tooltip_text(self._model.state.diagnostic_text())
-        flow = self._model.state.flow_text()
-        self.flow_label.set_text(("Display paused · provider may continue · " if paused else "") + flow)
-        self.flow_label.set_tooltip_text(flow)
-
-    def _show_activity(self, *_args):
-        dialog = self._Gtk.MessageDialog(
-            transient_for=self.window, modal=True,
-            message_type=self._Gtk.MessageType.INFO,
-            buttons=self._Gtk.ButtonsType.CLOSE, text="Session activity")
-        dialog.format_secondary_text(self._model.state.diagnostic_text())
-        dialog.run()
-        dialog.destroy()
 
     def _icon_button(self, icon, title, callback):
         button = style(self._Gtk.Button(), "ss-quiet", "ss-icon")
@@ -984,8 +846,8 @@ class FloatingOverlay:
                     "Wayland, so the whole panel accepts input.")
         if self.cursor_blending:
             return ("Cursor blending on: the panel background passes hover and clicks "
-                    "through to the window below (X11/XWayland). Answers always accept "
-                    "selection and scrolling.")
+                    "through to the window below (X11/XWayland). Turn off to select "
+                    "and scroll the whole panel.")
         return ("Cursor blending off: the whole panel accepts clicks, selection and "
                 "scrolling. Turn on to let the background pass through.")
 
@@ -1063,17 +925,11 @@ class FloatingOverlay:
         """
         widgets = [
             getattr(self, "toolbar", None),
-            getattr(self, "question_button", None),
             getattr(self, "prompt_row", None),
             getattr(self, "controls", None),
             getattr(self, "hide_button", None),
             getattr(self, "pin_button", None),
             getattr(self, "resize_handle", None),
-            getattr(self, "activity_button", None),
-            # The answer is a reading surface, never a pass-through background.
-            getattr(self, "answer_stack", None),
-            getattr(self, "flow_label", None),
-            getattr(self, "session_expander", None),
         ]
         revealer = getattr(self, "history_revealer", None)
         if revealer is not None and revealer.get_reveal_child():
@@ -1146,48 +1002,17 @@ class FloatingOverlay:
         cr.restore()
         return False
 
-    def set_appearance(self, opacity, font_size=16, reduced_motion=False, cursor_blending=None, theme=None):
-        if theme is not None:
-            self.theme = theme
+    def set_appearance(self, opacity, font_size=16, reduced_motion=False, cursor_blending=None):
         self.opacity = parse_opacity(opacity)
         self.font_size = max(13, min(22, int(font_size)))
         self.reduced_motion = bool(reduced_motion)
         if cursor_blending is not None and bool(cursor_blending) != self.cursor_blending:
             self.set_cursor_blending(cursor_blending, notify=False)
         alpha = self.opacity if self._has_alpha else 1.0
-        from ui_theme import resolved_theme
-        light = resolved_theme(self.theme) == "light"
-        background = "248,250,253" if light else "23,23,28"
-        foreground = "#202735" if light else "#edf0f4"
-        muted = "#53647a" if light else "#abb9c9"
         self._surface_css.load_from_data((
-            f"#socket-stream-answer-panel .ss-panel, #socket-stream-answer-panel .ss-command-bar {{ background-color: rgba({background},{alpha}); }}\n"
+            f"#socket-stream-answer-panel .ss-panel, #socket-stream-answer-panel .ss-command-bar {{ background-image: linear-gradient(145deg, rgba(45,50,87,{alpha}), rgba(25,28,49,{alpha})); }}\n"
             f"#socket-stream-answer-panel .ss-answer {{ font-size: {self.font_size}px; }}\n"
-            f"#socket-stream-answer-panel label, #socket-stream-answer-panel .ss-answer, #socket-stream-answer-panel .ss-answer text {{ color: {foreground}; }}\n"
-            f"#socket-stream-answer-panel .ss-muted, #socket-stream-answer-panel .ss-transcript text {{ color: {muted}; }}\n"
-            f"#socket-stream-answer-panel entry, #socket-stream-answer-panel combobox button {{ background: {'#ffffff' if light else '#202631'}; color: {foreground}; border: 1px solid {'#b7c3d3' if light else '#465164'}; }}\n"
-            + ("#socket-stream-answer-panel button { background: #e6edf7; color: #202735; border-color: #b7c3d3; }\n"
-               "#socket-stream-answer-panel button label { color: #202735; }\n"
-               "#socket-stream-answer-panel button.ss-question-bubble { background: #e2ecfc; }\n"
-               "#socket-stream-answer-panel button.ss-primary { background: #376fc1; }\n"
-               "#socket-stream-answer-panel button.ss-primary label { color: #ffffff; }\n" if light else "")
-            + f"#socket-stream-answer-panel button:disabled, #socket-stream-answer-panel button.ss-primary:disabled {{ background-image: none; background-color: {'#eef1f6' if light else '#20252c'}; border-color: {'#d5deea' if light else '#303740'}; }}\n"
-            + f"#socket-stream-answer-panel button:disabled label {{ color: {'#9aa6b8' if light else '#74808e'}; }}\n"
         ).encode())
-        tags = self.answer.get_buffer().get_tag_table()
-        for name, color in {"strong": foreground, "heading": "#245da4" if light else "#cbe3ff",
-                            "code": "#214e86" if light else "#d0e6ff",
-                            "code_block": "#20344e" if light else "#dbe8fa",
-                            "code_language": muted, "muted": muted,
-                            "table_header": foreground, "table_row": foreground}.items():
-            tag = tags.lookup(name)
-            if tag:
-                tag.set_property("foreground", color)
-        for name in ("code_block", "code_language", "table_header", "table_row"):
-            tag = tags.lookup(name)
-            if tag:
-                tag.set_property("paragraph-background", "#e5ecf5" if light else "#171d25")
-        tags.lookup("code").set_property("background", "#e0eafa" if light else "#263348")
         settings = self._Gtk.Settings.get_default()
         animations = settings is None or settings.get_property("gtk-enable-animations")
         duration = 160 if animations and not self.reduced_motion else 0
@@ -1198,9 +1023,10 @@ class FloatingOverlay:
             context.add_class("ss-reduced-motion")
             self._cancel_fade()
             self.spinner.stop()
-        for widget in (self.question_revealer, self.history_revealer, self.answer_stack, self.history_stack):
+        for widget in (self.history_revealer, self.answer_stack, self.history_stack):
             widget.set_transition_duration(duration)
         self._motion_enabled = duration > 0
+        self.conversation.set_motion_duration(duration)
         self._update_code_size()
 
     def _create_answer_tags(self):
@@ -1586,7 +1412,7 @@ class FloatingOverlay:
         self.window.set_opacity(0.45)
 
         def tick(_widget, _clock):
-            progress = min(1.0, (self._GLib.get_monotonic_time() - start) / 140000)
+            progress = min(1.0, (self._GLib.get_monotonic_time() - start) / 160000)
             eased = 1 - (1 - progress) ** 3
             self.window.set_opacity(0.45 + 0.55 * eased)
             if progress >= 1:
@@ -1617,11 +1443,6 @@ class FloatingOverlay:
         return self.stealth
 
     # ---- content --------------------------------------------------------
-
-    def set_question(self, text):
-        text = (text or "").strip()[:12000]
-        self.question.set_text(question_title(text) or "Ready for your next question")
-        self.full_question.set_text(text)
 
     def set_answer(self, text):
         text = (text or "")[:ANSWER_LIMIT]
@@ -1661,8 +1482,11 @@ class FloatingOverlay:
             for text, tag in runs[common:]:
                 buffer.insert_with_tags_by_name(buffer.get_end_iter(), text, tag)
             self._rendered_runs = runs
-        self.answer_stack.set_visible_child_name("answer" if content.strip() else "empty")
+        self.answer_stack.set_visible_child_name(
+            "conversation" if self.conversation.card_count() else ("answer" if content.strip() else "empty"))
         self.copy_button.set_sensitive(bool(content.strip()))
+        if self.conversation.card_count():
+            return False  # The conversation reader manages its own scroll position.
         key = self._display_request
         top = getattr(self, "_scroll_top", False)
         self._scroll_top = False
@@ -1681,8 +1505,6 @@ class FloatingOverlay:
         return False
 
     def bind_state(self, state):
-        self._frozen_display = None
-        self._skip_request_id = ""
         self._model.state = state
         self.render_state()
 
@@ -1690,30 +1512,24 @@ class FloatingOverlay:
         """Render a selected pair, keeping session activity and transcript separate."""
         if provider is not None:
             self._provider = provider
-        live = self._model.state.display_snapshot()
-        if self._frozen_display is not None and self._frozen_display["session_id"] != live["session_id"]:
-            self._frozen_display = None
-        state = self._frozen_display or live
-        self.answer_pause_button.set_label("Continue answer" if self._frozen_display is not None else "Pause answer")
-        self.answer_pause_button.set_sensitive(bool(state["request_id"]))
-        engine = self._model.state.snapshot()
-        older = bool(engine["request_id"] and state["request_id"] != engine["request_id"])
-        self.next_question_button.set_sensitive(older or (
-            engine["status"] == "thinking" and engine["request_id"] != self._skip_request_id
-            and (self._on_next_question is not None or self._child is not None)))
+        state = self._model.state.display_snapshot()
         key = (state["session_id"], state["request_id"])
-        if key != self._display_request:
+        key_changed = key != self._display_request
+        if key_changed:
             self._display_request = key
             self._scroll_top = True
-            self.question_revealer.set_reveal_child(False)
             self._raw_answer = ""
             self._rendered_runs = []
             self.answer.get_buffer().set_text("")
             self.answer_stack.set_visible_child_name("empty")
-        question = state["question_display"] or state["question"]
-        self.set_question(question)
-        self.question.set_text(question_title(question, state["answer"]) or "Ready for your next question")
         self.set_answer(state["answer"])
+        self.conversation.update(self._model.state.history(),
+                                 pinned_id=state.get("request_id") if state.get("pinned") else "",
+                                 session_id=state.get("session_id", ""))
+        if self.conversation.card_count():
+            self.answer_stack.set_visible_child_name("conversation")
+            if state.get("pinned") and key_changed:
+                self.conversation.jump(state["request_id"])
         sources = {"screen": "Screen", "accessibility": "Accessibility", "ocr": "Local OCR",
                    "microphone": "Microphone", "playback": "System audio", "file": "Imported",
                    "manual": "Typed question"}
@@ -1723,7 +1539,7 @@ class FloatingOverlay:
         usage = state.get("token_usage", "Cache usage not reported")
         self.token_usage_label.set_text(usage)
         self.token_usage_label.set_tooltip_text(usage)
-        session_status = live["session_status"]
+        session_status = state["session_status"]
         is_audio = self._model.snapshot()["source"] in ("microphone", "playback")
         status = {"idle": "Ready", "observing": "Listening" if is_audio else "Reading screen",
                   "thinking": "Answering", "ready": "Listening" if is_audio else "Ready",
@@ -1736,7 +1552,6 @@ class FloatingOverlay:
         else:
             self.spinner.stop()
         self.answer_label.set_text("PINNED ANSWER" if state["pinned"] else "ANSWER")
-        self._show_progress()
         self._syncing_pin = True
         self.pin_button.set_active(state["pinned"])
         self.pin_button.set_label("Pinned" if state["pinned"] else "Pin question")
@@ -1858,60 +1673,10 @@ class FloatingOverlay:
 
     # ---- controls -------------------------------------------------------
 
-    def _toggle_answer_pause(self, *_args):
-        if self._frozen_display is None:
-            view = self._model.state.display_snapshot()
-            if not view["request_id"]:
-                return
-            self._frozen_display = view
-        else:
-            self._frozen_display = None
-        self.render_state()
-
-    def _next_question_clicked(self, *_args):
-        view = self._model.state.snapshot()
-        selected = self._frozen_display or self._model.state.display_snapshot()
-        if view["request_id"] and selected["request_id"] != view["request_id"]:
-            self._frozen_display = None
-            self._model.state.follow_latest()
-            self.render_state()
-            return
-        if view["status"] != "thinking" or view["request_id"] == self._skip_request_id:
-            return
-        self._skip_request_id = view["request_id"]
-        self._frozen_display = None
-        try:
-            if self._on_next_question is not None:
-                sent = self._on_next_question()
-            elif self._child is not None and self._child.stdin is not None:
-                self._child.stdin.write("next-question\n")
-                self._child.stdin.flush()
-                sent = True
-            else:
-                sent = False
-        except (OSError, ValueError):
-            sent = False
-        if sent is False:
-            self._skip_request_id = ""
-            self.set_status("Could not cancel the current answer")
-        self.render_state()
-
-    def scroll_answer(self, direction):
-        """Scroll one readable page without changing the selected answer."""
-        adjustment = self.answer_scroll.get_vadjustment()
-        step = max(40.0, adjustment.get_page_size() * 0.8)
-        maximum = max(adjustment.get_lower(), adjustment.get_upper() - adjustment.get_page_size())
-        adjustment.set_value(max(adjustment.get_lower(), min(maximum, adjustment.get_value() + direction * step)))
-        return True
-
     def _on_compact(self, button):
-        self.session_expander.set_expanded(not button.get_active())
         self.compact = button.get_active()
-        self.body.set_spacing(4 if self.compact else 10)
-        self.body.set_border_width(12 if self.compact else 18)
         if self.compact:
             self.history_button.set_active(False)
-            self.question_revealer.set_reveal_child(False)
         self.window.resize(*(COMPACT_PANEL_SIZE if self.compact else PANEL_SIZE))
 
     def _on_delete(self, *_args):
@@ -1976,9 +1741,6 @@ class FloatingOverlay:
         if getattr(self, "_destroyed", False):
             return
         self._destroyed = True
-        if getattr(self, "_activity_timer", None) is not None:
-            self._GLib.source_remove(self._activity_timer)
-            self._activity_timer = None
         self._model.state.stop()
         self._terminate_child()
         self._on_drag_release(None, None)

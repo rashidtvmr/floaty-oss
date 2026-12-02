@@ -3,22 +3,19 @@
 //! discards pending speech; Resume starts a fresh audio stream. With
 //! --read-screen, a parallel reader keeps the latest screen text (and, for
 //! OpenAI-compatible providers, a screenshot for model vision) so spoken and
-//! manually typed questions are answered with on-screen context. New stable
-//! screen questions also dispatch independently, without interrupting answers.
+//! manually typed questions are answered with on-screen context.
 use crate::live_events::Emitter;
-use crate::live_observe::{
-    ScreenReader, a11y_options, bound_context, compose_prompt, plausible_question,
+use crate::live_observe::{ScreenReader, a11y_options, bound_context, compose_prompt};
+use crate::turn_gate::{
+    SpeechRole, SpokenTranscript, TurnGate, clean_spoken_segment_bounded, with_spoken_context,
 };
-use crate::turn_gate::{SpeechRole, TurnGate};
 use socket_stream_core::ai::{
     ApiEvent, MAX_IMAGE_BYTES, Provider, TokenUsage, stream_answer_with_meta_vision,
 };
-use socket_stream_core::context::Deduplicator;
-use std::collections::VecDeque;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -30,6 +27,45 @@ const MAX_TEXT: usize = 8000;
 const MAX_CONTROL_LINE: usize = 9_000;
 /// Longest manual question accepted over stdin after the "question " prefix.
 const MAX_MANUAL_QUESTION: usize = 8_000;
+const SPEECH_IDLE: Duration = Duration::from_millis(900);
+const SPEECH_MAX_WAIT: Duration = Duration::from_secs(8);
+const MAX_ARCHIVE_AUDIO_BYTES: u64 = 16_000 * 2 * 60 * 60 * 2;
+
+fn create_archive(parent: &Path) -> Result<(std::fs::File, std::fs::File, PathBuf), String> {
+    if !parent.is_absolute() || !parent.is_dir() {
+        return Err("Choose an existing absolute folder for the session archive.".into());
+    }
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("socketstream-session-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder
+        .tempdir_in(parent)
+        .map_err(|_| "Cannot create a private session archive folder.")?;
+    let audio = dir.path().join("audio.s16le");
+    let events = dir.path().join("conversation.jsonl");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let audio = options
+        .open(&audio)
+        .map_err(|_| "Cannot create session audio file.")?;
+    let log = options
+        .open(events)
+        .map_err(|_| "Cannot create session conversation file.")?;
+    Ok((log, audio, dir.keep()))
+}
+
+fn speech_due(first: Instant, now: Instant) -> Instant {
+    (now + SPEECH_IDLE).min(first + SPEECH_MAX_WAIT)
+}
 
 fn option(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|p| p[0] == flag).map(|p| p[1].clone())
@@ -123,6 +159,7 @@ enum SpeechEvent {
     Ready,
     Partial(String),
     Final(String),
+    Checkpoint,
 }
 
 fn parse_event(bytes: &[u8]) -> Result<SpeechEvent, String> {
@@ -136,6 +173,7 @@ fn parse_event(bytes: &[u8]) -> Result<SpeechEvent, String> {
         Some("ready") => Ok(SpeechEvent::Ready),
         Some("partial") => Ok(SpeechEvent::Partial(text.into())),
         Some("final") => Ok(SpeechEvent::Final(text.into())),
+        Some("checkpoint") => Ok(SpeechEvent::Checkpoint),
         _ => Err("Built-in Moonshine failed; verify the speech runtime and model.".into()),
     }
 }
@@ -248,6 +286,7 @@ impl SpeechSession {
         device: &str,
         generation: u64,
         tx: mpsc::Sender<(u64, Result<SpeechEvent, String>)>,
+        archive_audio: Option<&std::fs::File>,
     ) -> Result<Self, String> {
         let executable = root.join(
             "target/native-helpers/moonshine/socket_stream_moonshine/socket_stream_moonshine",
@@ -280,6 +319,11 @@ impl SpeechSession {
             return Err("Moonshine did not initialize correctly.".into());
         }
         // No device is opened until the local model is ready.
+        let archive = archive_audio
+            .map(std::fs::File::try_clone)
+            .transpose()
+            .map_err(|_| "Cannot access session audio file.")?
+            .map(tokio::fs::File::from_std);
         let mut cmd = capture_command(root, source, device).await?;
         let mut capture = child(cmd.stdin(Stdio::null()).stdout(Stdio::piped()))?;
         let mut audio = capture.stdout.take().ok_or("Missing audio pipe.")?;
@@ -292,14 +336,20 @@ impl SpeechSession {
         let pump_tx = tx.clone();
         session.tasks.push(tokio::spawn(async move {
             // Tokio copy uses a fixed buffer; OS pipes provide backpressure.
-            let _ = tokio::io::copy(&mut audio, &mut input).await;
+            let reason = match archive {
+                Some(mut file) => {
+                    match archive_audio_stream(&mut audio, &mut input, &mut file).await {
+                        Ok(()) => "Audio input stopped; check the device and OS permission.",
+                        Err(reason) => reason,
+                    }
+                }
+                None => {
+                    let _ = tokio::io::copy(&mut audio, &mut input).await;
+                    "Audio input stopped; check the device and OS permission."
+                }
+            };
             drop(input);
-            let _ = pump_tx
-                .send((
-                    generation,
-                    Err("Audio input stopped; check the device and OS permission.".into()),
-                ))
-                .await;
+            let _ = pump_tx.send((generation, Err(reason.into()))).await;
         }));
         session.tasks.push(tokio::spawn(async move {
             loop {
@@ -327,11 +377,54 @@ impl SpeechSession {
     }
 }
 
+async fn archive_audio_stream(
+    audio: &mut (impl tokio::io::AsyncRead + Unpin),
+    input: &mut (impl tokio::io::AsyncWrite + Unpin),
+    file: &mut tokio::fs::File,
+) -> Result<(), &'static str> {
+    let mut written = file
+        .metadata()
+        .await
+        .map_err(|_| "Cannot read session audio size.")?
+        .len();
+    let mut buffer = [0_u8; 4096];
+    loop {
+        let count = audio
+            .read(&mut buffer)
+            .await
+            .map_err(|_| "Cannot read capture stream.")?;
+        if count == 0 {
+            return Ok(());
+        }
+        written += count as u64;
+        if written > MAX_ARCHIVE_AUDIO_BYTES {
+            return Err("Session archive reached its audio size limit; start a new session.");
+        }
+        file.write_all(&buffer[..count])
+            .await
+            .map_err(|_| "Cannot write session audio.")?;
+        file.flush()
+            .await
+            .map_err(|_| "Cannot flush session audio.")?;
+        input
+            .write_all(&buffer[..count])
+            .await
+            .map_err(|_| "Cannot send audio to speech worker.")?;
+    }
+}
+
 #[derive(Default)]
 struct Transcript {
-    lines: VecDeque<String>,
+    /// Full ordered, bounded history of finalized speech. Persists across
+    /// pause/resume so follow-up questions can resolve against earlier speech;
+    /// discarded only when the session ends.
+    spoken: SpokenTranscript,
+    /// Finalized speech since the last answered question; the current utterance.
     pending: String,
     last_final: Option<String>,
+    /// The assistant's last generated answer, kept only as an echo filter so
+    /// captured TTS/playback of our own answer never enters the spoken history.
+    last_answer: Option<String>,
 }
 
 impl Transcript {
@@ -341,9 +434,10 @@ impl Transcript {
             return false;
         }
         self.last_final = Some(text.to_owned());
-        self.lines.push_back(text.to_owned());
-        while self.lines.len() > 20 || self.lines.iter().map(String::len).sum::<usize>() > 24_000 {
-            self.lines.pop_front();
+        if !self.spoken.finalize(text, self.last_answer.as_deref()) {
+            // Empty after cleaning, a captured echo of our own answer, or a
+            // duplicate final: never becomes part of the pending question.
+            return false;
         }
         if !self.pending.is_empty() {
             self.pending.push(' ');
@@ -362,13 +456,21 @@ impl Transcript {
     }
 
     fn display(&self, partial: &str) -> String {
-        self.lines
-            .iter()
-            .map(String::as_str)
+        self.spoken
+            .segments()
             .chain(std::iter::once(partial))
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// Ordered context includes setup and constraints that did not trigger an answer.
+    fn context(&self) -> Option<String> {
+        self.spoken.context()
+    }
+
+    fn remember_answer(&mut self, answer: &str) {
+        self.last_answer = Some(answer.chars().take(MAX_TEXT).collect::<String>());
     }
 }
 
@@ -377,7 +479,6 @@ struct AnswerView {
     text: String,
     done: bool,
     failed: bool,
-    error: Option<String>,
     usage: Option<TokenUsage>,
 }
 
@@ -433,10 +534,6 @@ fn start_answer(
         tx.send_modify(|view| {
             view.done = true;
             view.failed = result.is_err();
-            view.error = result
-                .as_ref()
-                .err()
-                .map(|error| error.to_string().chars().take(500).collect());
         });
     });
     (AnswerTask(task), rx)
@@ -463,10 +560,8 @@ fn controls() -> mpsc::Receiver<String> {
             // Forward pause/resume/stop/read-screen and bounded "question …"
             // lines; anything else is ignored so stray input cannot kill the
             // session.
-            let recognized = matches!(
-                line.as_str(),
-                "pause" | "resume" | "stop" | "read-screen" | "next-question"
-            ) || line.starts_with("question ")
+            let recognized = matches!(line.as_str(), "pause" | "resume" | "stop" | "read-screen")
+                || line.starts_with("question ")
                 || line.starts_with("speaker ");
             if recognized && tx.blocking_send(line).is_err() {
                 break;
@@ -476,7 +571,9 @@ fn controls() -> mpsc::Receiver<String> {
     rx
 }
 
-/// Read the screen once for context and automatic/manual question detection.
+/// Read the screen once and deliver the outcome. Automatic interval reads
+/// only carry context; manual reads (from the panel's Capture button) become
+/// questions in the session loop.
 fn deliver_read(
     reader: &mut ScreenReader,
     updates: &tokio::sync::mpsc::UnboundedSender<ScreenUpdate>,
@@ -499,7 +596,7 @@ fn deliver_read(
             }
         }
         Reading::Nothing => ScreenUpdate {
-            display: "No focused readable question window. Focus the question window; enable accessibility or opt-in OCR if needed.".into(),
+            display: String::new(),
             context: String::new(),
             source: "system",
             status: "unavailable",
@@ -654,6 +751,16 @@ async fn run_session(
         return Err("--source must be microphone or system.".into());
     }
     let device = option(args, "--device").unwrap_or_else(|| "default".into());
+    // Explicit CLI export only: the caller owns the stdout destination. Keep
+    // individual recognizer segments (including ones the turn gate suppresses).
+    let archive_parent = option(args, "--session-archive");
+    if has(args, "--session-archive")
+        && archive_parent
+            .as_deref()
+            .is_none_or(|p| p.starts_with("--"))
+    {
+        return Err("--session-archive requires a folder.".into());
+    }
     let role =
         SpeechRole::parse(&option(args, "--speaker-role").unwrap_or_else(|| "practice".into()))?;
     let mut turn_gate = TurnGate::new(role);
@@ -673,6 +780,23 @@ async fn run_session(
         a11y_options(args)?;
     }
     let root = socket_stream_core::paths::project_root();
+    let archive = archive_parent
+        .as_deref()
+        .map(|parent| create_archive(Path::new(parent)))
+        .transpose()?;
+    let archive_audio = if let Some((events, audio, folder)) = archive {
+        emitter.archive_to(events);
+        emitter.send(
+            "session_archive",
+            "system",
+            None,
+            Some(&folder.to_string_lossy()),
+        )?;
+        Some(audio)
+    } else {
+        None
+    };
+    let export_segments = has(args, "--export-transcript") || archive_audio.is_some();
     let mut control = controls();
     let (tx, mut events) = mpsc::channel(32);
     let (mut screen_updates, reader_signals) = if read_screen {
@@ -700,25 +824,14 @@ async fn run_session(
     let mut answer_sent = 0;
     let mut request = 0_u64;
     let mut due: Option<Instant> = None;
+    let mut first_final = None;
+    let mut checkpoint = false;
+    let mut provisional_until: Option<Instant> = None;
     let mut interrupt = Box::pin(tokio::signal::ctrl_c());
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|_| "Cannot install audio stop handler.")?;
     emitter.send("session_started", label, None, None)?;
-    let mut screen_dedup = Deduplicator::new(64);
-    emitter.send(
-        "speech_status",
-        label,
-        None,
-        Some(match turn_gate.role {
-            SpeechRole::Interviewee => {
-                "My answers mode · automatic replies suppressed; choose Solo practice"
-            }
-            SpeechRole::Unknown => "Mixed/unknown mode · manual Send only",
-            SpeechRole::Interviewer => "Question mode · waiting for finalized questions",
-            SpeechRole::Practice => "Solo practice · waiting for finalized speech",
-        }),
-    )?;
     // Start one manual request. A typed question gets the latest screen text
     // as context; a manual capture's read IS the question, so no extra
     // context is added. Vision frames are attached when the provider can use
@@ -726,17 +839,21 @@ async fn run_session(
     macro_rules! start_manual {
         ($text:expr, $source:expr, $with_context:expr) => {{
             manual_number += 1;
+            provisional_until = None;
             answer_id = format!("manual-{manual_number}");
             emitter.send("question_detected", $source, Some(&answer_id), Some(&$text))?;
             emitter.send("answer_started", $source, Some(&answer_id), None)?;
             let question_prompt = turn_gate.manual(&$text);
+            // A typed question or manual capture in an audio session can refer
+            // to earlier speech ("what does that mean?"), so add the ordered
+            // finalized transcript as bounded, clearly labeled context.
+            let question_prompt = with_spoken_context(&question_prompt, transcript.context());
             let prompt = if $with_context {
                 compose_prompt(&question_prompt, Some(&screen_context))
             } else {
                 question_prompt
             };
             let image = vision_frame(&provider, screen_frame.as_deref());
-            emitter.send("ai_input", $source, Some(&answer_id), Some(&prompt))?;
             let (task, rx) = start_answer(provider.clone(), prompt, image);
             answer_task = Some(task);
             answer_rx = rx;
@@ -747,7 +864,15 @@ async fn run_session(
         // Startup remains cancellable: no capture survives a cancelled future.
         let startup = async {
             if starting {
-                SpeechSession::start(&root, &source, &device, generation, tx.clone()).await
+                SpeechSession::start(
+                    &root,
+                    &source,
+                    &device,
+                    generation,
+                    tx.clone(),
+                    archive_audio.as_ref(),
+                )
+                .await
             } else {
                 std::future::pending().await
             }
@@ -774,6 +899,9 @@ async fn run_session(
                         transcript.pending.clear();
                         manual_pending = None;
                         due = None;
+                        first_final = None;
+                        checkpoint = false;
+                        provisional_until = None;
                         let _ = reader_signals.send(ReaderSignal::Pause);
                         emitter.send("session_paused", label, None, None)?;
                     }
@@ -786,16 +914,6 @@ async fn run_session(
                     }
                     Some("read-screen") => {
                         let _ = reader_signals.send(ReaderSignal::Read);
-                    }
-                    Some("next-question") if !paused => {
-                        if answer_task.take().is_some() {
-                            emitter.send("answer_cancelled", label, Some(&answer_id), None)?;
-                        }
-                        if let Some(text) = manual_pending.take() {
-                            start_manual!(text, "manual", true);
-                        } else if !transcript.pending.is_empty() {
-                            due = Some(Instant::now());
-                        }
                     }
                     Some(line) if line.starts_with("question ") => match control_line(line) {
                         Some(Ok(Control::Question(text))) => {
@@ -823,6 +941,9 @@ async fn run_session(
                             transcript.pending.clear();
                             transcript.last_final = None;
                             due = None;
+                            first_final = None;
+                            checkpoint = false;
+                            provisional_until = None;
                         }
                         Some(Err(message)) => emitter.send("error", "system", None, Some(&message))?,
                         _ => {}
@@ -836,12 +957,10 @@ async fn run_session(
                 if status == "ok" && !context.trim().is_empty() {
                     screen_context = context;
                     warned_screen = false;
-                } else {
-                    screen_context.clear();
                 }
-                // Never retain a screenshot from an earlier read after a new
-                // text-only or failed read.
-                screen_frame = frame;
+                if frame.is_some() {
+                    screen_frame = frame;
+                }
                 if status == "ok" {
                     emitter.send_screen_read(source, "ok", &display)?;
                 } else if manual || !warned_screen {
@@ -849,17 +968,6 @@ async fn run_session(
                     warned_screen = true;
                     if manual {
                         emitter.send("error", "system", None, Some(&display))?;
-                    }
-                }
-                // Selected screen capture must work independently of speech.
-                // Learn volatility while busy, but never replace an active
-                // answer or consume the signature until dispatch is possible.
-                if !manual && status == "ok" && plausible_question(&screen_context) {
-                    let (signature, stable) = screen_dedup.observe(&screen_context);
-                    if stable && screen_dedup.is_new(signature) && answer_task.is_none() && !paused {
-                        screen_dedup.remember(signature);
-                        let text = screen_context.clone();
-                        start_manual!(text, source, false);
                     }
                 }
                 // A manual capture becomes a question: the read itself is the
@@ -881,15 +989,26 @@ async fn run_session(
                 if epoch != generation || paused { continue; }
                 match event? {
                     SpeechEvent::Partial(text) => {
-                        if !text.is_empty() && !transcript.pending.is_empty() { due = Some(Instant::now() + Duration::from_millis(900)); }
+                        if !text.is_empty() && !checkpoint && let Some(first) = first_final {
+                            due = Some(speech_due(first, Instant::now()));
+                        }
                         emitter.send("transcript_updated", label, None, Some(&transcript.display(&text)))?;
-                        emitter.send("speech_status", label, None, Some("Transcribing · waiting for a speech pause"))?;
                     }
                     SpeechEvent::Final(text) => {
+                        if export_segments && !text.trim().is_empty() {
+                            emitter.send("transcript_final", label, None, Some(&text))?;
+                        }
                         if transcript.finalize(&text) {
-                            due = Some(Instant::now() + Duration::from_millis(900));
+                            let now = Instant::now();
+                            let first = *first_final.get_or_insert(now);
+                            if !checkpoint { due = Some(speech_due(first, now)); }
                             emitter.send("transcript_updated", label, None, Some(&transcript.display("")))?;
-                            emitter.send("speech_status", label, None, Some("Final speech received · checking request gate"))?;
+                        }
+                    }
+                    SpeechEvent::Checkpoint => {
+                        if !transcript.pending.is_empty() {
+                            checkpoint = true;
+                            due = Some(Instant::now());
                         }
                     }
                     SpeechEvent::Ready => {}
@@ -897,28 +1016,38 @@ async fn run_session(
             }
             _ = tokio::time::sleep_until(due.unwrap_or_else(|| Instant::now() + Duration::from_secs(3600))),
                 if due.is_some() && answer_task.is_none() && !paused => {
-                let prompt = std::mem::take(&mut transcript.pending);
+                // Clean the utterance too: leading fillers ("um, how do I ...")
+                // would otherwise defeat question-prefix detection in the gate.
+                let prompt = clean_spoken_segment_bounded(&std::mem::take(&mut transcript.pending), MAX_TEXT);
+                let forced = std::mem::take(&mut checkpoint)
+                    || first_final.is_some_and(|first| Instant::now() >= first + SPEECH_MAX_WAIT);
+                let received = first_final.take().unwrap_or_else(Instant::now);
                 due = None;
-                if prompt.chars().filter(|c| c.is_alphabetic()).count() < 3 {
-                    emitter.send("speech_status", label, None, Some("Not sent · speech too short"))?;
-                    continue;
-                }
-                let Some(permitted_prompt) = turn_gate.speech(&prompt) else {
-                    let reason = match turn_gate.role {
-                        SpeechRole::Interviewee => "Not sent · My answers mode; choose Solo practice to answer your speech",
-                        SpeechRole::Unknown => "Not sent · Mixed/unknown mode; use manual Send",
-                        _ => "Not sent · no new question detected",
-                    };
-                    emitter.send("speech_status", label, None, Some(reason))?;
-                    continue;
-                };
+                if prompt.chars().filter(|c| c.is_alphabetic()).count() < 3 { continue; }
+                // Turn/gate decisions use the raw utterance only. The ordered
+                // finalized transcript is attached afterwards as untrusted,
+                // labeled context so follow-ups resolve across segments and
+                // pause boundaries instead of being treated as isolated snippets.
+                let continuation = provisional_until.take().is_some_and(|until| received <= until);
+                let (permitted_prompt, refined) = if continuation {
+                    if let Some(refinement) = turn_gate.continuation(&prompt) {
+                        (refinement, true)
+                    } else if let Some(new_task) = turn_gate.speech(&prompt) {
+                        (new_task, false)
+                    } else { continue; }
+                } else if let Some(new_task) = turn_gate.speech(&prompt) {
+                    (new_task, false)
+                } else { continue; };
+                if forced { provisional_until = Some(Instant::now() + Duration::from_secs(15)); }
+                let permitted_prompt =
+                    with_spoken_context(&permitted_prompt, transcript.context());
                 request += 1;
                 answer_id = format!("spoken-{request}");
-                emitter.send("question_detected", label, Some(&answer_id), Some(&prompt))?;
+                let display = if refined { format!("Refining with additional context: {prompt}") } else { prompt };
+                emitter.send("question_detected", label, Some(&answer_id), Some(&display))?;
                 emitter.send("answer_started", label, Some(&answer_id), None)?;
                 let context_prompt = compose_prompt(&permitted_prompt, Some(&screen_context));
                 let image = vision_frame(&provider, screen_frame.as_deref());
-                emitter.send("ai_input", label, Some(&answer_id), Some(&context_prompt))?;
                 let (task, rx) = start_answer(provider.clone(), context_prompt, image);
                 answer_task = Some(task);
                 answer_rx = rx;
@@ -937,8 +1066,12 @@ async fn run_session(
                     }
                     if !view.failed {
                         turn_gate.completed(&view.text);
+                        // Remember the answer only as an echo filter: a TTS or
+                        // playback copy captured by a system-audio source must
+                        // never be recorded as new speech or trigger a reply.
+                        transcript.remember_answer(&view.text);
                     }
-                    if view.failed { emitter.send("error", "provider", Some(&answer_id), Some(view.error.as_deref().unwrap_or("AI provider failed; check endpoint, credentials and model.")))?; }
+                    if view.failed { emitter.send("error", "provider", Some(&answer_id), Some("AI provider failed; check endpoint, credentials and model."))?; }
                     else { emitter.send("answer_completed", label, Some(&answer_id), None)?; }
                     answer_task = None;
                     // Start a queued manual request once the current answer
@@ -965,6 +1098,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn archive_requires_an_existing_absolute_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(create_archive(Path::new("relative")).is_err());
+        assert!(create_archive(&dir.path().join("missing")).is_err());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn archive_audio_at_limit_rejects_new_pcm() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(MAX_ARCHIVE_AUDIO_BYTES).unwrap();
+        let mut file = tokio::fs::File::from_std(file);
+        let mut bytes = &b"\x01\x00"[..];
+        let mut forwarded = Vec::new();
+        let error = archive_audio_stream(&mut bytes, &mut forwarded, &mut file)
+            .await
+            .unwrap_err();
+        assert!(error.contains("audio size limit"));
+        assert!(forwarded.is_empty());
+        assert_eq!(
+            file.metadata().await.unwrap().len(),
+            MAX_ARCHIVE_AUDIO_BYTES
+        );
+    }
+
+    #[test]
+    fn continuous_updates_cannot_extend_the_first_final_deadline() {
+        let first = Instant::now();
+        assert_eq!(speech_due(first, first), first + SPEECH_IDLE);
+        assert_eq!(
+            speech_due(first, first + Duration::from_secs(7)),
+            first + Duration::from_millis(7900)
+        );
+        assert_eq!(
+            speech_due(first, first + Duration::from_secs(20)),
+            first + SPEECH_MAX_WAIT
+        );
+    }
+
+    #[test]
     fn transcript_deduplicates_finals_and_bounds_history_and_pending() {
         let mut t = Transcript::default();
         assert!(t.finalize("How does binary search work?"));
@@ -978,7 +1151,37 @@ mod tests {
             t.finalize(&format!("{n} {}", "é".repeat(8000)));
         }
         assert!(t.pending.chars().count() <= MAX_TEXT);
-        assert!(t.lines.iter().map(String::len).sum::<usize>() <= 24_000);
+        let stored: String = t.spoken.segments().collect();
+        assert!(stored.chars().count() <= 24_000);
+    }
+
+    #[test]
+    fn transcript_context_includes_setup_across_completed_turns_and_pause() {
+        let mut t = Transcript::default();
+        assert!(t.finalize("The input is a sorted list. Use constant extra space."));
+        // Non-question setup is still available after clearing the pending turn.
+        t.pending.clear();
+        assert!(t.finalize("Implement binary search in Rust."));
+        let context = t.context().expect("ordered transcript context");
+        assert!(context.contains("1. The input is a sorted list. Use constant extra space."));
+        assert!(context.contains("2. Implement binary search in Rust."));
+        assert!(t.finalize("Now explain big-O."));
+        let next = t.context().expect("next context");
+        assert!(next.contains("constant extra space"));
+        assert!(next.contains("3. Now explain big-O."));
+    }
+
+    #[test]
+    fn transcript_filters_fillers_and_captured_answer_echoes() {
+        let mut t = Transcript::default();
+        assert!(t.finalize("um how does a hash map work uh [inaudible]"));
+        let stored: Vec<&str> = t.spoken.segments().collect();
+        assert_eq!(stored, ["how does a hash map work"]);
+        t.remember_answer("A hash map stores key value pairs.");
+        // A TTS echo of our own answer is not recorded as new speech.
+        assert!(!t.finalize("A hash map stores key value pairs."));
+        let stored: Vec<&str> = t.spoken.segments().collect();
+        assert_eq!(stored, ["how does a hash map work"]);
     }
 
     #[tokio::test]

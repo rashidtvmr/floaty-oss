@@ -27,6 +27,34 @@ No vision LLM is required for the OCR path; it works by sending extracted text.
 
 ## Try it
 
+### Prebuilt desktop packages
+
+Download the macOS or Linux package and its SHA-256 file from the repository's
+**Releases** page. For an unpublished build, use **Actions → Desktop installers**
+and download the artifact from a successful run. Local rebuilds put the same
+archives and SHA-256 files in `dist/`; the binaries are not checked into Git.
+
+- **macOS 15+, Apple silicon:** verify the ZIP with `shasum -a 256 -c <file.zip.sha256>`, then double-click the ZIP, move `SocketStream.app` to `~/Applications`, and open it. The workflow build is not notarized. If macOS blocks it, you can build a locally signed copy from source instead with `./scripts/build-macos-app.sh`. Grant only the permissions for the features you use.
+- **Linux x86-64:** verify with `sha256sum -c <file.tar.gz.sha256>`, then run `tar -xzf <file.tar.gz>`. In the extracted directory, run `./check-dependencies.sh` and then `./socket_stream`. On Debian/Ubuntu, `./install-dependencies-debian.sh` installs missing desktop dependencies.
+
+To create the archives locally, run `./scripts/package-macos.sh` on an Apple
+silicon Mac. On Linux x86-64 with Rust, Zig and `cargo-zigbuild` installed, run
+`python3 scripts/build-moonshine.py`, then `./scripts/build-linux-release.sh x86_64`.
+
+To publish, push a new version tag from the commit you want to release:
+
+```sh
+git tag -a v0.1.0 -m "SocketStream v0.1.0"
+git push origin v0.1.0
+```
+
+The workflow publishes only after both packages pass their checks. A tag like
+`v0.1.0-rc.1` creates a prerelease. Manual runs build without publishing. If
+uploading fails and leaves an incomplete draft, inspect it before deleting the
+draft and rerunning the failed job; the workflow never overwrites a release.
+
+### From source
+
 - Install Rust stable. macOS OCR uses Apple's built-in Vision framework; no Tesseract needed. Linux OCR uses distro Tesseract plus AT-SPI2/GTK Python bindings.
 - `cargo test`
 - `cargo run -p socket_stream -- doctor`
@@ -80,9 +108,38 @@ Contributions welcome. Actual lightweight native UI shells are AppKit and GTK3; 
 ## Built-in streaming speech
 
 Choose **Listen · Moonshine** on macOS or **Listen to audio** on Linux. The app
-bundles local English speech recognition and streams finalized speech to your
-selected AI provider. Microphone/system playback selection, rolling transcripts,
-Pause/Resume and Stop are integrated into the answer panel.
+bundles local English speech recognition. For each permitted audio answer, it
+sends text—not raw audio—to the selected AI provider. The request includes
+recent finalized speech in order, so requirements spoken before the question
+can inform the answer. The transcript stays in memory, is bounded, and is
+discarded at the end of the session. Microphone/system playback selection,
+rolling transcripts, Pause/Resume and Stop are integrated into the answer panel.
+Moonshine checkpoints the recognizer every ten seconds without reopening the
+audio device. Finalized speech waits at most eight seconds for a quiet gap when
+no answer is running. A nearby continuation of a checkpointed task can produce
+a new refinement below the original; existing replies aren't overwritten.
+
+To explicitly export an authorized Moonshine session's text from the CLI, use
+a new private file outside the repository. The stream contains finalized speech,
+questions and streamed answers, and can also include screen/provider context
+if those features are enabled. Get consent from everyone being transcribed.
+Raw audio is not included in this text-only export.
+
+```sh
+(umask 077; set -C; ./socket_stream audio-live --authorized --source microphone --export-transcript > "$HOME/socketstream-session.jsonl")
+```
+
+For audio as well, opt in to **Save audio, transcript and answers locally** in
+the macOS/Linux listening dialog, or use `audio-live --stt moonshine --authorized
+--session-archive /absolute/folder`. Each session creates a private subfolder
+with `conversation.jsonl` and `audio.s16le`. Pauses are excluded. Listening
+ends if the archive reaches its two-hour audio or 32 MiB conversation limit.
+The files remain until deleted. Choose a private local folder, not a synced or
+network folder. To make a playable WAV, run:
+
+```sh
+ffmpeg -f s16le -ar 16000 -ac 1 -i audio.s16le session.wav
+```
 See [build instructions and tested platform limits](docs/MOONSHINE.md).
 
 ## Linux reading workspace

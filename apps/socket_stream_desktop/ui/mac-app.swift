@@ -527,10 +527,17 @@ final class NonActivatingAnswerPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+private final class IndigoSurface: NSView {
+    override func draw(_ dirtyRect: NSRect) {
+        let top = NSColor(srgbRed: 0.18, green: 0.20, blue: 0.34, alpha: 1)
+        let bottom = NSColor(srgbRed: 0.09, green: 0.10, blue: 0.18, alpha: 1)
+        NSGradient(starting: top, ending: bottom)?.draw(in: bounds, angle: -55)
+    }
+}
+
 final class AnswerPanel: NSObject, NSWindowDelegate {
     let panel: NonActivatingAnswerPanel
     private let statusLabel: NSTextField
-    private let questionLabel: NSTextField
     private let answerView: NSTextView
     private let answerScroll: NSScrollView
     private let apiView: NSTextView
@@ -551,8 +558,10 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
     private(set) var running = false
     /// Mirrors the last state applied to the widgets so a stream of deltas does
     /// not rebuild the whole text view on every event.
-    private var lastQuestion = ""
     private var lastAnswer = ""
+    private var chatRequest = ""
+    private var chatRanges: [Int] = []
+    private var chatAnswerStart = 0
     private var lastAPI = ""
 
     var onStop: (() -> Void)?
@@ -590,19 +599,18 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
         statusLabel.lineBreakMode = .byTruncatingTail
         statusLabel.setAccessibilityIdentifier("panel-status")
 
-        questionLabel = NSTextField(wrappingLabelWithString: "No question detected yet")
-        questionLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
-        questionLabel.maximumNumberOfLines = 4
-        questionLabel.lineBreakMode = .byTruncatingTail
-        questionLabel.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-        questionLabel.setAccessibilityIdentifier("panel-question")
-
         answerView = NSTextView(frame: NSRect(x: 0, y: 0, width: 480, height: 200))
         answerView.isEditable = false
         answerView.isSelectable = true
         answerView.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
         answerView.textContainerInset = NSSize(width: 4, height: 4)
-        answerView.string = "The model answer appears here."
+        answerView.isVerticallyResizable = true
+        answerView.isHorizontallyResizable = false
+        answerView.autoresizingMask = [.width]
+        answerView.textContainer?.widthTracksTextView = true
+        answerView.textContainer?.containerSize = NSSize(width: 480, height: CGFloat.greatestFiniteMagnitude)
+        answerView.string = "No question detected yet"
+        answerView.setAccessibilityLabel("Conversation: question followed by answer")
         answerView.setAccessibilityIdentifier("panel-answer")
 
         answerScroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 480, height: 200))
@@ -667,17 +675,17 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
     }
 
     private func buildLayout() {
-        let content = NSView()
+        let content = IndigoSurface()
         content.wantsLayer = true
-        // Utility panels pick up a vibrant translucent material; a near-opaque
-        // backing keeps the answer legible over busy practice content while the
-        // window's 94% alpha still makes it feel light.
-        let background = NSColor.windowBackgroundColor.withAlphaComponent(0.97)
-        content.layer?.backgroundColor = background.cgColor
-        panel.backgroundColor = background
+        panel.appearance = NSAppearance(named: .darkAqua)
+        panel.backgroundColor = NSColor(srgbRed: 0.09, green: 0.10, blue: 0.18, alpha: 1)
         panel.contentView = content
+        for textView in [answerView, apiView] {
+            textView.backgroundColor = NSColor(srgbRed: 0.14, green: 0.16, blue: 0.27, alpha: 1)
+            textView.textColor = NSColor(srgbRed: 0.94, green: 0.94, blue: 0.99, alpha: 1)
+        }
 
-        for view in [statusLabel, questionLabel, answerScroll, apiScroll, compactButton, pauseButton,
+        for view in [statusLabel, answerScroll, apiScroll, compactButton, pauseButton,
                      copyButton, closeButton, mainButton, stopButton] {
             view.translatesAutoresizingMaskIntoConstraints = false
         }
@@ -690,7 +698,6 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
         controls.translatesAutoresizingMaskIntoConstraints = false
 
         content.addSubview(statusLabel)
-        content.addSubview(questionLabel)
         content.addSubview(answerScroll)
         content.addSubview(apiScroll)
         content.addSubview(controls)
@@ -700,12 +707,7 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
             statusLabel.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 14),
             statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor, constant: -14),
 
-            questionLabel.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 5),
-            questionLabel.leadingAnchor.constraint(equalTo: statusLabel.leadingAnchor),
-            questionLabel.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
-            questionLabel.heightAnchor.constraint(lessThanOrEqualToConstant: 62),
-
-            answerScroll.topAnchor.constraint(equalTo: questionLabel.bottomAnchor, constant: 7),
+            answerScroll.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 7),
             answerScroll.leadingAnchor.constraint(equalTo: statusLabel.leadingAnchor),
             answerScroll.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
             answerScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 80),
@@ -741,6 +743,7 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
     }
 
     func show() {
+        let entering = !panel.isVisible
         if !positioned {
             let onScreen = NSScreen.screens.contains { $0.visibleFrame.intersects(panel.frame) }
             if panel.frame.origin == .zero || !onScreen {
@@ -751,9 +754,25 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
         // `orderFrontRegardless` shows the panel without activating the app or
         // stealing focus from the practice window.
         panel.orderFrontRegardless()
+        if entering,
+           let fade = Self.entryAnimation(reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion),
+           let layer = panel.contentView?.layer {
+            layer.add(fade, forKey: "panel-entry")
+        }
+    }
+
+    static func entryAnimation(reduceMotion: Bool) -> CABasicAnimation? {
+        guard !reduceMotion else { return nil }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.45
+        fade.toValue = 1.0
+        fade.duration = 0.16
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        return fade
     }
 
     func hide() {
+        panel.contentView?.layer?.removeAnimation(forKey: "panel-entry")
         panel.orderOut(nil)
     }
 
@@ -775,19 +794,48 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
         statusLabel.textColor = error ? .systemRed : .secondaryLabelColor
     }
 
-    func setQuestion(_ text: String) {
-        let value = text.isEmpty ? "No question detected yet" : String(text.prefix(650))
-        if value != lastQuestion {
-            lastQuestion = value
-            questionLabel.stringValue = value
-        }
+    func resetChat() {
+        chatRequest = ""
+        chatRanges = []
+        chatAnswerStart = 0
+        lastAnswer = ""
+        answerView.string = "No question detected yet"
     }
 
-    func setAnswer(_ text: String) {
-        guard text != lastAnswer else { return }
-        lastAnswer = text
-        answerView.string = text
-        if !text.isEmpty {
+    func setTurn(requestID: String, question: String, answer: String) {
+        guard !requestID.isEmpty, let storage = answerView.textStorage else { return }
+        let newTurn = requestID != chatRequest
+        guard newTurn || answer != lastAnswer else { return }
+        let visible = answerScroll.contentView.bounds
+        let following = visible.maxY >= answerView.bounds.maxY - 24
+        let body: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular),
+            .foregroundColor: NSColor(srgbRed: 0.94, green: 0.94, blue: 0.99, alpha: 1),
+        ]
+        let heading: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+            .foregroundColor: NSColor(srgbRed: 0.73, green: 0.80, blue: 1, alpha: 1),
+        ]
+        storage.beginEditing()
+        if newTurn {
+            if chatRanges.isEmpty { storage.setAttributedString(NSAttributedString(string: "")) }
+            chatRanges.append(storage.length)
+            storage.append(NSAttributedString(string: chatRequest.isEmpty ? "Question\n" : "\n\nQuestion\n", attributes: heading))
+            storage.append(NSAttributedString(string: question, attributes: body))
+            storage.append(NSAttributedString(string: "\n\nAnswer\n", attributes: heading))
+            if chatRanges.count > 24 {
+                let trim = chatRanges[1]
+                storage.deleteCharacters(in: NSRange(location: 0, length: trim))
+                chatRanges = chatRanges.dropFirst().map { $0 - trim }
+            }
+            chatRequest = requestID
+            chatAnswerStart = storage.length
+        }
+        lastAnswer = answer
+        let tail = NSRange(location: chatAnswerStart, length: storage.length - chatAnswerStart)
+        storage.replaceCharacters(in: tail, with: NSAttributedString(string: answer, attributes: body))
+        storage.endEditing()
+        if newTurn || following {
             answerView.scrollToEndOfDocument(nil)
         }
     }
@@ -809,7 +857,7 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
         onCopy?()
     }
 
-    var answerText: String { answerView.string }
+    var answerText: String { lastAnswer }
 
     /// The drag-selected part of the answer, or empty when nothing is selected.
     /// A non-key panel cannot route Cmd+C, so the Copy button reads this.
@@ -989,8 +1037,9 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.setFrameAutosaveName("SocketStreamMainWindow")
         self.window = window
 
-        let root = NSView(frame: rect)
+        let root = IndigoSurface(frame: rect)
         root.autoresizingMask = [.width, .height]
+        window.appearance = NSAppearance(named: .darkAqua)
         window.contentView = root
 
         let note = NSTextField(labelWithString: "Authorized practice only. No capture is active until you explicitly start it.")
@@ -1610,15 +1659,30 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let alert = NSAlert()
         alert.messageText = "Listen with built-in Moonshine?"
-        alert.informativeText = "English speech is transcribed locally and finalized phrases are sent to your selected AI provider for answers. No recording is saved. Pause/Stop end capture. Choose a source; macOS permission is required."
+        alert.informativeText = "English speech is transcribed locally and finalized phrases are sent to your selected AI provider. By default nothing is saved. Only save a local archive if everyone being recorded consents. Pause/Stop end capture."
+        let saveArchive = NSButton(checkboxWithTitle: "Save audio, transcript and answers locally",
+                                   target: nil, action: nil)
+        saveArchive.state = .off
+        saveArchive.sizeToFit()
+        alert.accessoryView = saveArchive
         alert.addButton(withTitle: "Microphone")
         alert.addButton(withTitle: "System audio")
         alert.addButton(withTitle: "Cancel")
         let choice = alert.runModal()
         guard choice == .alertFirstButtonReturn || choice == .alertSecondButtonReturn else { return }
         let source = choice == .alertFirstButtonReturn ? "microphone" : "system"
-        startLive(["audio-live", "--authorized", "--stt", "moonshine", "--source", source,
-                   "--provider", providerName])
+        var args = ["audio-live", "--authorized", "--stt", "moonshine", "--source", source,
+                    "--provider", providerName]
+        if saveArchive.state == .on {
+            let folder = NSOpenPanel()
+            folder.canChooseFiles = false
+            folder.canChooseDirectories = true
+            folder.canCreateDirectories = true
+            folder.message = "Choose a private local folder. Recordings remain there until you delete them."
+            guard folder.runModal() == .OK, let path = folder.url?.path else { return }
+            args += ["--session-archive", path]
+        }
+        startLive(args)
     }
 
     func startLive(_ arguments: [String]) {
@@ -1637,8 +1701,7 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         observationBuffer.removeAll()
         pauseRequested = false
         liveState.reset()
-        answerPanel.setQuestion("")
-        answerPanel.setAnswer("")
+        answerPanel.resetChat()
         answerPanel.setAPI("", response: "")
         answerPanel.setPaused(false)
         answerPanel.setRunning(true)
@@ -1714,6 +1777,10 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
             append("[observe] \(trimmed)\n")
             return
         }
+        if object["type"] as? String == "session_archive", let path = object["text"] as? String {
+            append("[observe] Saving a local session archive: \(path)\n")
+            return
+        }
         let previous = liveState.view
         guard liveState.apply(object) else { return }
         let state = liveState.view
@@ -1729,9 +1796,7 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func updatePanel(_ state: LiveView) {
         let question = state.questionDisplay.isEmpty ? state.question : state.questionDisplay
-        answerPanel.setQuestion(state.transcript.isEmpty ? question :
-            "Heard: \(state.transcript.suffix(450))\nAnswering: \(question.prefix(180))")
-        answerPanel.setAnswer(state.answer)
+        answerPanel.setTurn(requestID: state.requestID, question: question, answer: state.answer)
         answerPanel.setAPI(state.apiRequest, response: state.apiResponse)
         answerPanel.setStatus(panelStatusLine(), error: !state.error.isEmpty)
         answerPanel.setPaused(state.status == "paused" || pauseRequested)
@@ -2304,6 +2369,12 @@ enum FocusSelfTest {
         expect(panel.styleMask.contains(.nonactivatingPanel),
                "answer panel keeps the nonactivating style mask")
         panel.close()
+        expect(AnswerPanel.entryAnimation(reduceMotion: true) == nil, "Reduce Motion skips panel fade")
+        let fade = AnswerPanel.entryAnimation(reduceMotion: false)
+        expect(fade?.keyPath == "opacity" && fade?.duration == 0.16, "panel has a short opacity-only entry")
+        let answer = AnswerPanel(stealth: false)
+        expect(answer.panel.contentView is IndigoSurface, "native panel uses the indigo surface")
+        expect(answer.panel.appearance?.name == .darkAqua, "indigo panel controls use dark contrast")
         return failures
     }
 }
