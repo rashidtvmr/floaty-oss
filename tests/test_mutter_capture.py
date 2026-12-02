@@ -178,6 +178,10 @@ def build_proc(base, *, pid=PID, uid=UID, unit=UNIT, environ=None, mapped=(),
     directory = proc / str(pid)
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "comm").write_text(comm + "\n", encoding="utf-8")
+    # Field 22 (index 19 after the closing command name) binds observations to
+    # one process generation; keep fixture identity as a real /proc record.
+    (directory / "stat").write_text(
+        f"{pid} ({comm}) S " + " ".join(["0"] * 18) + " 12345\n", encoding="ascii")
     (directory / "status").write_text(
         f"Name:\t{comm}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n", encoding="utf-8")
     (directory / "cgroup").write_text(

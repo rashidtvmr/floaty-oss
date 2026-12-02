@@ -146,6 +146,7 @@ MAX_MANIFEST_BYTES = 65536
 MAX_RUNTIME_FILE_BYTES = 256 * 1024 * 1024
 MAX_ENVIRON_BYTES = 1 << 20
 MAX_MAPS_BYTES = 8 << 20
+MAX_PROC_STAT_BYTES = 8192
 MAX_PROC_ENTRIES = 4096
 MAX_DROPIN_DIRS = 32
 # A managed override is four comment lines plus two service lines; anything
@@ -444,6 +445,24 @@ def _proc_comm(proc_root: Path, pid: int) -> str:
             encoding="utf-8", errors="replace").strip()
     except OSError:
         return ""
+
+
+def _proc_starttime(proc_root: Path, pid: int) -> Optional[int]:
+    """Bind an observation to a live process generation, not a reusable PID."""
+    try:
+        with open(Path(proc_root) / str(pid) / "stat", "rb") as stream:
+            raw = stream.read(MAX_PROC_STAT_BYTES + 1)
+        if len(raw) > MAX_PROC_STAT_BYTES:
+            return None
+        prefix, closing, suffix = raw.rpartition(b")")
+        fields = suffix.split()
+        if (not closing or not prefix.startswith(f"{pid} (".encode())
+                or fields[0] in (b"Z", b"X", b"x")):
+            return None
+        starttime = int(fields[19])
+        return starttime if starttime > 0 else None
+    except (OSError, ValueError, IndexError):
+        return None
 
 
 def _read_maps(proc_root: Path, pid: int) -> Optional[list]:
@@ -767,6 +786,7 @@ class ShellInfo:
     guarded_state: str = ""
     exec_start_post: str = ""
     exec_stop_post: str = ""
+    process_starttime: Optional[int] = None
 
 
 def _dbus_shell_pid(runner: Runner, which: Which) -> tuple:
@@ -983,6 +1003,15 @@ def detect_shell(*, runner: Runner = None, which: Which = None,
             False, pid=pid,
             reason="the process named by the session bus is not GNOME Shell",
         )
+    process_starttime = _proc_starttime(proc_root, pid)
+    if process_starttime is None:
+        return ShellInfo(False, pid=pid, reason="the GNOME Shell process identity could not be read")
+    expected_session = (environ.get("XDG_SESSION_ID") or "").strip()
+    observed_session = _read_environ(proc_root, pid, ("XDG_SESSION_ID",))
+    actual_session = observed_session.get("XDG_SESSION_ID", "") if observed_session else ""
+    if expected_session and actual_session and actual_session != expected_session:
+        return ShellInfo(False, pid=pid,
+                         reason="the session bus names GNOME Shell from another login session")
     unit = _unit_from_cgroup(proc_root, pid)
     if not unit:
         return ShellInfo(
@@ -1027,12 +1056,16 @@ def detect_shell(*, runner: Runner = None, which: Which = None,
             False, pid=pid, unit=unit, mode=mode,
             reason="the GNOME Shell user service uses an unfamiliar ExecStart",
         )
+    if _proc_starttime(proc_root, pid) != process_starttime:
+        return ShellInfo(False, pid=pid, unit=unit, mode=mode,
+                         reason="the GNOME Shell process changed during inspection")
     return ShellInfo(
         True, pid=pid, unit=unit, mode=mode, source=source,
         exec_kind=kind, managed_root=managed_root(exec_start, mode),
         guarded_state=guarded_state(exec_start),
         exec_start_post=properties.get("ExecStartPost", ""),
         exec_stop_post=properties.get("ExecStopPost", ""),
+        process_starttime=process_starttime,
     )
 
 
@@ -1068,6 +1101,9 @@ def read_live_state(shell: ShellInfo, runtime: RuntimeInfo,
         return LiveState("unknown", detail="the GNOME Shell process is not identified")
     if not runtime.deployed:
         return LiveState("unknown", detail="the custom runtime is not deployed")
+    if (shell.process_starttime is None
+            or _proc_starttime(proc_root, shell.pid) != shell.process_starttime):
+        return LiveState("unknown", detail="the GNOME Shell process changed before runtime inspection")
     environ = _read_environ(proc_root, shell.pid)
     if environ is None:
         return LiveState(
@@ -1076,6 +1112,9 @@ def read_live_state(shell: ShellInfo, runtime: RuntimeInfo,
         )
     opt_in = environ.get(OPT_IN_ENVIRON) == "1"
     entries = _read_maps(proc_root, shell.pid)
+    if _proc_starttime(proc_root, shell.pid) != shell.process_starttime:
+        return LiveState("unknown", opt_in,
+                         detail="the GNOME Shell process changed during runtime inspection")
     if entries is None:
         return LiveState(
             "unknown", opt_in,
@@ -1160,6 +1199,9 @@ def read_live_state(shell: ShellInfo, runtime: RuntimeInfo,
             "the custom runtime is loaded, but the compositor does not have "
             f"{OPT_IN_ENVIRON}=1",
         )
+    if _proc_starttime(proc_root, shell.pid) != shell.process_starttime:
+        return LiveState("unknown", opt_in,
+                         detail="the GNOME Shell process changed during runtime inspection")
     return LiveState("active", True, "the custom runtime is loaded and the opt-in is set")
 
 
