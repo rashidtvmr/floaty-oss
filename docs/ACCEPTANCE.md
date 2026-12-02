@@ -202,3 +202,47 @@ GNOME/Wayland session, no microphone/headphone/Bluetooth routing, no
 multi-window or inaccessible-application coverage, no OCR/portal/vision path,
 no long-session soak, and panel rendering is exercised with synthetic events
 rather than a live UI session.
+
+Production-GTK combined live verification (2026-12-02): the new opt-in
+`tests/acceptance/native_gtk_combined_live.py` drives the REAL
+`linux-gtk.py` controller (in-process `create_window()`) inside a private
+headless sway desktop with a private D-Bus/AT-SPI bus, so every control is the
+shipped one: the fixture Chrome window is chosen through the panel's
+"Window…" dialog, the owned null-sink monitor and Solo-practice speaker role
+through the "Audio listening settings" dialog (source=system, device=<sink>
+.monitor, role=practice), and Start through the panel's "Start fresh" button
+plus the real consent dialog. The production preflight launched one
+`audio-live --read-screen --stt moonshine --provider openai-compatible
+--speaker-role practice --device <owned monitor>` child against the saved
+practice provider profile (openai-compatible, api.openai.com, gpt-6-luna);
+the API key stayed in the child environment only — never in argv, never in
+the report (`credential_absent_from_report: true`). One real session passed
+end-to-end: capture started on the owned monitor in 0.6s, the automatic
+accessibility screen turn (fixture markers in the AT-SPI tree) answered in
+6.0s and rendered in the mapped panel, a real panel "Capture" click forced a
+second screen turn, Pause released the monitor capture (zero events for 4s,
+label Resume), Resume restarted capture without duplicating the screen
+answer, and one generated spoken clip ("binary search") was transcribed by
+real Moonshine and answered with the transcript and answer rendered on the
+panel (source label "System audio"). Stop ended the child with exit code 0
+and no events published afterwards. The real provider received exactly three
+requests (2 screen turns + 1 spoken turn, within the ≤3 budget); `ai_input`
+events carried the fixture markers and spoken transcript with no image/base64
+payloads; 42 Pulse samples showed the default sink unchanged, no
+`alsa_input` microphone capture, only the owned monitor recorded (none while
+paused), and the null sink was removed on cleanup. Command:
+`timeout 300 python3 tests/acceptance/native_gtk_combined_live.py --chrome
+/opt/google/chrome/chrome --cli target/debug/socket_stream --pactl
+/home/rashid/.local/bin/pactl --output <report.json>`; `--self-test` covers
+the display-free guards. `cargo fmt --all -- --check`, `cargo clippy
+--workspace --all-targets -- -D warnings` and `cargo test --workspace` pass;
+`python3 -m unittest discover -s tests` still runs 853 tests with the same
+pre-existing host-specific mutter/provider-settings failures (tracked tree
+unchanged apart from this acceptance script). Scoped limits: one English
+fixture window, one generated clip, one in-process controller run on a private
+headless sway desktop (not a full GNOME session), real external provider with
+exactly three benign generated requests, host PipeWire/Pulse default sink
+untouched, no microphone/headphone/Bluetooth routing, no OCR/portal/vision
+path, no multi-window or inaccessible-application coverage, no long-session
+soak, and provider answers are free-form (asserted non-empty and rendered,
+not exact text).
