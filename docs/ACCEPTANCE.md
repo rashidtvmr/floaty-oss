@@ -169,3 +169,36 @@ pass; `test_session_lifecycle_e2e` passes 8/8 (four new cases), the combined
 screen/speech acceptance set passes 25/25, and `tests/test_live_state.py` passes
 21/21, all with synthetic accessibility/speech helpers and a loopback provider.
 See [INCREMENTAL-SCREEN-CONTEXT.md](INCREMENTAL-SCREEN-CONTEXT.md).
+
+Simultaneous audio/screen verification (2026-12-02): the new opt-in
+`tests/acceptance/native_combined_audio_screen.py` runs one real
+`audio-live --read-screen` session that simultaneously reads a real Chrome
+fixture window on a private AT-SPI bus (pinned unique window identity, text
+tree only) and captures generated spoken questions from an owned PipeWire
+null-sink monitor through real Moonshine transcription, answered by a local
+loopback provider. Two consecutive runs passed: the private bus exposed only
+the owned browser window, both fixture markers were read over AT-SPI, the
+automatic screen question completed in 2.7s, the generated "binary search"
+prompt transcribed and answered while the screen session was live, Pause
+released the monitor capture and published no events for 4s, Resume restarted
+capture in ~1s and answered the second generated prompt ("apples") without
+duplicating the screen answer, and Stop ended with `session_stopped` as the
+final event and exit code 0. The loopback provider received exactly three
+requests (fixture markers, then both transcripts) with no image payloads; 34
+Pulse samples per run showed the default sink unchanged, no microphone
+(`alsa_input`) recording, and only the owned monitor captured; the null sink
+was removed on cleanup. `tests/gtk_conversation_checks.py` adds a combined
+screen+spoken panel check covering both turns, the screen text, the recognized
+transcript and the Pause/Resume/Stop labels (3/3 pass with the private
+GI-Cairo bridge; system GI-Cairo still reports the known foreign-struct
+`TypeError`s). Command: `python3 tests/acceptance/native_combined_audio_screen.py
+--chrome /opt/google/chrome/chrome --cli target/debug/socket_stream --pactl
+$(command -v pactl) --display-socket $XDG_RUNTIME_DIR/wayland-0`. Rust
+fmt/Clippy and 333 tests pass unchanged; `python3 -m unittest discover -s tests`
+runs 853 tests with the same 47 host-specific mutter/guard failures whether or
+not these changes are present. Scoped limits: one English fixture window, two
+short generated clips, loopback mock answers (no real inference), one private
+GNOME/Wayland session, no microphone/headphone/Bluetooth routing, no
+multi-window or inaccessible-application coverage, no OCR/portal/vision path,
+no long-session soak, and panel rendering is exercised with synthetic events
+rather than a live UI session.

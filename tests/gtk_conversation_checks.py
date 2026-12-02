@@ -51,8 +51,9 @@ class ConversationReview(unittest.TestCase):
 
     def event(self, kind, rid=None, **fields):
         self.sequence += 1
+        fields.setdefault("source", "manual")
         event = dict(schema=1, session_id=self.sid, sequence=self.sequence, type=kind,
-                     source="manual", **fields)
+                     **fields)
         if rid is not None:
             event["request_id"] = rid
         self.assertTrue(self.panel.feed_event(event), kind)
@@ -147,6 +148,51 @@ class ConversationReview(unittest.TestCase):
         pump()
         self.panel.copy_button.clicked()
         self.assertEqual(self.copied[-1], "A concise follow-up answer.")
+
+
+    def test_combined_screen_and_spoken_session_renders_both_sources(self):
+        """One live session carries a pinned screen turn and a spoken turn."""
+        self.event("session_started")
+        self.event("screen_read", source="accessibility", status="ok",
+                   text="What is 17 + 8?\nSession code: MARIGOLD-42")
+        self.event("question_detected", "manual-1", source="accessibility",
+                   text="What is 17 + 8?\nSession code: MARIGOLD-42")
+        self.event("answer_started", "manual-1", source="accessibility")
+        self.event("answer_delta", "manual-1", source="accessibility",
+                   text="25; MARIGOLD-42")
+        self.event("answer_completed", "manual-1", source="accessibility")
+        pump()
+        self.assertIn("25; MARIGOLD-42", self.text())
+        self.assertEqual(self.panel.source_label.get_text(), "Accessibility")
+        screen = self.panel.screen_view.get_buffer()
+        self.assertIn("MARIGOLD-42",
+                      screen.get_text(screen.get_start_iter(), screen.get_end_iter(), True))
+        self.event("transcript_updated", source="playback",
+                   text="Explain how binary search works.")
+        self.event("question_detected", "spoken-1", source="playback",
+                   text="Explain how binary search works.")
+        self.event("answer_started", "spoken-1", source="playback")
+        self.event("answer_delta", "spoken-1", source="playback",
+                   text="Binary search halves a sorted array per step.")
+        self.event("answer_completed", "spoken-1", source="playback")
+        pump()
+        text = self.text()
+        self.assertIn("25; MARIGOLD-42", text)
+        self.assertIn("Binary search halves a sorted array per step.", text)
+        self.assertEqual(self.panel.source_label.get_text(), "System audio")
+        heard = self.panel.transcript.get_buffer()
+        self.assertIn("binary search",
+                      heard.get_text(heard.get_start_iter(), heard.get_end_iter(), True).lower())
+        self.assertEqual(self.panel.pause_button.get_label(), "Pause")
+        self.event("session_paused")
+        pump()
+        self.assertEqual(self.panel.pause_button.get_label(), "Resume")
+        self.event("session_resumed")
+        pump()
+        self.assertEqual(self.panel.pause_button.get_label(), "Pause")
+        self.event("session_stopped")
+        pump()
+        self.assertIn("Binary search halves a sorted array per step.", self.text())
 
 
 if __name__ == "__main__":
