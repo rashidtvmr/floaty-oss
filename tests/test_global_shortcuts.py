@@ -89,7 +89,11 @@ class Gio:
             return real_glib().Variant("(o)", (request,))
         if method == "BindShortcuts":
             request = "/request/bind"
-            self._response(request, real_glib().Variant("(ua{sv})", (0, {})))
+            self._response(request, real_glib().Variant("(ua{sv})", (0, {
+                "shortcuts": real_glib().Variant("a(sa{sv})", [
+                    ("capture_screen", {"trigger_description": real_glib().Variant("s", "Ctrl+Alt+C")}),
+                ]),
+            })))
             return real_glib().Variant("(o)", (request,))
         return real_glib().Variant("()", ())
 
@@ -116,7 +120,36 @@ def test_registration_uses_portal_v1_shapes_and_spec_triggers():
     ]
     for callback, args in glib.idles:
         callback(*args)
-    assert status == ["Global shortcuts active"]
+    assert status == ["Global shortcuts active: capture_screen (Ctrl+Alt+C)"]
+
+
+def test_empty_portal_binding_is_not_reported_active():
+    glib, gio, status, actions = GLib(), Gio(), [], []
+    gio.call_sync = lambda _bus, path, interface, method, parameters, *_args: (
+        (gio.calls.append((path, interface, method, parameters)) or
+         (real_glib().Variant("(o)", ("/request/create",)) if method == "CreateSession"
+          else real_glib().Variant("(o)", ("/request/bind",))))
+    )
+    # Exercise response handling directly, matching Request::Response results.
+    portal = module.GlobalShortcutsPortal(glib, gio, actions.append, status.append)
+    portal._registrations = {item.action: item for item in module.DEFAULT_GLOBAL_SHORTCUTS}
+    portal._bound(None, None, None, None, None,
+                  Variant("(ua{sv})", (0, {"shortcuts": Variant("a(sa{sv})", [])})))
+    for callback, args in glib.idles:
+        callback(*args)
+    assert status == ["Global shortcuts unavailable: no requested shortcuts were bound"]
+
+
+def test_binding_for_unknown_action_is_not_reported_active():
+    glib, gio, status, actions = GLib(), Gio(), [], []
+    portal = module.GlobalShortcutsPortal(glib, gio, actions.append, status.append)
+    portal._registrations = {item.action: item for item in module.DEFAULT_GLOBAL_SHORTCUTS}
+    portal._bound(None, None, None, None, None,
+                  Variant("(ua{sv})", (0, {"shortcuts": Variant(
+                      "a(sa{sv})", [("other_app", {})])})))
+    for callback, args in glib.idles:
+        callback(*args)
+    assert status == ["Global shortcuts unavailable: no requested shortcuts were bound"]
 
 
 def test_registration_uses_resolved_saved_mapping():

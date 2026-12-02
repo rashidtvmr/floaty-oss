@@ -78,6 +78,7 @@ class GlobalShortcutsPortal:
         self._activation_subscription = None
         self._pending_requests = {}
         self._early_responses = {}
+        self._registrations = {}
         self._closed = False
 
     def start(self):
@@ -138,7 +139,8 @@ class GlobalShortcutsPortal:
                          if self._shortcuts is not None else DEFAULT_GLOBAL_SHORTCUTS)
         shortcuts = [(item.action, {"description": self._GLib.Variant("s", item.description),
                                      "preferred_trigger": self._GLib.Variant("s", item.trigger)})
-                     for item in registrations]
+                      for item in registrations]
+        self._registrations = {item.action: item for item in registrations}
         try:
             result = self._bus.call_sync(
                 PORTAL_BUS, PORTAL_PATH, PORTAL_IFACE, "BindShortcuts",
@@ -160,7 +162,30 @@ class GlobalShortcutsPortal:
         if code != 0:
             self._status("Global shortcut consent denied or binding conflicted")
             return
-        self._status("Global shortcuts active")
+        bound = values.get("shortcuts")
+        if bound is None:
+            self._status("Global shortcuts unavailable: portal returned no bindings")
+            return
+        bound = bound.unpack() if hasattr(bound, "unpack") else bound
+        actual = []
+        for item in bound:
+            try:
+                action, properties = item
+                properties = (properties.unpack() if hasattr(properties, "unpack")
+                              else properties)
+            except (TypeError, ValueError):
+                continue
+            if action not in self._registrations:
+                continue
+            trigger = properties.get("trigger_description")
+            if hasattr(trigger, "unpack"):
+                trigger = trigger.unpack()
+            actual.append((action, trigger or self._registrations[action].trigger))
+        if not actual:
+            self._status("Global shortcuts unavailable: no requested shortcuts were bound")
+            return
+        details = ", ".join(f"{action} ({trigger})" for action, trigger in actual)
+        self._status(f"Global shortcuts active: {details}")
 
     def _activated(self, _connection, _sender, _path, _iface, _signal, params):
         if self._closed:

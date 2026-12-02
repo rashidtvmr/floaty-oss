@@ -102,7 +102,8 @@ def apply_portal_status(route, status):
     """
     if route == ROUTE_GNOME_CUSTOM:
         return "ignore"
-    if status == "Global shortcuts active":
+    if status == "Global shortcuts active" or status.startswith(
+            "Global shortcuts active:"):
         return "close-fallback"
     if status.startswith("Global shortcut"):
         return "offer"
