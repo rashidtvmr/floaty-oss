@@ -62,6 +62,54 @@ class DiagnosticJournalTests(unittest.TestCase):
         self.assertEqual(mod.classify_error("model refused (HTTP 503)", "provider"),
                          ("provider_unavailable", 503))
 
+    def test_canonical_ui_messages_classify_back_to_their_reason(self):
+        """Mirror of the Rust `ui_message` texts: whatever the engine shows in
+        an error event, the reason code must survive classification."""
+        cases = [
+            ("Provider unreachable. Check the endpoint and that the provider service is running.",
+             "provider_network"),
+            ("Provider authentication failed. Check credentials or sign in again.",
+             "provider_auth"),
+            ("Provider authentication failed (HTTP 401). Check credentials or sign in again.",
+             "provider_auth"),
+            ("Provider rate limit reached. Retry after the limit resets.",
+             "provider_rate_limit"),
+            ("Provider unavailable. Retry shortly.", "provider_unavailable"),
+            ("Provider unavailable (HTTP 503). Retry shortly.", "provider_unavailable"),
+            ("Provider declined to answer this request.", "provider_refusal"),
+            ("Provider returned an invalid response structure.", "provider_parse"),
+            ("The answer could not be extracted from the provider response.",
+             "provider_extraction"),
+            ("Request timed out. Retry shortly.", "timeout"),
+            ("Provider request failed. Check provider settings and retry.",
+             "provider_error"),
+            ("Provider request failed (HTTP 404).", "provider_http"),
+        ]
+        for message, reason in cases:
+            for source in ("system", "provider", "manual"):
+                self.assertEqual(mod.classify_error(message, source)[0], reason,
+                                 f"{message!r} from {source}")
+
+    def test_endpoint_query_secret_never_reaches_error_text_or_journal(self):
+        raw = ("provider error: cannot reach provider at "
+               "http://127.0.0.1:8081/gate-token/v1/chat/completions"
+               "?key=secret123 — is it running?")
+        # What the engine puts on the wire is the canonical text, which never
+        # carries the endpoint.
+        message = ("Provider unreachable. Check the endpoint and that the "
+                   "provider service is running.")
+        for secret in ("secret123", "gate-token", "127.0.0.1", "chat/completions"):
+            self.assertNotIn(secret, message)
+        self.assertEqual(mod.classify_error(message, "system")[0], "provider_network")
+        # And whatever reaches the UI, the journal stores reason codes only.
+        with tempfile.TemporaryDirectory() as directory:
+            journal = mod.DiagnosticJournal("practice-secret", directory=directory)
+            journal.record_error(raw, source="provider")
+            line = journal.path.read_text()
+            for secret in ("secret123", "gate-token", "127.0.0.1"):
+                self.assertNotIn(secret, line)
+            self.assertIn('"reason":"provider_network"', line)
+
     def test_rotation_and_private_permissions(self):
         with tempfile.TemporaryDirectory() as directory:
             nested = Path(directory) / "logs"

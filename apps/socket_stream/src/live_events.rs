@@ -3,8 +3,10 @@
 //! metadata-only diagnostic journal shares the same session ID; see
 //! [`socket_stream_core::diagnostics`].
 use serde_json::{Value, json};
+use socket_stream_core::ai::AiError;
 use socket_stream_core::diagnostics::{
-    DiagnosticLog, answer_outcome, classify_error, utc_timestamp,
+    DiagnosticLog, answer_outcome, classify_error, redact_error_detail, ui_error_message,
+    utc_timestamp,
 };
 use std::io::{self, BufRead, Write};
 use std::path::Path;
@@ -60,17 +62,14 @@ impl Emitter {
         content: Option<&str>,
     ) -> Result<(), String> {
         self.sequence += 1;
-        let mut event = json!({
-            "schema": 1, "type": kind, "session_id": self.session_id,
-            "sequence": self.sequence, "source": source, "timestamp": utc_timestamp(),
-        });
-        if let Some(id) = request {
-            event["request_id"] = json!(id);
-        }
-        if let Some(text) = content {
-            // UI event channel is bounded; never persist raw capture.
-            event[if kind == "error" { "message" } else { "text" }] = json!(bounded_text(text));
-        }
+        let event = event_value(
+            &self.session_id,
+            self.sequence,
+            kind,
+            source,
+            request,
+            content,
+        );
         self.write(&event)?;
         match kind {
             "error" => {
@@ -85,6 +84,25 @@ impl Emitter {
             _ => {}
         }
         Ok(())
+    }
+
+    /// A provider failure entering the live stream. The raw `AiError` text
+    /// (endpoint URL with path/query secrets, server-supplied payload) never
+    /// reaches event JSON or the journal: the event carries the canonical
+    /// category-safe message from [`ui_error_message`], and only a redacted
+    /// detail line goes to stderr. Returns the canonical message so a caller
+    /// can propagate it.
+    pub fn send_provider_error(
+        &mut self,
+        source: &str,
+        request: Option<&str>,
+        error: &AiError,
+    ) -> Result<String, String> {
+        let raw = error.to_string();
+        eprintln!("provider error detail: {}", redact_error_detail(&raw));
+        let message = ui_error_message(&raw, "provider");
+        self.send("error", source, request, Some(&message))?;
+        Ok(message)
     }
 
     /// A detected question carries two renderings of the same read: `text`, the
@@ -214,6 +232,31 @@ fn question_event(
     });
     if display != text {
         event["display"] = json!(bounded_text(display));
+    }
+    event
+}
+
+/// Build the bounded event JSON. Pure so tests can assert what leaves the
+/// process (for example that an error message carries no endpoint secret)
+/// without capturing stdout.
+fn event_value(
+    session_id: &str,
+    sequence: u64,
+    kind: &str,
+    source: &str,
+    request: Option<&str>,
+    content: Option<&str>,
+) -> Value {
+    let mut event = json!({
+        "schema": 1, "type": kind, "session_id": session_id,
+        "sequence": sequence, "source": source, "timestamp": utc_timestamp(),
+    });
+    if let Some(id) = request {
+        event["request_id"] = json!(id);
+    }
+    if let Some(text) = content {
+        // UI event channel is bounded; never persist raw capture.
+        event[if kind == "error" { "message" } else { "text" }] = json!(bounded_text(text));
     }
     event
 }
@@ -396,6 +439,43 @@ mod tests {
         ] {
             assert!(!line.contains(forbidden), "diagnostics leaked {forbidden}");
         }
+    }
+
+    #[test]
+    fn provider_error_event_and_journal_carry_no_endpoint_secret() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut emitter = Emitter::new();
+        emitter.diagnostics = DiagnosticLog::for_session_in(&emitter.session_id, directory.path());
+        let raw = "provider error: cannot reach provider at \
+                   http://127.0.0.1:8081/gate-token/v1/chat/completions?key=secret123 \
+                   — is it running?";
+        let message = ui_error_message(raw, "provider");
+        // Exactly what `send_provider_error` puts on the wire.
+        let event = event_value(
+            &emitter.session_id,
+            1,
+            "error",
+            "system",
+            Some("q1"),
+            Some(&message),
+        );
+        let wire = serde_json::to_string(&event).expect("serialize");
+        for secret in ["secret123", "gate-token", "chat/completions", "127.0.0.1"] {
+            assert!(!wire.contains(secret), "event leaked {secret}: {wire}");
+        }
+        emitter
+            .send("error", "system", Some("q1"), Some(&message))
+            .expect("send");
+        let line = std::fs::read_to_string(directory.path().join("engine-diagnostics.jsonl"))
+            .expect("read diagnostics");
+        for secret in ["secret123", "gate-token", "127.0.0.1"] {
+            assert!(!line.contains(secret), "journal leaked {secret}");
+        }
+        assert!(line.contains("\"reason\":\"provider_network\""));
+        // The canonical text still classifies as the same family whatever the
+        // event source label is.
+        assert_eq!(classify_error(&message, "system").0, "provider_network");
+        assert_eq!(classify_error(&message, "manual").0, "provider_network");
     }
 
     #[test]

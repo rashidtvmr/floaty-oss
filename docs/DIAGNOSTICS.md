@@ -64,6 +64,15 @@ UI examples:
 - `ui_error`, `ui_invalid_event`, `ui_process_exit`
 - UI-observed `session_*` lifecycle with the same `session_id`
 
+## Error text on the live stream
+
+`error` events on the JSONL stream carry a fixed, category-safe message
+derived from the classified reason (for example `Provider unreachable. Check
+the endpoint and that the provider service is running.`), never the raw
+provider error: endpoint URLs, gateway path tokens, `?key=…` query parameters
+and server-supplied payload text stay out of event JSON. A bounded, redacted
+detail line (scheme and host only) goes to stderr for local debugging.
+
 ## What is never recorded
 
 Captured screen text, accessibility-tree text, OCR output, questions, prompts,

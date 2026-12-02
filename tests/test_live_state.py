@@ -225,6 +225,22 @@ class LiveStateTests(unittest.TestCase):
         self.assertTrue(self.state.apply(ev("session_started", 4, sid="second")))
         self.assertEqual(self.state.snapshot()["session_id"], "second")
 
+    def test_canonical_provider_error_text_categorizes_from_any_source(self):
+        # The engine's canonical error text (no URL, no `provider error:`
+        # prefix) must still be recognized as a provider problem when the
+        # event source is `system` or a speech label.
+        self.state.apply(ev(
+            "error", 2, source="system",
+            message="Provider unreachable. Check the endpoint and that the "
+                    "provider service is running.",
+        ))
+        self.assertEqual(self.state.snapshot()["error_kind"], "provider request")
+        self.state.apply(ev(
+            "error", 3, source="manual",
+            message="Provider unavailable (HTTP 503). Retry shortly.",
+        ))
+        self.assertEqual(self.state.snapshot()["error_kind"], "provider unavailable")
+
     def test_provider_preflight_error_before_capture(self):
         state = mod.LiveState()
         self.assertTrue(state.apply(ev("error", 1, sid="startup", source="provider",

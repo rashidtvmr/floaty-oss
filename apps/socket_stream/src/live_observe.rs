@@ -1529,11 +1529,11 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
                         } else {
                             pending_signature = None;
                         }
-                        // Surface the real provider reason instead of a fixed
-                        // login/quota hint: the hint matched every failure and
-                        // masked the actual outcome in the diagnostic journal.
-                        // AiError strings are static or endpoint-only, so no
-                        // captured text leaves this branch.
+                        // Committed answers journal only their outcome code.
+                        // Failures leave as canonical category-safe text; the
+                        // raw AiError (endpoint URL with secrets, server
+                        // payload) is redacted to stderr inside the helper and
+                        // never reaches event JSON or the journal.
                         if committed {
                             if let Err(error) = events.send_answer_completed(
                                 "system",
@@ -1544,14 +1544,26 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
                                 break;
                             }
                         } else {
-                            let message = match outcome {
-                                Err(error) => error.to_string(),
-                                Ok(()) => {
-                                    "Answer could not be added to the conversation context."
-                                        .to_owned()
+                            match outcome {
+                                Err(error) => {
+                                    if let Err(send_error) = events.send_provider_error(
+                                        "system",
+                                        Some(&request),
+                                        &error,
+                                    ) {
+                                        event_error = Some(send_error);
+                                        break;
+                                    }
                                 }
-                            };
-                            emit!("error", "system", Some(&request), Some(&message));
+                                Ok(()) => emit!(
+                                    "error",
+                                    "system",
+                                    Some(&request),
+                                    Some(
+                                        "Answer could not be added to the conversation context."
+                                    )
+                                ),
+                            }
                         }
                         if observations >= max { break; }
                         // Start a queued manual question once the current

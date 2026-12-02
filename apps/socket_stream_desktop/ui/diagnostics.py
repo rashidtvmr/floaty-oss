@@ -116,6 +116,28 @@ def _is_provider_message(source, text):
     return source == "provider" or "provider error:" in text
 
 
+def _canonical_reason(text):
+    """Fixed `ui_message` texts from the Rust engine classify back to the
+    reason they were derived from, whatever the event's source label is.
+    Mirrors `canonical_reason` in socket_stream_core/src/diagnostics.rs."""
+    prefixes = (
+        ("provider authentication failed", "provider_auth"),
+        ("provider rate limit", "provider_rate_limit"),
+        ("provider unavailable", "provider_unavailable"),
+        ("provider unreachable", "provider_network"),
+        ("request timed out", "timeout"),
+        ("provider declined", "provider_refusal"),
+        ("provider returned an invalid response", "provider_parse"),
+        ("the answer could not be extracted", "provider_extraction"),
+        ("provider request failed (http", "provider_http"),
+        ("provider request failed.", "provider_error"),
+    )
+    for prefix, reason in prefixes:
+        if text.startswith(prefix):
+            return reason
+    return None
+
+
 def classify_error(message="", source=""):
     """Return a fixed reason code and optional HTTP status; never the message."""
     text = (message or "").lower()
@@ -128,6 +150,9 @@ def classify_error(message="", source=""):
         return "provider_unavailable", status
     if status is not None:
         return "provider_http", status
+    code = _canonical_reason(text)
+    if code is not None:
+        return code, None
     if _is_provider_message(source, text):
         code = _provider_failure_code(text)
         if code is not None:

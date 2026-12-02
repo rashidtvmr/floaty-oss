@@ -364,16 +364,118 @@ pub fn classify_error(message: &str, source: &str) -> (&'static str, Option<u16>
         Some(429) => "provider_rate_limit",
         Some(500..=599) => "provider_unavailable",
         Some(_) => "provider_http",
-        None => {
+        None => canonical_reason(&lower).unwrap_or_else(|| {
             let provider_code = if is_provider_message(source, &lower) {
                 provider_failure_code(&lower)
             } else {
                 None
             };
             provider_code.unwrap_or_else(|| keyword_reason(&lower, source))
-        }
+        }),
     };
     (reason, status)
+}
+
+/// Fixed, category-safe text for a live `error` event. The raw error may
+/// embed an endpoint URL (path tokens, `?key=…` query secrets) or
+/// server-supplied payload text; it is classified first and then replaced by
+/// [`ui_message`] so only the reason code and HTTP status survive.
+pub fn ui_error_message(message: &str, source: &str) -> String {
+    let (reason, status) = classify_error(message, source);
+    ui_message(reason, status)
+}
+
+/// Canonical event text per reason code. Every string maps back to the same
+/// reason through [`canonical_reason`] (or the embedded HTTP status), whatever
+/// the event's source label, so journal reason codes stay stable.
+pub fn ui_message(reason: &str, status: Option<u16>) -> String {
+    let suffix = status.map_or_else(String::new, |code| format!(" (HTTP {code})"));
+    match reason {
+        "provider_auth" => {
+            format!("Provider authentication failed{suffix}. Check credentials or sign in again.")
+        }
+        "provider_rate_limit" => {
+            format!("Provider rate limit reached{suffix}. Retry after the limit resets.")
+        }
+        "provider_unavailable" => format!("Provider unavailable{suffix}. Retry shortly."),
+        "provider_network" => {
+            "Provider unreachable. Check the endpoint and that the provider service is running."
+                .to_owned()
+        }
+        "timeout" => "Request timed out. Retry shortly.".to_owned(),
+        "provider_refusal" => "Provider declined to answer this request.".to_owned(),
+        "provider_parse" => "Provider returned an invalid response structure.".to_owned(),
+        "provider_extraction" => {
+            "The answer could not be extracted from the provider response.".to_owned()
+        }
+        "provider_http" => status.map_or_else(
+            || "Provider request failed. Check provider settings and retry.".to_owned(),
+            |code| format!("Provider request failed (HTTP {code})."),
+        ),
+        _ => "Provider request failed. Check provider settings and retry.".to_owned(),
+    }
+}
+
+/// Map the fixed [`ui_message`] texts back to their reason code. Event sources
+/// vary (`system`, `manual`, a speech label), so classification of canonical
+/// text must not depend on the source label.
+fn canonical_reason(lower: &str) -> Option<&'static str> {
+    if lower.starts_with("provider authentication failed") {
+        Some("provider_auth")
+    } else if lower.starts_with("provider rate limit") {
+        Some("provider_rate_limit")
+    } else if lower.starts_with("provider unavailable") {
+        Some("provider_unavailable")
+    } else if lower.starts_with("provider unreachable") {
+        Some("provider_network")
+    } else if lower.starts_with("request timed out") {
+        Some("timeout")
+    } else if lower.starts_with("provider declined") {
+        Some("provider_refusal")
+    } else if lower.starts_with("provider returned an invalid response") {
+        Some("provider_parse")
+    } else if lower.starts_with("the answer could not be extracted") {
+        Some("provider_extraction")
+    } else if lower.starts_with("provider request failed (http") {
+        Some("provider_http")
+    } else if lower.starts_with("provider request failed.") {
+        Some("provider_error")
+    } else {
+        None
+    }
+}
+
+/// Reduce a raw provider error to a log-safe line: URL-looking tokens keep
+/// only `scheme://host[:port]` — the path (which can carry a gateway token),
+/// the query (`?key=…`) and the fragment are dropped — and the line is
+/// bounded. Used for stderr detail only; event JSON and the journal never
+/// receive the raw message.
+pub fn redact_error_detail(message: &str) -> String {
+    const MAX_CHARS: usize = 400;
+    let mut out = String::new();
+    for token in message.split_whitespace() {
+        if let Some(scheme_end) = token.find("://") {
+            let scheme = &token[..scheme_end];
+            let rest = &token[scheme_end + 3..];
+            let authority: String = rest
+                .chars()
+                .take_while(|character| !matches!(character, '/' | '?' | '#'))
+                .filter(|character| {
+                    character.is_alphanumeric() || matches!(character, '.' | ':' | '[' | ']' | '-')
+                })
+                .collect();
+            out.push_str(scheme);
+            out.push_str("://");
+            out.push_str(&authority);
+            if rest.find(['/', '?', '#']).is_some() {
+                out.push_str("/…");
+            }
+        } else {
+            out.push_str(token.split('?').next().unwrap_or(token));
+        }
+        out.push(' ');
+    }
+    out.chars().take(MAX_CHARS).collect()
 }
 
 /// Strong refusal phrasing a model uses instead of answering. Markers are
@@ -447,6 +549,110 @@ fn http_status(text: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_error_messages_round_trip_through_classification() {
+        // (raw error, event source that produced it, expected reason)
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "provider error: cannot reach provider at http://127.0.0.1:8081/gate/v1/chat/completions?key=secret123 — is it running?",
+                "provider",
+                "provider_network",
+            ),
+            (
+                "provider error: login required",
+                "provider",
+                "provider_auth",
+            ),
+            (
+                "provider error: HTTP 401 unauthorized",
+                "provider",
+                "provider_auth",
+            ),
+            (
+                "provider error: rate limit exceeded",
+                "provider",
+                "provider_rate_limit",
+            ),
+            (
+                "provider error: upstream exploded (HTTP 503)",
+                "provider",
+                "provider_unavailable",
+            ),
+            (
+                "provider error: model refused to answer the request",
+                "provider",
+                "provider_refusal",
+            ),
+            (
+                "provider error: invalid chat-completions response structure",
+                "provider",
+                "provider_parse",
+            ),
+            (
+                "provider error: missing response content",
+                "provider",
+                "provider_extraction",
+            ),
+            ("provider error: request timed out", "provider", "timeout"),
+            (
+                "provider error: something brand new happened",
+                "provider",
+                "provider_error",
+            ),
+            (
+                "invalid endpoint: only HTTPS or loopback HTTP is permitted",
+                "provider",
+                "provider_error",
+            ),
+        ];
+        for (raw, source, reason) in cases {
+            let message = ui_error_message(raw, source);
+            // The raw detail must not survive into the event text.
+            assert_eq!(
+                classify_error(raw, source).0,
+                *reason,
+                "raw fixture misclassified: {raw}"
+            );
+            // Journal classification of the canonical text must not depend on
+            // the event's source label.
+            for label in ["system", "provider", "manual", "screen"] {
+                assert_eq!(
+                    classify_error(&message, label).0,
+                    *reason,
+                    "canonical text {message:?} from source {label} classified wrong"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ui_error_message_drops_endpoint_secrets() {
+        let raw = "provider error: cannot reach provider at \
+                   https://gw.example/sk-gate-123/v1/chat/completions?key=secret123 \
+                   — is it running?";
+        let message = ui_error_message(raw, "provider");
+        for secret in ["secret123", "sk-gate-123", "gw.example", "chat/completions"] {
+            assert!(
+                !message.contains(secret),
+                "message leaked {secret}: {message}"
+            );
+        }
+        let detail = redact_error_detail(raw);
+        assert!(
+            !detail.contains("secret123"),
+            "detail leaked query: {detail}"
+        );
+        assert!(
+            !detail.contains("sk-gate-123"),
+            "detail leaked path token: {detail}"
+        );
+        assert!(
+            detail.contains("gw.example"),
+            "detail lost the host: {detail}"
+        );
+        assert!(detail.chars().count() <= 400, "detail line unbounded");
+    }
 
     #[test]
     fn record_drops_content_bearing_fields_and_unknown_keys() {

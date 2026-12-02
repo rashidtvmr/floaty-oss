@@ -192,9 +192,11 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
                 emitter.send_answer_completed(label, &id, &text)?;
             }
             Some(Err(error)) => {
-                // The real reason replaces the fixed login/credits hint so the
-                // journal can tell refusal, transport and parsing failures apart.
-                emitter.send("error", label, Some(&id), Some(&error.to_string()))?;
+                // Canonical category-safe message replaces the fixed
+                // login/credits hint so the journal can tell refusal,
+                // transport and parsing failures apart; raw endpoint/payload
+                // detail is redacted to stderr, never into event JSON.
+                emitter.send_provider_error(label, Some(&id), &error)?;
             }
             None => break,
         }

@@ -15,7 +15,7 @@ use socket_stream_core::ai::{
 };
 use socket_stream_core::context::Deduplicator;
 use socket_stream_core::conversation::ConversationMessage;
-use socket_stream_core::diagnostics::DiagnosticLog;
+use socket_stream_core::diagnostics::{DiagnosticLog, redact_error_detail, ui_error_message};
 use std::collections::VecDeque;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
@@ -473,10 +473,13 @@ fn start_answer(
         tx.send_modify(|view| {
             view.done = true;
             view.failed = result.is_err();
-            view.error = result
-                .as_ref()
-                .err()
-                .map(|error| error.to_string().chars().take(500).collect());
+            view.error = result.as_ref().err().map(|error| {
+                // Canonical category-safe text for the panel and the error
+                // event; raw endpoint/payload detail is redacted to stderr.
+                let raw = error.to_string();
+                eprintln!("provider error detail: {}", redact_error_detail(&raw));
+                ui_error_message(&raw, "provider")
+            });
         });
     });
     (AnswerTask(task), rx)

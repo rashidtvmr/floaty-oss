@@ -165,7 +165,8 @@ class LiveState:
             category = "provider quota/rate limit"
         elif code is not None and 500 <= code <= 599:
             category = "provider unavailable"
-        elif "http " in text or "provider error:" in text or event.get("source") == "provider":
+        elif ("http " in text or "provider error:" in text or "provider " in text
+              or event.get("source") == "provider"):
             category = "provider request"
         elif any(word in text for word in ("permission", "accessibility", "capture", "device", "audio", "ocr")):
             category = "capture/permission"
