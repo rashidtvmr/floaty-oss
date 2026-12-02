@@ -272,6 +272,7 @@ def create_window():
             self.audio_device = "default"
             self.speaker_role = "interviewer"
             self._starting = False
+            self._starting_generation = None
             self.live_state = LiveState()
             from diagnostics import DiagnosticJournal
             self.diagnostics = DiagnosticJournal(session_id="ui")
@@ -1698,6 +1699,7 @@ def create_window():
                 return
             self._starting = True
             generation = self._process_generation
+            self._starting_generation = generation
             self._live_mode = True
             self._events_closed = False
             self.live_state = LiveState()
@@ -1723,10 +1725,21 @@ def create_window():
                     errors, notes = ["Source readiness check could not complete. Check the desktop services and retry."], []
 
                 def ready():
-                    if self._exiting or not self._starting or generation != self._process_generation:
+                    if self._exiting or not self._starting:
                         return False
-                    self._starting = False
-                    self.update_start_button()
+                    if generation == getattr(self, "_starting_generation", generation):
+                        # This preflight still owns the pending start: release
+                        # the flag even when a later operation moved the
+                        # process generation on, or Start deadlocks until the
+                        # app is relaunched.
+                        self._starting = False
+                        self._starting_generation = None
+                        self.update_start_button()
+                    if generation != self._process_generation:
+                        # A newer operation took over while readiness ran; it
+                        # owns the process, so never launch from this stale
+                        # completion.
+                        return False
                     if errors:
                         message = "\n".join(errors)
                         self.apply_live_event(dict(schema=1, type="error", source="system",

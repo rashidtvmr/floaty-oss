@@ -624,6 +624,34 @@ class DesktopProbeIntegrationTests(unittest.TestCase):
                     break
         self.assertEqual(launched, [])
 
+    def test_generation_change_during_preflight_releases_start_lock(self):
+        # A standalone launch (for example the Capture button's one-shot ask)
+        # bumps the process generation while a start preflight is in flight.
+        # The stale readiness must still release _starting, or Start and
+        # Capture stay dead until the app is relaunched, and it must never
+        # launch the superseded start.
+        app = self.create()
+        self.drain_until(lambda: not app._capture_status_pending)
+        launched = self.prepare_start(app)
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def preflight(*_args, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(2))
+            return [], []
+
+        with patch.dict(sys.modules, source_preflight=SimpleNamespace(check_sources=preflight)):
+            app.start()
+            self.assertTrue(entered.wait(1))
+            self.assertTrue(app._starting)
+            # What run_cli does when a later standalone capture launches.
+            app._process_generation += 1
+            release.set()
+            self.drain_until(lambda: not app._starting)
+        self.assertIsNone(app._starting_generation)
+        self.assertEqual(launched, [])
+
 
 if __name__ == "__main__":
     unittest.main()
