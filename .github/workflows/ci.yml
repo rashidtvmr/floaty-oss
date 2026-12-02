@@ -33,7 +33,9 @@ jobs:
           test -x target/native-helpers/socket_stream_gui
           test -x target/native-helpers/socket_stream_system_audio
           test -x target/native-helpers/socket_stream_audio_stream
-          target/native-helpers/socket_stream_audio_stream --help >/dev/null 2>&1 || test "$?" -eq 2
+          status=0
+          target/native-helpers/socket_stream_audio_stream --help >/dev/null 2>&1 || status=$?
+          test "$status" -eq 2
       - name: Python helper syntax and runner tests
         run: |
           python3 -m py_compile scripts/linux-accessibility.py scripts/linux-portal-capture.py scripts/task_queue.py scripts/dev_agent_runner.py apps/socket_stream_desktop/ui/linux-gtk.py
