@@ -103,11 +103,18 @@ fn helper_output(
 }
 
 fn run_helper(command: Command) -> Result<std::process::Output, AccessibilityError> {
+    // Degraded Chromium AT-SPI trees need ~10.6s for useful content; keep a
+    // bounded cancellation window that also covers helper serialization.
+    const LINUX_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(18);
     #[cfg(unix)]
     {
         helper_output(
             command,
-            std::time::Duration::from_secs(if cfg!(target_os = "macos") { 15 } else { 6 }),
+            if cfg!(target_os = "macos") {
+                std::time::Duration::from_secs(15)
+            } else {
+                LINUX_TIMEOUT
+            },
         )
     }
     #[cfg(not(unix))]

@@ -59,6 +59,10 @@ HYDRATION_DOC_SCAN_NODES = 48
 HYDRATION_DOC_DEPTH = 8
 HYDRATION_MIN_TEXT_CHARS = 64
 HYDRATION_MIN_TEXT_NODES = 1
+# A cold/degraded Chromium tree can take ~10.6s for a useful 381-node read.
+# Keep cancellation bounded, but leave time for content serialization rather
+# than returning a toolbar-only partial result at the old four-second cutoff.
+LINUX_READ_DEADLINE_SECONDS = 16.0
 DOCUMENT_TEXT_ROLES = ("paragraph", "static", "text", "label", "heading",
                        "article", "caption", "list item", "blockquote",
                        "content", "description")
@@ -985,7 +989,7 @@ def main(argv=None):
         raise ReadDeadline("Accessibility read timed out; focus the question window and retry")
 
     previous = signal.signal(signal.SIGALRM, deadline)
-    signal.setitimer(signal.ITIMER_REAL, 4.0)
+    signal.setitimer(signal.ITIMER_REAL, LINUX_READ_DEADLINE_SECONDS)
     try:
         if hasattr(Atspi, "set_timeout"):
             # Keep the native library's normal 800ms IPC tolerance, with a

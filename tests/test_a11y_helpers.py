@@ -1060,6 +1060,10 @@ class RuntimeInitializationTests(unittest.TestCase):
             self.assertEqual(json.loads(output)["nodes"], [])
             atspi.set_timeout.assert_called_once_with(800, 1500)
 
+    def test_linux_read_deadline_leaves_time_for_degraded_browser_content(self):
+        self.assertGreaterEqual(helper.LINUX_READ_DEADLINE_SECONDS, 12.0)
+        self.assertLessEqual(helper.LINUX_READ_DEADLINE_SECONDS, 20.0)
+
     def test_failed_bus_initialization_never_attempts_a_desktop_read(self):
         code, output, error, atspi, _ = self.run_helper([], init=2)
         self.assertEqual((code, output), (3, ""))
