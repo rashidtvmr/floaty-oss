@@ -23,6 +23,42 @@ ANSWER = (
     "Demo only: no microphone, AI inference, or screen reading."
 )
 COLORS = ((237, 10, 169), (9, 203, 232), (246, 215, 43))
+SESSION_ID = "demo-answer-panel"
+REQUEST_ID = "demo-answer-1"
+
+
+def demo_events():
+    """Synthetic Q&A as schema-1 events, the production panel input."""
+    events = []
+    sequence = 0
+
+    def emit(event_type, **fields):
+        nonlocal sequence
+        sequence += 1
+        event = {
+            "schema": 1,
+            "type": event_type,
+            "sequence": sequence,
+            "session_id": SESSION_ID,
+            "request_id": REQUEST_ID,
+        }
+        event.update(fields)
+        events.append(event)
+
+    emit("session_started")
+    emit("question_detected", text=QUESTION, display=QUESTION, source="manual")
+    emit("answer_started")
+    for start in range(0, len(ANSWER), 120):
+        emit("answer_delta", text=ANSWER[start:start + 120])
+    emit("answer_completed")
+    return events
+
+
+def feed_demo_content(panel):
+    """Load the synthetic Q&A through the panel's production event API."""
+    for event in demo_events():
+        panel.feed_event(event)
+    panel.set_status("DEMO · no screen/audio capture active")
 
 
 def draw_marker(widget, cairo):
@@ -76,9 +112,7 @@ def main():
     layout.pack_start(marker, False, False, 0)
     layout.reorder_child(marker, 1)
 
-    panel.set_question(QUESTION)
-    panel.set_answer(ANSWER)
-    panel.set_status("DEMO · no screen/audio capture active")
+    feed_demo_content(panel)
 
     def position():
         try:
