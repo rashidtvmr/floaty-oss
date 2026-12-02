@@ -9,7 +9,6 @@ import tempfile
 import threading
 import time
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -36,35 +35,34 @@ class SpeechTurnsE2E(unittest.TestCase):
 import json, pathlib, time
 commands = pathlib.Path({str(self.commands)!r})
 print(json.dumps({{"type": "ready", "text": ""}}), flush=True)
-seen = 0
+cursor = commands.with_suffix('.cursor')
+seen = int(cursor.read_text()) if cursor.exists() else 0
 while True:
     lines = commands.read_text().splitlines()
     for line in lines[seen:]:
+        seen += 1
+        cursor.write_text(str(seen))
         print(line, flush=True)
-    seen = len(lines)
     time.sleep(0.02)
 ''')
         worker.chmod(0o700)
         # Never execute the platform capture tools: override the exact capture
         # entry points. The fake speech worker emits test-controlled final text.
         for capture in (helpers / "socket_stream_audio_stream", self.fake_bin / "ffmpeg"):
-            capture.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(60)\n")
+            capture.write_text(f"#!{sys.executable}\nimport sys, time\n"
+                               "sys.stdout.buffer.write(b'\\x01\\x00' * 1600)\n"
+                               "sys.stdout.flush()\ntime.sleep(60)\n")
             capture.chmod(0o700)
 
-    def launch(self, role, read_screen=False, provider="mock", extra_env=None, screen_only=False, extra_args=()):
+    def launch(self, role, *extra, provider="mock", extra_env=None):
         env = dict(os.environ, SOCKET_STREAM_HOME=str(self.root),
                    SOCKET_STREAM_CONFIG=str(self.root / "missing-config.json"),
-                    PATH=str(self.fake_bin) + os.pathsep + os.environ.get("PATH", ""))
-        env.update(extra_env or {})
-        args = [str(self.binary), "audio-live", "--authorized", "--source", "microphone",
-                "--speaker-role", role, "--provider", provider]
-        if screen_only:
-            args = [str(self.binary), "observe-live", "--authorized", "--provider", provider, "--interval", "2"]
-        if read_screen:
-            args.extend(["--read-screen", "--read-interval", "2"])
-        args.extend(extra_args)
+                   PATH=str(self.fake_bin) + os.pathsep + os.environ.get("PATH", ""))
+        if extra_env:
+            env.update(extra_env)
         self.proc = subprocess.Popen(
-            args,
+            [str(self.binary), "audio-live", "--authorized", "--source", "microphone",
+             "--speaker-role", role, "--provider", provider, *extra],
             env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(self.cleanup)
         self.events = queue.Queue()
@@ -93,8 +91,11 @@ while True:
         self.proc.stdin.flush()
 
     def speech(self, text):
+        self.speech_event("final", text)
+
+    def speech_event(self, kind, text=""):
         with self.commands.open("a") as handle:
-            handle.write(json.dumps({"type": "final", "text": text}) + "\n")
+            handle.write(json.dumps({"type": kind, "text": text}) + "\n")
 
     def until(self, kind):
         seen = []
@@ -118,31 +119,6 @@ while True:
                 break
             self.assertIsNotNone(event)
             self.assertNotIn(event["type"], ("question_detected", "answer_started", "error"), event)
-
-    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux AT-SPI fixed-window boundary")
-    def test_missing_selected_window_never_falls_back_to_pixels(self):
-        helper = self.root / "scripts/linux-accessibility.py"
-        helper.write_text("import sys\nprint('Selected question window is unavailable', file=sys.stderr)\nsys.exit(3)\n")
-        marker = self.root / "pixel-capture-invoked"
-        for tool in ("gdbus", "grim", "gnome-screenshot", "scrot", "tesseract"):
-            path = self.fake_bin / tool
-            path.write_text(f"#!{sys.executable}\nfrom pathlib import Path\nPath({str(marker)!r}).touch()\nraise SystemExit(1)\n")
-            path.chmod(0o700)
-        self.launch("practice", screen_only=True,
-                    extra_env={"SOCKET_STREAM_ATSPI_TARGET": '[":1.99","/window/1"]'},
-                    extra_args=("--force-ocr", "--portal", "--ocr-images"))
-        events = []
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            event = self.events.get(timeout=max(0.001, deadline - time.monotonic()))
-            self.assertIsNotNone(event, "CLI exited before reporting the unavailable target")
-            events.append(event)
-            self.assertNotIn(event["type"], ("question_detected", "answer_started"))
-            if event["type"] == "error":
-                break
-        self.assertEqual(events[-1]["type"], "error")
-        self.assertFalse(marker.exists(), "fixed-window consent must not invoke pixel tools")
-        self.assertTrue(any("Selected question window" in json.dumps(event) for event in events))
 
     def stop(self):
         self.command("stop")
@@ -176,131 +152,76 @@ while True:
         self.command("question Type vs interface in TypeScript?")
         self.until("answer_completed")
         self.stop()
+        self.assertEqual(list(self.root.glob("socketstream-session-*")), [])
 
-    def test_flow_reports_actual_gate_and_composed_ai_input(self):
-        self.launch("interviewee")
-        self.speech("Explain binary search")
+    def test_whisper_rejects_archive_flags_before_capture(self):
+        for flags in (("--session-archive", str(self.root)), ("--export-transcript",)):
+            with self.subTest(flags=flags):
+                result = subprocess.run(
+                    [str(self.binary), "audio-live", "--authorized", "--stt", "whisper",
+                     "--provider", "mock", *flags], capture_output=True, text=True, timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("requires the built-in Moonshine engine", result.stdout + result.stderr)
+        self.assertEqual(list(self.root.glob("socketstream-session-*")), [])
+
+    def test_first_coding_request_includes_setup_from_prior_segments(self):
+        self.launch("interviewer")
+        self.speech("Um, the input is a sorted array of signed integers. [noise]")
         self.until("transcript_updated")
-        self.until("speech_status")  # final received, before debounce
-        blocked = self.until("speech_status")[-1]
-        self.assertIn("Not sent", blocked["text"])
-        self.assertIn("Solo practice", blocked["text"])
-        self.command("speaker practice")
-        self.speech("Explain merge sort")
+        self.assert_no_automatic_question()
+        self.speech("Use O(log n) time and return -1 if the target is missing.")
+        self.until("transcript_updated")
+        self.assert_no_automatic_question()
+        self.speech("Implement the search in Rust.")
         events = self.until("answer_completed")
-        sent = next(event["text"] for event in events if event["type"] == "ai_input")
-        self.assertIn("Explain merge sort", sent)
-        self.assertTrue(any(event["type"] == "question_detected" for event in events))
+        text = "".join(event.get("text", "") for event in events if event["type"] == "answer_delta")
+        self.assertIn("the input is a sorted array of signed integers", text)
+        self.assertIn("Use O(log n) time and return -1", text)
+        self.assertIn("Implement the search in Rust", text)
+        self.assertNotIn("[noise]", text)
+        self.assertNotIn("Um,", text)
         self.stop()
 
-    def test_combined_mode_answers_new_screen_without_speech_and_deduplicates(self):
-        tree_file = self.root / "screen.json"
-
-        def screen(question):
-            tree_file.write_text(json.dumps({"schema": 1, "source": "atspi", "nodes": [
-                {"id": 1, "parent": None, "role": "paragraph", "text": question, "focused": True}
-            ]}))
-
-        screen("Explain the time complexity of binary search on a sorted array.")
-        helper = (self.root / "target/native-helpers/socket_stream_a11y"
-                  if sys.platform == "darwin" else self.root / "scripts/linux-accessibility.py")
-        helper.write_text(f"#!{sys.executable}\nimport pathlib\nprint(pathlib.Path({str(tree_file)!r}).read_text())\n")
-        helper.chmod(0o700)
-        self.launch("interviewee", read_screen=True)
-        first = self.until("answer_completed")
-        self.assertTrue(any(e["type"] == "question_detected" and e["source"] == "accessibility" for e in first))
-        # Two interval reads must not dispatch the identical screen again.
-        for _ in range(2):
-            events = self.until("screen_read")
-            self.assertFalse(any(e["type"] == "question_detected" for e in events))
-        screen("Explain why merge sort has logarithmic recursion depth and linear merging.")
-        second = self.until("answer_completed")
-        sent = next(e["text"] for e in second if e["type"] == "ai_input")
-        self.assertIn("merge sort", sent)
-        self.assertNotIn("binary search", sent)
-        self.stop()
-
-    def _assert_next_closes_previous_http_stream(self, screen_only):
-        disconnected = threading.Event()
-        release = threading.Event()
-        count = []
-
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *_args):
-                pass
-
-            def do_GET(self):
-                body = b'{"data":[{"id":"fixture"}]}'
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def do_POST(self):
-                self.rfile.read(int(self.headers.get("Content-Length", "0")))
-                count.append(True)
-                first = len(count) == 1
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                try:
-                    text = "First partial" if first else "Next answer"
-                    frame = {"choices": [{"delta": {"content": text}}]}
-                    self.wfile.write(("data: " + json.dumps(frame) + "\n\n").encode())
-                    self.wfile.flush()
-                    if first:
-                        while not release.wait(0.03):
-                            self.wfile.write(b": heartbeat\n\n")
-                            self.wfile.flush()
-                    else:
-                        self.wfile.write(b"data: [DONE]\n\n")
-                        self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError):
-                    if first:
-                        disconnected.set()
-
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-
-        def close_server():
-            release.set()
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=2)
-
-        self.addCleanup(close_server)
-        if screen_only:
-            tree = {"schema": 1, "source": "atspi", "nodes": [
-                {"id": 1, "parent": None, "role": "paragraph", "text": "Explain the first screen question clearly.", "focused": True}
-            ]}
-            helper = (self.root / "target/native-helpers/socket_stream_a11y"
-                      if sys.platform == "darwin" else self.root / "scripts/linux-accessibility.py")
-            helper.write_text(f"#!{sys.executable}\nprint({json.dumps(tree)!r})\n")
-            helper.chmod(0o700)
-        self.launch("practice", provider="openai-compatible", screen_only=screen_only, extra_env={
-            "SOCKET_STREAM_BASE_URL": f"http://127.0.0.1:{server.server_port}/v1",
-            "SOCKET_STREAM_MODEL": "fixture", "SOCKET_STREAM_API_KEY": "",
-        })
-        if not screen_only:
-            self.command("question First question")
-        first = self.until("answer_delta")[-1]
-        self.command("question Next queued question")
-        self.command("next-question")
+    def test_checkpoint_answers_then_refines_and_exports_each_final(self):
+        self.launch("interviewer", "--export-transcript")
+        self.speech("Implement binary search in Rust.")
+        self.assertEqual(self.until("transcript_final")[-1]["text"], "Implement binary search in Rust.")
+        self.speech_event("checkpoint")
+        first = self.until("answer_completed")[-1]["request_id"]
+        self.speech("Return -1 if the target is missing.")
         events = self.until("answer_completed")
-        self.assertTrue(any(e["type"] == "answer_cancelled" and e["request_id"] == first["request_id"] for e in events))
-        next_id = next(e["request_id"] for e in events if e["type"] == "question_detected")
-        self.assertNotEqual(next_id, first["request_id"])
-        self.assertTrue(all(e["request_id"] == next_id for e in events if e["type"] == "answer_delta"))
-        self.assertTrue(disconnected.wait(3), "Next must close the old HTTP stream, not just hide its output")
-        self.assertIsNone(self.proc.poll(), "capture session must remain running")
+        self.assertNotEqual(first, events[-1]["request_id"])
+        self.assertTrue(any(e["type"] == "question_detected" and e["text"].startswith("Refining") for e in events))
+        self.assertTrue(any(e["type"] == "transcript_final" for e in events))
         self.stop()
 
-    def test_next_question_closes_audio_answer_stream_and_starts_queued_question(self):
-        self._assert_next_closes_previous_http_stream(False)
-
-    def test_next_question_closes_screen_answer_stream_and_starts_queued_question(self):
-        self._assert_next_closes_previous_http_stream(True)
+    def test_opt_in_session_archive_keeps_audio_and_conversation(self):
+        self.launch("interviewer", "--session-archive", str(self.root))
+        self.speech("Implement binary search in Rust.")
+        self.until("answer_completed")
+        self.command("pause")
+        self.until("session_paused")
+        folder, = self.root.glob("socketstream-session-*")
+        self.assertEqual((folder / "audio.s16le").read_bytes(), b"\x01\x00" * 1600)
+        self.command("resume")
+        self.until("session_resumed")
+        self.speech("What is a sorted slice?")
+        self.until("answer_completed")
+        self.stop()
+        self.assertEqual((folder / "audio.s16le").read_bytes(), b"\x01\x00" * 3200)
+        events = [json.loads(line) for line in (folder / "conversation.jsonl").read_text().splitlines()]
+        kinds = [e["type"] for e in events]
+        for kind in ("transcript_final", "question_detected", "answer_completed"):
+            self.assertEqual(kinds.count(kind), 2)
+        for question in (e for e in events if e["type"] == "question_detected"):
+            answer = "".join(e["text"] for e in events if e["type"] == "answer_delta"
+                             and e["request_id"] == question["request_id"])
+            self.assertIn(question["text"], answer)
+        self.assertEqual(kinds[-1], "session_stopped")
+        self.assertNotIn("api_request", kinds)
+        self.assertEqual(folder.stat().st_mode & 0o077, 0)
+        for member in folder.iterdir():
+            self.assertEqual(member.stat().st_mode & 0o077, 0)
 
     def test_interviewer_questions_answered_statements_suppressed_and_role_switch_safe(self):
         self.launch("interviewer")

@@ -297,6 +297,8 @@ class SourceContract(unittest.TestCase):
             # Questions and answers now share the single selectable TextView.
         ):
             self.assertIn(expected, pairs)
+        self.assertNotIn(("self.full_question", "button-press-event"), pairs)
+        self.assertIn("on_press=self._on_selectable_press", ast.unparse(self.method("__init__")))
 
     def test_constructor_keeps_the_panel_nonactivating_by_default(self):
         calls = [(ast.unparse(node.func), [ast.unparse(arg) for arg in node.args])

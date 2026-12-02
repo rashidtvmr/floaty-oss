@@ -14,11 +14,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_EVENT_BYTES: usize = 128 * 1024;
 const MAX_REPLAY_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_ARCHIVE_TEXT_BYTES: usize = 32 * 1024 * 1024;
 
 pub struct Emitter {
     pub session_id: String,
     sequence: u64,
     diagnostics: Option<DiagnosticLog>,
+    archive: Option<(io::BufWriter<std::fs::File>, usize)>,
 }
 
 impl Emitter {
@@ -32,6 +34,7 @@ impl Emitter {
             session_id,
             sequence: 0,
             diagnostics,
+            archive: None,
         }
     }
 
@@ -39,6 +42,10 @@ impl Emitter {
     /// the same session ID as the live event stream.
     pub fn diagnostics(&self) -> Option<DiagnosticLog> {
         self.diagnostics.clone()
+    }
+
+    pub fn archive_to(&mut self, file: std::fs::File) {
+        self.archive = Some((io::BufWriter::new(file), 0));
     }
 
     fn log_event(
@@ -205,7 +212,36 @@ impl Emitter {
         Ok(())
     }
 
-    fn write(&self, event: &Value) -> Result<(), String> {
+    fn write(&mut self, event: &Value) -> Result<(), String> {
+        if let Some((file, written)) = &mut self.archive
+            && matches!(
+                event["type"].as_str(),
+                Some(
+                    "session_started"
+                        | "session_stopped"
+                        | "session_paused"
+                        | "session_resumed"
+                        | "transcript_final"
+                        | "question_detected"
+                        | "answer_started"
+                        | "answer_delta"
+                        | "answer_completed"
+                )
+            )
+        {
+            let data =
+                serde_json::to_vec(event).map_err(|_| "Cannot serialize session archive.")?;
+            if data.len() >= MAX_ARCHIVE_TEXT_BYTES.saturating_sub(*written) {
+                return Err(
+                    "Session archive reached its text size limit; start a new session.".into(),
+                );
+            }
+            file.write_all(&data)
+                .and_then(|_| file.write_all(b"\n"))
+                .and_then(|_| file.flush())
+                .map_err(|_| "Cannot write session archive.")?;
+            *written += data.len() + 1;
+        }
         let mut stdout = io::stdout().lock();
         serde_json::to_writer(&mut stdout, event).map_err(|_| "cannot serialize live event")?;
         stdout

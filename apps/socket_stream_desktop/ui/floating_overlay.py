@@ -32,6 +32,7 @@ if str(_HERE) not in sys.path:
 from live_state import LiveState  # noqa: E402  (path set above)
 from diagnostics import DiagnosticJournal  # noqa: E402  (path set above)
 from answer_format import answer_parts, conversation_turn_runs  # noqa: E402
+from conversation_reader import ConversationReader  # noqa: E402
 from ui_theme import install_theme, style  # noqa: E402
 from capture_rules import PANEL_APP_ID, PANEL_WM_CLASS  # noqa: E402  (path set above)
 from overlay_guard import (  # noqa: E402  (path set above)
@@ -301,9 +302,9 @@ class FloatingOverlay:
                  on_copy=None, on_minimize=None, on_settings=None, state=None,
                  on_selection_changed=None, font_size=16, reduced_motion=False,
                  on_ask=None, on_capture=None, cursor_blending=True,
-                   on_cursor_blending=None, on_next_question=None, theme="light",
-                  on_start=None, on_sources=None, on_profile=None, on_model=None,
-                  on_providers=None, on_window=None, on_models=None, on_audio=None):
+                 on_cursor_blending=None, on_next_question=None, theme="light",
+                 on_start=None, on_sources=None, on_profile=None, on_model=None,
+                 on_providers=None, on_window=None, on_models=None, on_audio=None):
         import gi
 
         gi.require_version("Gdk", "3.0")
@@ -612,6 +613,15 @@ class FloatingOverlay:
         # Wheel/trackpad scrolling must outrank a render's pending restore.
         self.answer_scroll.connect("scroll-event", self._on_answer_scroll)
         self.answer_stack.add_named(self.answer_scroll, "answer")
+        # The production reader is a vertically stacked, scrollable chat feed.
+        # Keep the legacy answer widgets as an inert compatibility surface; the
+        # reader owns presentation and preserves each question/answer pair.
+        self.chat_scroll = Gtk.ScrolledWindow()
+        self.chat_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.answer_stack.add_named(self.chat_scroll, "conversation")
+        self.conversation = ConversationReader(
+            self.chat_scroll, self.pin_question, self.follow_latest,
+            lambda: self._motion_enabled, on_press=self._on_selectable_press)
         empty = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         empty.set_valign(Gtk.Align.CENTER)
         self.empty_title = Gtk.Label(label="A little space to think.")
@@ -955,8 +965,8 @@ class FloatingOverlay:
                     "Wayland, so the whole panel accepts input.")
         if self.cursor_blending:
             return ("Cursor blending on: the panel background passes hover and clicks "
-                    "through to the window below (X11/XWayland). Answers always accept "
-                    "selection and scrolling.")
+                    "through to the window below (X11/XWayland). Turn off to select "
+                    "and scroll the whole panel.")
         return ("Cursor blending off: the whole panel accepts clicks, selection and "
                 "scrolling. Turn on to let the background pass through.")
 
@@ -1171,6 +1181,7 @@ class FloatingOverlay:
         for widget in (self.history_revealer, self.answer_stack, self.history_stack):
             widget.set_transition_duration(duration)
         self._motion_enabled = duration > 0
+        self.conversation.set_motion_duration(duration)
         self._update_code_size()
 
     def _create_answer_tags(self):
@@ -1591,7 +1602,7 @@ class FloatingOverlay:
         self.window.set_opacity(0.45)
 
         def tick(_widget, _clock):
-            progress = min(1.0, (self._GLib.get_monotonic_time() - start) / 140000)
+            progress = min(1.0, (self._GLib.get_monotonic_time() - start) / 160000)
             eased = 1 - (1 - progress) ** 3
             self.window.set_opacity(0.45 + 0.55 * eased)
             if progress >= 1:
@@ -1778,6 +1789,7 @@ class FloatingOverlay:
             engine["status"] == "thinking" and engine["request_id"] != self._skip_request_id
             and (self._on_next_question is not None or self._child is not None)))
         key = (state["session_id"], state["request_id"])
+        key_changed = key != self._display_request
         if state["session_id"] != self._render_session:
             self._render_session = state["session_id"]
             self._conversation_cache.clear()
@@ -1788,7 +1800,7 @@ class FloatingOverlay:
             self._pin_buttons.clear()
             self._pin_anchors.clear()
             self.pin_button = None
-        if key != self._display_request:
+        if key_changed:
             self._display_request = key
             if not state["pinned"] and state["request_id"]:
                 self._new_turn = state["request_id"]
@@ -1796,6 +1808,11 @@ class FloatingOverlay:
         # Source/history changes may occur without any change to the selected
         # answer, especially while an older question is pinned.
         self._schedule_render()
+        self.conversation.update(self._model.state.history(),
+                                 pinned_id=state.get("request_id") if state.get("pinned") else "",
+                                 session_id=state.get("session_id", ""))
+        if self.conversation.card_count() and key_changed and state.get("pinned"):
+            self.conversation.jump(state["request_id"])
         sources = {"screen": "Screen", "accessibility": "Accessibility", "ocr": "Local OCR",
                    "microphone": "Microphone", "playback": "System audio", "file": "Imported",
                    "manual": "Typed question"}
