@@ -2,7 +2,7 @@
 # Reassemble the selected installer from the numbered parts in this checkout.
 set -eu
 case ${1:-} in
-    macos) prefix=socket_stream_macos-arm64- ;;
+    macos|macos-zip) prefix=socket_stream_macos-arm64- ;;
     linux) prefix=socket_stream_linux-x86_64- ;;
     *) printf 'Usage: sh assemble.sh macos|linux\n' >&2; exit 2 ;;
 esac
