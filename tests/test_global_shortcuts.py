@@ -152,6 +152,31 @@ def test_binding_for_unknown_action_is_not_reported_active():
     assert status == ["Global shortcuts unavailable: no requested shortcuts were bound"]
 
 
+def test_missing_trigger_is_not_replaced_by_preferred_trigger():
+    glib, gio, status, actions = GLib(), Gio(), [], []
+    portal = module.GlobalShortcutsPortal(glib, gio, actions.append, status.append)
+    portal._registrations = {item.action: item for item in module.DEFAULT_GLOBAL_SHORTCUTS}
+    portal._report_bound({"shortcuts": [("capture_screen", {})]})
+    for callback, args in glib.idles:
+        callback(*args)
+    assert status == ["Global shortcuts active: capture_screen (trigger unavailable)"]
+    assert "CTRL+ALT+C" not in status[0]
+
+
+def test_shortcuts_changed_replaces_current_assignments():
+    glib, gio, status, actions = GLib(), Gio(), [], []
+    portal = module.GlobalShortcutsPortal(glib, gio, actions.append, status.append)
+    portal._session = "/session/1"
+    portal._registrations = {item.action: item for item in module.DEFAULT_GLOBAL_SHORTCUTS}
+    portal._shortcuts_changed(None, None, None, None, None, Variant(
+        "(oa(sa{sv}))", ("/session/1", [("scroll_answer_up", {
+            "trigger_description": Variant("s", "Alt+U")})])))
+    for callback, args in glib.idles:
+        callback(*args)
+    assert status == ["Global shortcuts active: scroll_answer_up (Alt+U)"]
+    assert "capture_screen" not in status[0]
+
+
 def test_registration_uses_resolved_saved_mapping():
     glib, gio, status, actions = GLib(), Gio(), [], []
     accelerator = type("Accelerator", (), {

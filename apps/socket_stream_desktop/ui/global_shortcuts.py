@@ -76,6 +76,7 @@ class GlobalShortcutsPortal:
         self._session = None
         self._request_subscriptions = []
         self._activation_subscription = None
+        self._changed_subscription = None
         self._pending_requests = {}
         self._early_responses = {}
         self._registrations = {}
@@ -135,6 +136,10 @@ class GlobalShortcutsPortal:
             PORTAL_BUS, PORTAL_IFACE, "Activated", PORTAL_PATH, None,
             self._Gio.DBusSignalFlags.NONE, self._activated,
         )
+        self._changed_subscription = self._bus.signal_subscribe(
+            PORTAL_BUS, PORTAL_IFACE, "ShortcutsChanged", PORTAL_PATH, None,
+            self._Gio.DBusSignalFlags.NONE, self._shortcuts_changed,
+        )
         registrations = (global_shortcuts_for(self._shortcuts)
                          if self._shortcuts is not None else DEFAULT_GLOBAL_SHORTCUTS)
         shortcuts = [(item.action, {"description": self._GLib.Variant("s", item.description),
@@ -162,11 +167,21 @@ class GlobalShortcutsPortal:
         if code != 0:
             self._status("Global shortcut consent denied or binding conflicted")
             return
+        self._report_bound(values)
+
+    def _report_bound(self, values):
+        """Report only assignments returned by the portal, never preferences."""
+        if not isinstance(values, dict):
+            self._status("Global shortcuts unavailable: malformed portal bindings")
+            return
         bound = values.get("shortcuts")
         if bound is None:
             self._status("Global shortcuts unavailable: portal returned no bindings")
             return
         bound = bound.unpack() if hasattr(bound, "unpack") else bound
+        if not isinstance(bound, (list, tuple)):
+            self._status("Global shortcuts unavailable: malformed portal bindings")
+            return
         actual = []
         for item in bound:
             try:
@@ -175,17 +190,34 @@ class GlobalShortcutsPortal:
                               else properties)
             except (TypeError, ValueError):
                 continue
+            if not isinstance(action, str) or not isinstance(properties, dict):
+                continue
             if action not in self._registrations:
                 continue
             trigger = properties.get("trigger_description")
             if hasattr(trigger, "unpack"):
                 trigger = trigger.unpack()
-            actual.append((action, trigger or self._registrations[action].trigger))
+            if not isinstance(trigger, str) or not trigger.strip():
+                trigger = "trigger unavailable"
+            actual.append((action, trigger))
         if not actual:
             self._status("Global shortcuts unavailable: no requested shortcuts were bound")
             return
         details = ", ".join(f"{action} ({trigger})" for action, trigger in actual)
         self._status(f"Global shortcuts active: {details}")
+
+    def _shortcuts_changed(self, _connection, _sender, _path, _iface, _signal,
+                           params):
+        if self._closed:
+            return
+        try:
+            session, shortcuts = params.unpack()
+        except (TypeError, ValueError):
+            self._status("Global shortcuts unavailable: malformed portal update")
+            return
+        if session != self._session:
+            return
+        self._report_bound({"shortcuts": shortcuts})
 
     def _activated(self, _connection, _sender, _path, _iface, _signal, params):
         if self._closed:
@@ -212,6 +244,9 @@ class GlobalShortcutsPortal:
             if self._activation_subscription is not None:
                 self._bus.signal_unsubscribe(self._activation_subscription)
                 self._activation_subscription = None
+            if self._changed_subscription is not None:
+                self._bus.signal_unsubscribe(self._changed_subscription)
+                self._changed_subscription = None
             self._pending_requests.clear()
             self._early_responses.clear()
             if self._session:
