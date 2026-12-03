@@ -51,7 +51,8 @@ setup_mutter_guard() {
     selected=$(resolve_mutter_bundle "$bundle") || return
     build=$(printf '%s\n' "$selected" | sed -n '1p'); destdir=$(printf '%s\n' "$selected" | sed -n '2p')
     dsc=$(printf '%s\n' "$selected" | sed -n '3p'); patch=$(printf '%s\n' "$selected" | sed -n '4p')
-    command -v sudo >/dev/null 2>&1 || { printf 'Mutter guard publisher requires sudo; install skipped.\n' >&2; return 1; }
+    command -v sudo >/dev/null 2>&1 || { printf 'Mutter guard publisher requires sudo; install skipped. Install sudo and retry.\n' >&2; return 1; }
+    command -v patchelf >/dev/null 2>&1 || { printf 'Mutter guard publisher requires patchelf. Install it (for Debian/Ubuntu: sudo apt install patchelf) and retry.\n' >&2; return 1; }
     printf 'Publishing validated Mutter runtime...\n'
     sudo /usr/bin/python3 "$ROOT/native/mutter-capture-filter/stage_runtime.py" \
         --build "$build" --destdir "$destdir" --source-dsc "$dsc" --patch "$patch"
@@ -78,7 +79,7 @@ cat > "$APPS/io.github.socketstream.SocketStream.desktop" <<EOF
 Type=Application
 Name=SocketStream
 Comment=Consent-based practice assistant
-Exec=$BIN/socketstream-identified-start
+Exec=env SOCKET_STREAM_HOME=$ROOT $BIN/socketstream-identified-start
 TryExec=$BIN/socketstream-identified-start
 Terminal=false
 Categories=Utility;

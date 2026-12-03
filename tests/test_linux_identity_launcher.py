@@ -71,3 +71,10 @@ def test_identified_launcher_uses_private_tmp_and_serializes_startup():
     assert 'exec 9>"$LOCKFILE"' in script
     assert "flock -n 9" in script
     assert "--wait" not in script  # Scope commands run synchronously already.
+
+
+def test_packaged_launcher_uses_archive_root_not_source_tree_or_home_tool():
+    script = (ROOT / "scripts/start-linux-identified.sh").read_text()
+    assert "SOCKET_STREAM_HOME" in script
+    assert "$ROOT/socket_stream" in script
+    assert "practice-appctl" not in script

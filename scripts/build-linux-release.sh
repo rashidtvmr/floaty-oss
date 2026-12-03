@@ -37,6 +37,7 @@ for ui_module in "$ROOT"/apps/socket_stream_desktop/ui/*.py; do
 done
 cp "$ROOT/security-lab/overlay_probe.py" "$PKG/security-lab/overlay_probe.py"
 cp "$ROOT/scripts/install-linux-desktop.sh" "$PKG/scripts/install-linux-desktop.sh"
+cp "$ROOT/scripts/start-linux-identified.sh" "$PKG/scripts/start-linux-identified.sh"
 for guard_file in launch-gnome-shell startup_guard.py startup_probe.py validate_runtime.py stage_runtime.py patch_mutter.py; do
   cp "$ROOT/native/mutter-capture-filter/$guard_file" "$PKG/native/mutter-capture-filter/$guard_file"
 done
