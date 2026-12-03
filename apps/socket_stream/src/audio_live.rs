@@ -168,9 +168,9 @@ impl WhisperSpoken {
 
 pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
     match option(args, "--stt").as_deref().unwrap_or("moonshine") {
-        "moonshine" => return crate::moonshine_live::run(args, provider).await,
+        "hex" | "moonshine" => return crate::moonshine_live::run(args, provider).await,
         "whisper" => {}
-        _ => return Err("--stt must be moonshine or whisper".into()),
+        _ => return Err("--stt must be hex, moonshine or whisper".into()),
     }
     if args.iter().any(|arg| arg == "--session-reference-stdin") {
         return Err("Reference context requires the built-in Moonshine engine.".into());

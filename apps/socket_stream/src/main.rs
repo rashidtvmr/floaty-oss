@@ -2,6 +2,7 @@ mod ask;
 mod audio_live;
 mod auth_commands;
 mod extraction_benchmark;
+mod hex_stream;
 mod hotkeys;
 #[allow(dead_code)]
 mod live_context;
@@ -37,7 +38,7 @@ fn usage() {
     eprintln!("    macOS: NSWindow.sharingType in the installed app; Linux: capture_rules.py;");
     eprintln!("    Windows reports unsupported (no desktop entrypoint or installer)");
     eprintln!(
-        "  audio-live --authorized --source microphone|system [--stt moonshine|whisper] [--device DEVICE] [--provider PROVIDER] [--read-screen] [--portal] [--vision|--no-vision]"
+        "  audio-live --authorized --source microphone|system [--stt hex|moonshine|whisper] [--device DEVICE] [--provider PROVIDER] [--read-screen] [--portal] [--vision|--no-vision]"
     );
     eprintln!("    Moonshine is built in; legacy Whisper requires --stt whisper --model MODEL.");
     eprintln!(

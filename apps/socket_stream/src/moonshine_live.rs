@@ -4,6 +4,7 @@
 //! --read-screen, a parallel reader keeps the latest screen text (and, for
 //! OpenAI-compatible providers, a screenshot for model vision) so spoken and
 //! manually typed questions are answered with on-screen context.
+use crate::hex_stream::{HexEndpoint, HexEvent, SampleFormat, StreamSession};
 use crate::live_context::{LiveContext, LiveTurn, SCREEN_QUESTION, ScreenInput};
 use crate::live_events::Emitter;
 use crate::live_observe::{ScreenReader, a11y_options, bound_context, plausible_question};
@@ -19,6 +20,7 @@ use socket_stream_core::diagnostics::{redact_error_detail, ui_error_message};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, watch};
@@ -271,9 +273,32 @@ async fn capture_command(root: &Path, source: &str, device: &str) -> Result<Comm
 }
 
 struct SpeechSession {
-    worker: Child,
+    worker: Option<Child>,
     capture: Option<Child>,
     tasks: Vec<JoinHandle<()>>,
+    hex: Option<OwnedHexStream>,
+}
+
+struct OwnedHexStream(Option<Arc<StreamSession>>);
+
+impl OwnedHexStream {
+    fn cancellation(&mut self) -> Option<JoinHandle<()>> {
+        let stream = self.0.take()?;
+        Some(tokio::task::spawn_blocking(move || {
+            let _ = stream.cancel();
+        }))
+    }
+
+    fn stream(&self) -> Arc<StreamSession> {
+        Arc::clone(self.0.as_ref().expect("active Hex stream"))
+    }
+}
+
+impl Drop for OwnedHexStream {
+    fn drop(&mut self) {
+        // Also cancel if Stop interrupts initialization or an event fails.
+        self.cancellation();
+    }
 }
 
 impl Drop for SpeechSession {
@@ -306,13 +331,16 @@ impl SpeechSession {
                 .stdout(Stdio::piped()),
         )?;
         let mut session = Self {
-            worker,
+            worker: Some(worker),
             capture: None,
             tasks: Vec::new(),
+            hex: None,
         };
         let mut reader = BufReader::new(
             session
                 .worker
+                .as_mut()
+                .expect("Moonshine worker was just started")
                 .stdout
                 .take()
                 .ok_or("Missing speech event pipe.")?,
@@ -336,6 +364,8 @@ impl SpeechSession {
         session.capture = Some(capture);
         let mut input = session
             .worker
+            .as_mut()
+            .expect("Moonshine worker was just started")
             .stdin
             .take()
             .ok_or("Missing speech input pipe.")?;
@@ -376,9 +406,130 @@ impl SpeechSession {
         if let Some(capture) = &mut self.capture {
             let _ = capture.kill().await;
         }
-        let _ = self.worker.kill().await;
+        if let Some(worker) = &mut self.worker {
+            let _ = worker.kill().await;
+        }
+        if let Some(task) = self.hex.as_mut().and_then(OwnedHexStream::cancellation) {
+            let _ = task.await;
+        }
         for task in self.tasks.drain(..) {
             let _ = task.await;
+        }
+    }
+
+    async fn start_hex(
+        root: &Path,
+        source: &str,
+        device: &str,
+        generation: u64,
+        tx: mpsc::Sender<(u64, Result<SpeechEvent, String>)>,
+        archive_audio: Option<&std::fs::File>,
+    ) -> Result<Self, String> {
+        let hex = tokio::task::spawn_blocking(|| {
+            let endpoint = HexEndpoint::discover()
+                .map_err(|_| "Open Hex with local API v2 enabled and a dictation model loaded.")?;
+            if !endpoint.streams_available().unwrap_or(false) {
+                return Err(
+                    "Hex live streaming is unavailable. Open Hex with a supported dictation model.",
+                );
+            }
+            endpoint
+                .start(SampleFormat::S16Le)
+                .map(|stream| OwnedHexStream(Some(Arc::new(stream))))
+                .map_err(|error| match error.code() {
+                    Some("stream-busy") => "Hex is busy with another transcription stream.",
+                    Some("model-not-loaded") => "Load a dictation model in Hex before listening.",
+                    _ => "Could not start the local Hex transcription stream.",
+                })
+        })
+        .await
+        .map_err(|_| "Hex initialization failed.")??;
+        let archive = archive_audio
+            .map(std::fs::File::try_clone)
+            .transpose()
+            .map_err(|_| "Cannot access session audio file.")?
+            .map(tokio::fs::File::from_std);
+        let mut command = capture_command(root, source, device).await?;
+        let mut capture = child(command.stdin(Stdio::null()).stdout(Stdio::piped()))?;
+        let audio = capture.stdout.take().ok_or("Missing audio pipe.")?;
+        let stream = hex.stream();
+        let events_tx = tx.clone();
+        let events = tokio::task::spawn_blocking(move || {
+            let _ = stream.events(|event| match event {
+                HexEvent::Partial {
+                    stable, tentative, ..
+                } => events_tx
+                    .blocking_send((
+                        generation,
+                        Ok(SpeechEvent::Partial(
+                            format!("{stable}{tentative}")
+                                .chars()
+                                .take(MAX_TEXT)
+                                .collect(),
+                        )),
+                    ))
+                    .is_ok(),
+                HexEvent::Segment(segment) => events_tx
+                    .blocking_send((
+                        generation,
+                        Ok(SpeechEvent::Final(
+                            segment.text.chars().take(MAX_TEXT).collect(),
+                        )),
+                    ))
+                    .is_ok(),
+                _ => true,
+            });
+            let _ = events_tx.blocking_send((
+                generation,
+                Err("Hex transcription ended; check the running Hex app.".into()),
+            ));
+        });
+        let stream = hex.stream();
+        let pump = tokio::spawn(async move {
+            let reason = pump_hex_audio(stream, audio, archive).await;
+            let _ = tx.send((generation, Err(reason.into()))).await;
+        });
+        // The blocking events reader is released by cancellation; don't join it
+        // on the session loop (it can be sending to the bounded event channel).
+        drop(events);
+        Ok(Self {
+            worker: None,
+            capture: Some(capture),
+            tasks: vec![pump],
+            hex: Some(hex),
+        })
+    }
+}
+
+async fn pump_hex_audio(
+    stream: Arc<StreamSession>,
+    mut audio: impl tokio::io::AsyncRead + Unpin,
+    mut archive: Option<tokio::fs::File>,
+) -> &'static str {
+    let mut written = match &mut archive {
+        Some(file) => match file.metadata().await {
+            Ok(metadata) => metadata.len(),
+            Err(_) => return "Cannot access session audio file.",
+        },
+        None => 0,
+    };
+    loop {
+        let mut chunk = vec![0; 3200]; // 100 ms at 16 kHz s16le mono.
+        if audio.read_exact(&mut chunk).await.is_err() {
+            return "Audio input stopped; check the device and OS permission.";
+        }
+        if let Some(file) = &mut archive {
+            written = written.saturating_add(chunk.len() as u64);
+            if written > MAX_ARCHIVE_AUDIO_BYTES || file.write_all(&chunk).await.is_err() {
+                return "Session audio archive reached its limit or could not be written.";
+            }
+        }
+        let stream = Arc::clone(&stream);
+        if !matches!(
+            tokio::task::spawn_blocking(move || stream.push_pcm(&chunk)).await,
+            Ok(Ok(()))
+        ) {
+            return "Hex could not accept local audio; check the running Hex app.";
         }
     }
 }
@@ -801,6 +952,7 @@ async fn run_session(
         return Err("--source must be microphone or system.".into());
     }
     let device = option(args, "--device").unwrap_or_else(|| "default".into());
+    let use_hex = option(args, "--stt").as_deref() == Some("hex");
     // Explicit CLI export only: the caller owns the stdout destination. Keep
     // individual recognizer segments (including ones the turn gate suppresses).
     let archive_parent = option(args, "--session-archive");
@@ -944,23 +1096,19 @@ async fn run_session(
             answer_sent = 0;
         }};
     }
-    loop {
-        // Startup remains cancellable: no capture survives a cancelled future.
-        let startup = async {
-            if starting {
-                SpeechSession::start(
-                    &root,
-                    &source,
-                    &device,
-                    generation,
-                    tx.clone(),
-                    archive_audio.as_ref(),
-                )
-                .await
+    let start_speech = |generation| {
+        let tx = tx.clone();
+        let (root, source, device, archive) = (&root, &source, &device, archive_audio.as_ref());
+        Box::pin(async move {
+            if use_hex {
+                SpeechSession::start_hex(root, source, device, generation, tx, archive).await
             } else {
-                std::future::pending().await
+                SpeechSession::start(root, source, device, generation, tx, archive).await
             }
-        };
+        })
+    };
+    let mut startup = Some(start_speech(generation));
+    loop {
         tokio::select! {
             biased;
             _ = &mut interrupt => break,
@@ -976,6 +1124,7 @@ async fn run_session(
                     }
                     Some("pause") if !paused => {
                         starting = false;
+                        startup = None;
                         paused = true;
                         generation += 1;
                         if let Some(mut old) = session.take() { old.stop().await; }
@@ -1000,6 +1149,7 @@ async fn run_session(
                     Some("resume") if paused => {
                         paused = false;
                         starting = true;
+                        startup = Some(start_speech(generation));
                         transcript.last_final = None;
                         screen_dedup.rearm();
                         let _ = reader_signals.send(ReaderSignal::Resume(generation));
@@ -1101,9 +1251,10 @@ async fn run_session(
                     }
                 }
             }
-            result = startup, if starting => {
+            result = async { startup.as_mut().expect("startup is present while starting").await }, if starting => {
                 session = Some(result?);
                 starting = false;
+                startup = None;
             }
             Some((epoch, event)) = events.recv() => {
                 if epoch != generation || paused { continue; }

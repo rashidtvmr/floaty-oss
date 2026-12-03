@@ -125,7 +125,7 @@ class IncrementalScreenE2E(unittest.TestCase):
         temporary.write_text(json.dumps(value))
         temporary.replace(self.tree_file)
 
-    def start(self, mode="observe-live", interval=3600, reference=None):
+    def start(self, mode="observe-live", interval=3600, reference=None, *, hex_home=None):
         env = dict(os.environ, SOCKET_STREAM_HOME=str(self.root),
                    SOCKET_STREAM_CONFIG=str(self.root / "absent.json"),
                    SOCKET_STREAM_BASE_URL=f"http://127.0.0.1:{self.provider.server.server_port}/v1",
@@ -142,6 +142,9 @@ class IncrementalScreenE2E(unittest.TestCase):
                          str(interval), "--no-vision"])
         if reference is not None:
             args.append("--session-reference-stdin")
+        if hex_home is not None:
+            env.update(HOME=str(hex_home), XDG_DATA_HOME=str(hex_home))
+            args.extend(["--stt", "hex"])
         self.proc = subprocess.Popen(args, cwd=ROOT, env=env, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.events = queue.Queue()
@@ -251,6 +254,102 @@ class IncrementalScreenE2E(unittest.TestCase):
 
     def test_audio_reference_is_outbound_only(self):
         self.assert_reference_is_outbound_only("audio-live")
+
+    def test_missing_hex_does_not_start_capture_or_fall_back(self):
+        marker = self.root / "unexpected_capture"
+        for fake in (self.fake_bin / "ffmpeg", self.root / "target/native-helpers/socket_stream_audio_stream"):
+            fake.write_text(f"#!{sys.executable}\nfrom pathlib import Path\nPath({str(marker)!r}).touch()\n")
+        process = subprocess.Popen(
+            [str(self.binary), "audio-live", "--authorized", "--provider", "mock", "--stt", "hex"],
+            cwd=ROOT,
+            env=dict(os.environ, HOME=str(self.root), XDG_DATA_HOME=str(self.root),
+                     SOCKET_STREAM_HOME=str(self.root), PATH=str(self.fake_bin) + os.pathsep + os.environ.get("PATH", "")),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            code = process.wait(timeout=10)
+        finally:
+            if process.poll() is None:
+                process.kill()
+            stdout, _ = process.communicate(timeout=5)
+        self.assertNotEqual(code, 0)
+        self.assertIn("Open Hex with local API v2", stdout)
+        self.assertFalse(marker.exists())
+
+    def test_hex_audio_uses_local_stream_and_cancels_on_stop(self):
+        token = "hex_" + "a" * 64
+        owner = "hex_" + "b" * 64
+        audio_seen = threading.Event()
+        cancelled = threading.Event()
+
+        class HexFixture(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def reply(self, status, payload=b"", kind="application/json"):
+                self.send_response(status)
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def authenticated(self):
+                return self.headers.get("Authorization") == f"Bearer {token}" and (
+                    not self.path.startswith("/streams/3/") or self.headers.get("X-Hex-Stream-Token") == owner)
+
+            def do_GET(self):
+                if not self.authenticated():
+                    return self.reply(401)
+                if self.path == "/capabilities":
+                    self.reply(200, b'{"streams":true}')
+                elif self.path == "/streams/3/events":
+                    if not audio_seen.wait(5):
+                        return self.reply(503)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    self.wfile.write(b'data: {"type":"segment","segment":0,"text":"Hex speech fixture"}\n\n')
+                    self.wfile.flush()
+                    cancelled.wait(5)
+                else:
+                    self.reply(404)
+
+            def do_POST(self):
+                if not self.authenticated():
+                    return self.reply(401)
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                if self.path == "/streams" and json.loads(body) == {"sampleFormat": "s16le", "sampleRate": 16000}:
+                    self.reply(201, json.dumps({"id": 3, "ownerToken": owner, "sampleRate": 16000}).encode())
+                elif self.path == "/streams/3/audio" and body == bytes(3200):
+                    audio_seen.set()
+                    self.reply(204)
+                elif self.path == "/streams/3/cancel":
+                    cancelled.set()
+                    self.reply(204)
+                else:
+                    self.reply(400)
+
+        service = ThreadingHTTPServer(("127.0.0.1", 0), HexFixture)
+        thread = threading.Thread(target=service.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(service.server_close)
+        self.addCleanup(service.shutdown)
+        self.addCleanup(cancelled.set)
+        for folder in (self.root / "hex", self.root / "Library/Application Support/hex"):
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / "local-api.json"
+            path.write_text(json.dumps({"port": service.server_port, "token": token, "apiVersion": "2"}))
+            path.chmod(0o600)
+        helpers = self.root / "target/native-helpers"
+        (helpers / "moonshine/socket_stream_moonshine/socket_stream_moonshine").unlink()
+        for fake in (self.fake_bin / "ffmpeg", helpers / "socket_stream_audio_stream"):
+            fake.write_text(f"#!{sys.executable}\nimport sys,time\nsys.stdout.buffer.write(bytes(3200))\nsys.stdout.flush()\ntime.sleep(60)\n")
+        early = self.start("audio-live", hex_home=self.root)
+        seen = early + ([] if any(e["type"] == "transcript_updated" for e in early) else self.until("transcript_updated"))
+        self.assertTrue(any("Hex speech fixture" in e.get("text", "") for e in seen))
+        self.send("stop")
+        self.until("session_stopped")
+        self.assertTrue(cancelled.wait(5), "Stop must cancel the authenticated Hex stream")
 
     def test_failed_provider_turn_is_retried_against_the_last_successful_tree(self):
         self.start()

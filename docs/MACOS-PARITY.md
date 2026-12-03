@@ -23,11 +23,13 @@ personal tabs. Live microphone and playback checks require the OS's ordinary
 permission flow and a separate authorized hardware run. Report pass, fail and
 skip per check; no suite can guarantee recognition on every app or page.
 
-For opt-in live Hex transcription, the supported integration target is Hex's
-documented local API v2 desktop streaming service. The embedded service is
-clip-based and does not substitute for live partial results. Until the adapter
-and the installed Hex version pass interoperability tests, the default engine
-remains Moonshine and Hex is not bundled.
+The Mac **Listen · Hex** button uses Hex's local API v2 desktop streaming
+service for both microphone and system audio, with no automatic fallback.
+Install and open Hex separately, enable its local API, and load a supported
+dictation model. The embedded service does not support live streams. The CLI
+can use `--stt hex`; its default and the Linux desktop remain unchanged.
+Loopback fixtures verify the capture-to-Hex route and cancellation. Live
+interoperability with the installed Hex app and hardware audio are not yet verified.
 
 Resume/JD reference text is pasted into the Mac panel, queued in memory for
 one session, and sent through the child process's control pipe before capture.

@@ -1331,7 +1331,7 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let utility: [(String, Selector, CGFloat, CGFloat)] = [
             ("Analyze file", #selector(analyzeFile), 20, 125),
             ("Analyze screenshot", #selector(analyzeImage), 153, 165),
-            ("Listen · Moonshine", #selector(listenAudio), 326, 175),
+            ("Listen · Hex", #selector(listenAudio), 326, 175),
             ("Settings", #selector(showSettings), 509, 95),
             ("Show answer panel", #selector(showPanel), 612, 145),
         ]
@@ -1949,10 +1949,11 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         let alert = NSAlert()
-        alert.messageText = "Listen with built-in Moonshine?"
+        alert.messageText = "Listen with Hex?"
         alert.informativeText = "English speech is transcribed locally and finalized phrases are sent to your selected AI provider. If you enable foreground window text, it may also be sent to that provider. Local OCR is used only if you separately enabled it. By default nothing is saved. Only save a local archive if everyone being recorded consents. Pause/Stop end capture." + referenceDisclosure
         let saveArchive = NSButton(checkboxWithTitle: "Save audio, transcript and answers locally",
                                    target: nil, action: nil)
+        alert.informativeText += "\n\nOpen Hex and load a supported dictation model first. Audio goes only to the local Hex service for transcription; SocketStream does not switch speech engines if Hex is unavailable."
         let readScreen = NSButton(checkboxWithTitle: "Also read foreground window text", target: nil, action: nil)
         readScreen.state = .off
         var screenWarnings: [String] = []
@@ -1978,7 +1979,7 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let choice = alert.runModal()
         guard choice == .alertFirstButtonReturn || choice == .alertSecondButtonReturn else { return }
         let source = choice == .alertFirstButtonReturn ? "microphone" : "system"
-        var args = ["audio-live", "--authorized", "--stt", "moonshine", "--source", source,
+        var args = ["audio-live", "--authorized", "--stt", "hex", "--source", source,
                     "--provider", providerName]
         if readScreen.state == .on {
             args.append("--read-screen")
