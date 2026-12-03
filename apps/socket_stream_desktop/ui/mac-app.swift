@@ -206,10 +206,11 @@ struct LiveView {
 final class LiveState {
     private(set) var view = LiveView()
     private var sequence = -1
+    private var currentAnswerCancelled = false
 
     private static let eventTypes: Set<String> = [
         "session_started", "question_detected", "answer_started", "answer_delta",
-        "answer_completed", "api_request", "api_response", "transcript_updated",
+        "answer_completed", "answer_cancelled", "api_request", "api_response", "transcript_updated",
         "session_paused", "session_resumed", "error", "session_stopped",
     ]
     private static let sources: Set<String> = [
@@ -237,6 +238,7 @@ final class LiveState {
     func reset() {
         view = LiveView()
         sequence = -1
+        currentAnswerCancelled = false
     }
 
     /// JSON booleans bridge to NSNumber on Darwin; reject them for integer fields.
@@ -256,6 +258,7 @@ final class LiveState {
         if kind == "session_started" {
             guard view.status == "idle" || view.status == "stopped" else { return false }
             self.sequence = sequence
+            currentAnswerCancelled = false
             view = LiveView(status: "observing", sessionID: sessionID, requestID: "",
                             question: "", questionDisplay: "", answer: "", source: "", error: "")
             return true
@@ -309,6 +312,7 @@ final class LiveState {
             let display = Self.clean(event["display"], limit: 12000).trimmingCharacters(in: .whitespacesAndNewlines)
             let source = event["source"] as? String ?? "screen"
             view.status = "thinking"
+            currentAnswerCancelled = false
             view.requestID = requestID
             view.question = question
             view.questionDisplay = display.isEmpty ? question : display
@@ -320,6 +324,13 @@ final class LiveState {
             return true
         }
         guard requestID == view.requestID else { return false }
+        if currentAnswerCancelled { return false }
+        if kind == "answer_cancelled" {
+            currentAnswerCancelled = true
+            view.status = "observing"
+            view.error = ""
+            return true
+        }
         if kind == "answer_started" {
             if view.status == "thinking" { return false }
             view.status = "thinking"
@@ -552,19 +563,81 @@ final class NonActivatingAnswerPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+private enum PanelTheme {
+    static let inset: CGFloat = 16
+    static let gap: CGFloat = 8
+    static let radius: CGFloat = 12
+    static let caption: CGFloat = 11
+    static let body: CGFloat = 13
+    static let reveal: CFTimeInterval = 0.16
+    static let backdrop = NSColor(srgbRed: 0.07, green: 0.09, blue: 0.16, alpha: 1)
+    static let glow = NSColor(srgbRed: 0.22, green: 0.26, blue: 0.43, alpha: 1)
+    static let card = NSColor(srgbRed: 0.11, green: 0.14, blue: 0.24, alpha: 1)
+    static let ink = NSColor(srgbRed: 0.94, green: 0.95, blue: 1, alpha: 1)
+    static let accent = NSColor(srgbRed: 0.74, green: 0.82, blue: 1, alpha: 1)
+}
+
 private final class IndigoSurface: NSView {
     override func draw(_ dirtyRect: NSRect) {
-        let top = NSColor(srgbRed: 0.18, green: 0.20, blue: 0.34, alpha: 1)
-        let bottom = NSColor(srgbRed: 0.09, green: 0.10, blue: 0.18, alpha: 1)
-        NSGradient(starting: top, ending: bottom)?.draw(in: bounds, angle: -55)
+        NSGradient(starting: PanelTheme.glow, ending: PanelTheme.backdrop)?
+            .draw(in: bounds, relativeCenterPosition: NSPoint(x: 0.65, y: 0.95))
+    }
+}
+
+struct LiveControlPolicy {
+    let screenEnabled: Bool
+    let audioEnabled: Bool
+
+    init(arguments: [String] = []) {
+        audioEnabled = arguments.first == "audio-live"
+        screenEnabled = arguments.first == "observe-live" || (audioEnabled && arguments.contains("--read-screen"))
+    }
+
+    func allows(_ control: String, active: Bool) -> Bool {
+        guard active else { return false }
+        switch control {
+        case "read-screen": return screenEnabled
+        case "next-question": return audioEnabled
+        default: return false
+        }
+    }
+}
+
+struct SessionReferenceDraft {
+    let provider: String
+    let endpoint: String
+    let model: String
+    let payload: Data
+
+    init?(provider: String, endpoint: String = "", model: String = "", resume: String, jobDescription: String) {
+        let fields = ["resume": resume, "job_description": jobDescription]
+        guard !fields.values.allSatisfy({ $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
+              fields.values.allSatisfy({ $0.utf8.count <= 8192 }),
+              fields.values.allSatisfy({ text in
+                  !text.unicodeScalars.contains { scalar in
+                      CharacterSet.controlCharacters.contains(scalar) && ![9, 10, 13].contains(scalar.value)
+                  }
+              }),
+              resume.utf8.count + jobDescription.utf8.count <= 12288,
+              let encoded = try? JSONSerialization.data(withJSONObject: fields),
+              encoded.count <= 24_000 else { return nil }
+        self.provider = provider
+        self.endpoint = endpoint
+        self.model = model
+        self.payload = encoded + Data([0x0A])
     }
 }
 
 final class AnswerPanel: NSObject, NSWindowDelegate {
     let panel: NonActivatingAnswerPanel
     private let statusLabel: NSTextField
+    private let captureButton: NSButton
+    private let nextButton: NSButton
+    private let pinButton: NSButton
     private let answerView: NSTextView
     private let answerScroll: NSScrollView
+    private let transcriptView = NSTextView()
+    private let transcriptScroll = NSScrollView()
     private let apiView: NSTextView
     private let apiScroll: NSScrollView
     private let compactButton: NSButton
@@ -577,6 +650,8 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
     private var positioned = false
     private var apiExpandedHeight: NSLayoutConstraint!
     private var apiCollapsedHeight: NSLayoutConstraint!
+    private var transcriptHeight: NSLayoutConstraint!
+    private var transcriptVisible = false
 
     private(set) var compact = false
     private(set) var stealth = true
@@ -584,6 +659,9 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
     /// Mirrors the last state applied to the widgets so a stream of deltas does
     /// not rebuild the whole text view on every event.
     private var lastAnswer = ""
+    private var lastQuestion = ""
+    private var pinnedText: NSTextView?
+    private var pinnedAnswer: String?
     private var chatRequest = ""
     private var chatRanges: [Int] = []
     private var chatAnswerStart = 0
@@ -591,6 +669,8 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
 
     var onStop: (() -> Void)?
     var onPause: (() -> Void)?
+    var onCapture: (() -> Void)?
+    var onNextQuestion: (() -> Void)?
     var onCopy: (() -> Void)?
     var onShowMain: (() -> Void)?
 
@@ -619,16 +699,19 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
         panel.setFrameAutosaveName("SocketStreamAnswerPanel")
 
         statusLabel = NSTextField(labelWithString: "Waiting for a practice question")
-        statusLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        statusLabel.font = NSFont.systemFont(ofSize: PanelTheme.caption, weight: .semibold)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.lineBreakMode = .byTruncatingTail
         statusLabel.setAccessibilityIdentifier("panel-status")
+        captureButton = AnswerPanel.makeButton("Read screen", action: nil, tooltip: "Read accessible text now; OCR only if enabled for this session")
+        nextButton = AnswerPanel.makeButton("Next question", action: nil, tooltip: "Cancel the current answer and listen for the next question")
+        pinButton = AnswerPanel.makeButton("Pin", action: nil, tooltip: "Keep the current question and answer in view")
 
         answerView = NSTextView(frame: NSRect(x: 0, y: 0, width: 480, height: 200))
         answerView.isEditable = false
         answerView.isSelectable = true
-        answerView.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-        answerView.textContainerInset = NSSize(width: 4, height: 4)
+        answerView.font = NSFont.systemFont(ofSize: PanelTheme.body)
+        answerView.textContainerInset = NSSize(width: PanelTheme.inset, height: PanelTheme.inset)
         answerView.isVerticallyResizable = true
         answerView.isHorizontallyResizable = false
         answerView.autoresizingMask = [.width]
@@ -643,6 +726,20 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
         answerScroll.autohidesScrollers = true
         answerScroll.borderType = .bezelBorder
         answerScroll.documentView = answerView
+
+        transcriptView.isEditable = false
+        transcriptView.isSelectable = true
+        transcriptView.isVerticallyResizable = true
+        transcriptView.autoresizingMask = [.width]
+        transcriptView.textContainer?.widthTracksTextView = true
+        transcriptView.textContainerInset = NSSize(width: 7, height: 5)
+        transcriptView.font = .systemFont(ofSize: 11)
+        transcriptView.setAccessibilityLabel("Live speech transcript")
+        transcriptView.setAccessibilityIdentifier("panel-transcript")
+        transcriptScroll.hasVerticalScroller = true
+        transcriptScroll.autohidesScrollers = true
+        transcriptScroll.documentView = transcriptView
+        transcriptScroll.isHidden = true
 
         // A small, read-only view of the provider exchange: the endpoint,
         // model and prompt preview that were sent, and the response that came
@@ -673,6 +770,14 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
 
         panel.delegate = self
         buildLayout()
+        captureButton.target = self
+        captureButton.action = #selector(readScreen)
+        nextButton.target = self
+        nextButton.action = #selector(nextQuestion)
+        pinButton.target = self
+        pinButton.action = #selector(togglePin)
+        pinButton.isEnabled = false
+        setLiveControls(screen: false, audio: false)
         compactButton.target = self
         compactButton.action = #selector(toggleCompact)
         pauseButton.target = self
@@ -703,14 +808,22 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
         let content = IndigoSurface()
         content.wantsLayer = true
         panel.appearance = NSAppearance(named: .darkAqua)
-        panel.backgroundColor = NSColor(srgbRed: 0.09, green: 0.10, blue: 0.18, alpha: 1)
+        panel.backgroundColor = PanelTheme.backdrop
         panel.contentView = content
-        for textView in [answerView, apiView] {
-            textView.backgroundColor = NSColor(srgbRed: 0.14, green: 0.16, blue: 0.27, alpha: 1)
-            textView.textColor = NSColor(srgbRed: 0.94, green: 0.94, blue: 0.99, alpha: 1)
+        for textView in [answerView, transcriptView, apiView] {
+            textView.backgroundColor = PanelTheme.card
+            textView.textColor = PanelTheme.ink
+        }
+        for card in [answerScroll, transcriptScroll, apiScroll] {
+            card.borderType = .noBorder
+            card.wantsLayer = true
+            card.layer?.cornerRadius = PanelTheme.radius
+            card.layer?.masksToBounds = true
+            card.layer?.borderWidth = 1
+            card.layer?.borderColor = PanelTheme.accent.withAlphaComponent(0.18).cgColor
         }
 
-        for view in [statusLabel, answerScroll, apiScroll, compactButton, pauseButton,
+        for view in [statusLabel, answerScroll, transcriptScroll, apiScroll, compactButton, pauseButton,
                      copyButton, closeButton, mainButton, stopButton] {
             view.translatesAutoresizingMaskIntoConstraints = false
         }
@@ -718,26 +831,37 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
         controls = NSStackView(views: [compactButton, pauseButton, copyButton, closeButton, mainButton, stopButton])
         controls.orientation = .horizontal
         controls.alignment = .centerY
-        controls.spacing = 6
+        controls.spacing = PanelTheme.gap
         controls.setHuggingPriority(.defaultLow, for: .horizontal)
         controls.translatesAutoresizingMaskIntoConstraints = false
 
+        let captureControls = NSStackView(views: [captureButton, nextButton, pinButton])
+        captureControls.spacing = PanelTheme.gap
+        captureControls.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(captureControls)
+
         content.addSubview(statusLabel)
         content.addSubview(answerScroll)
+        content.addSubview(transcriptScroll)
         content.addSubview(apiScroll)
         content.addSubview(controls)
 
         NSLayoutConstraint.activate([
             statusLabel.topAnchor.constraint(equalTo: content.topAnchor, constant: 10),
             statusLabel.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 14),
-            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor, constant: -14),
+            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: captureControls.leadingAnchor, constant: -8),
+            captureControls.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
+            captureControls.centerYAnchor.constraint(equalTo: statusLabel.centerYAnchor),
 
             answerScroll.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 7),
             answerScroll.leadingAnchor.constraint(equalTo: statusLabel.leadingAnchor),
             answerScroll.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
             answerScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 80),
 
-            apiScroll.topAnchor.constraint(equalTo: answerScroll.bottomAnchor, constant: 7),
+            transcriptScroll.topAnchor.constraint(equalTo: answerScroll.bottomAnchor),
+            transcriptScroll.leadingAnchor.constraint(equalTo: answerScroll.leadingAnchor),
+            transcriptScroll.trailingAnchor.constraint(equalTo: answerScroll.trailingAnchor),
+            apiScroll.topAnchor.constraint(equalTo: transcriptScroll.bottomAnchor, constant: 7),
             apiScroll.leadingAnchor.constraint(equalTo: statusLabel.leadingAnchor),
             apiScroll.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
 
@@ -754,6 +878,9 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
         apiExpandedHeight.priority = .defaultHigh
         apiCollapsedHeight = apiScroll.heightAnchor.constraint(equalToConstant: 0)
         apiExpandedHeight.isActive = true
+        transcriptHeight = transcriptScroll.heightAnchor.constraint(equalToConstant: 0)
+        transcriptHeight.priority = .defaultHigh
+        transcriptHeight.isActive = true
     }
 
     // ---- visibility ------------------------------------------------------
@@ -791,7 +918,7 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
         let fade = CABasicAnimation(keyPath: "opacity")
         fade.fromValue = 0.45
         fade.toValue = 1.0
-        fade.duration = 0.16
+        fade.duration = PanelTheme.reveal
         fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
         return fade
     }
@@ -820,10 +947,13 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
     }
 
     func resetChat() {
+        followLatest()
         chatRequest = ""
         chatRanges = []
         chatAnswerStart = 0
         lastAnswer = ""
+        lastQuestion = ""
+        pinButton.isEnabled = false
         answerView.string = "No question detected yet"
     }
 
@@ -834,12 +964,12 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
         let visible = answerScroll.contentView.bounds
         let following = visible.maxY >= answerView.bounds.maxY - 24
         let body: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular),
-            .foregroundColor: NSColor(srgbRed: 0.94, green: 0.94, blue: 0.99, alpha: 1),
+            .font: NSFont.systemFont(ofSize: PanelTheme.body),
+            .foregroundColor: PanelTheme.ink,
         ]
         let heading: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
-            .foregroundColor: NSColor(srgbRed: 0.73, green: 0.80, blue: 1, alpha: 1),
+            .font: NSFont.systemFont(ofSize: PanelTheme.caption, weight: .semibold),
+            .foregroundColor: PanelTheme.accent,
         ]
         storage.beginEditing()
         if newTurn {
@@ -857,12 +987,50 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
             chatAnswerStart = storage.length
         }
         lastAnswer = answer
+        lastQuestion = question
+        pinButton.isEnabled = pinnedText != nil || (!question.isEmpty && !answer.isEmpty)
         let tail = NSRange(location: chatAnswerStart, length: storage.length - chatAnswerStart)
         storage.replaceCharacters(in: tail, with: NSAttributedString(string: answer, attributes: body))
         storage.endEditing()
-        if newTurn || following {
+        if pinnedText == nil && (newTurn || following) {
             answerView.scrollToEndOfDocument(nil)
         }
+    }
+
+    @objc func togglePin() {
+        if pinnedText != nil {
+            followLatest()
+            return
+        }
+        guard !lastQuestion.isEmpty, !lastAnswer.isEmpty else { return }
+        let view = NSTextView(frame: answerScroll.contentView.bounds)
+        view.isEditable = false
+        view.isSelectable = true
+        view.isVerticallyResizable = true
+        view.autoresizingMask = [.width]
+        view.textContainer?.widthTracksTextView = true
+        view.textContainerInset = answerView.textContainerInset
+        view.font = answerView.font
+        view.backgroundColor = answerView.backgroundColor
+        view.textColor = answerView.textColor
+        view.string = "Pinned question\n\(lastQuestion)\n\nPinned answer\n\(lastAnswer)"
+        view.setAccessibilityLabel("Pinned question and answer")
+        pinnedText = view
+        pinnedAnswer = lastAnswer
+        answerScroll.documentView = view
+        pinButton.title = "Latest"
+        pinButton.toolTip = "Unpin and follow the latest answer"
+        view.scrollToBeginningOfDocument(nil)
+    }
+
+    private func followLatest() {
+        guard pinnedText != nil else { return }
+        pinnedText = nil
+        pinnedAnswer = nil
+        answerScroll.documentView = answerView
+        answerView.scrollToEndOfDocument(nil)
+        pinButton.title = "Pin"
+        pinButton.toolTip = "Keep the current question and answer in view"
     }
 
     /// Render the provider exchange in the small API area. Empty strings show a
@@ -878,21 +1046,45 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
         apiView.scrollToBeginningOfDocument(nil)
     }
 
+    func setTranscript(_ text: String, show: Bool) {
+        transcriptVisible = show
+        refreshTranscriptLayout()
+        let display = show ? (text.isEmpty ? "Waiting for speech…" : text) : ""
+        guard display != transcriptView.string else { return }
+        let following = transcriptScroll.contentView.bounds.maxY >= transcriptView.bounds.maxY - 18
+        transcriptView.string = display
+        if following { transcriptView.scrollToEndOfDocument(nil) }
+    }
+
+    private func refreshTranscriptLayout() {
+        transcriptScroll.isHidden = !transcriptVisible || compact
+        transcriptHeight.constant = transcriptScroll.isHidden ? 0 : 58
+    }
+
     func copyAnswer() {
         onCopy?()
     }
 
-    var answerText: String { lastAnswer }
+    var answerText: String { pinnedAnswer ?? lastAnswer }
 
     /// The drag-selected part of the answer, or empty when nothing is selected.
     /// A non-key panel cannot route Cmd+C, so the Copy button reads this.
     var selectedAnswerText: String {
-        let range = answerView.selectedRange()
+        let view = pinnedText ?? answerView
+        let range = view.selectedRange()
         guard range.length > 0, range.location != NSNotFound else { return "" }
-        return (answerView.string as NSString).substring(with: range)
+        return (view.string as NSString).substring(with: range)
     }
 
     // ---- controls --------------------------------------------------------
+
+    @objc private func readScreen() { onCapture?() }
+    @objc private func nextQuestion() { onNextQuestion?() }
+
+    func setLiveControls(screen: Bool, audio: Bool) {
+        captureButton.isEnabled = screen
+        nextButton.isEnabled = audio
+    }
 
     func setRunning(_ value: Bool) {
         running = value
@@ -909,6 +1101,7 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
 
     func setCompact(_ value: Bool) {
         compact = value
+        refreshTranscriptLayout()
         let oldFrame = panel.frame
         let newSize = value ? NSSize(width: 360, height: 250) : NSSize(width: 520, height: 430)
         if value {
@@ -999,6 +1192,10 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var pauseRequested = false
     private var quitAfterStop = false
     private var isTerminating = false
+    private var liveControlPolicy = LiveControlPolicy()
+    private var referenceDraft: SessionReferenceDraft?
+    private var sendingReference = false
+    private var stopRequested = false
 
     var providerEndpoint = "https://api.openai.com/v1"
     var providerModel = "gpt-4o-mini"
@@ -1027,6 +1224,8 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         answerPanel = AnswerPanel(stealth: options.stealth, compact: options.compact, opacity: options.opacity)
         answerPanel.onStop = { [weak self] in self?.userStoppedFromPanel() }
         answerPanel.onPause = { [weak self] in self?.togglePause() }
+        answerPanel.onCapture = { [weak self] in self?.captureScreenNow() }
+        answerPanel.onNextQuestion = { [weak self] in self?.sendLiveControl("next-question") }
         answerPanel.onCopy = { [weak self] in self?.copyAnswer() }
         answerPanel.onShowMain = { [weak self] in self?.showMainWindow() }
 
@@ -1147,6 +1346,7 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ("List models", #selector(checkProviderModels), 276, 110),
             ("Test AI response", #selector(testProvider), 394, 130),
             ("Minimize", #selector(minimizeMain), 532, 90),
+            ("Resume / job description…", #selector(editSessionReference), 624, 176),
         ]
         for (title, action, x, width) in auxAI {
             let button = makeButton(title, action, NSRect(x: x, y: 448, width: width, height: 28))
@@ -1539,7 +1739,7 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case "open_settings":
             showSettings()
         case "refresh_question":
-            append("\nRefresh requested: the observation loop picks up the next distinct question automatically.\n")
+            captureScreenNow()
         case "quit":
             NSApplication.shared.terminate(nil)
         default:
@@ -1620,6 +1820,77 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // ---- observation -----------------------------------------------------
 
+    @objc private func editSessionReference() {
+        guard observationProcess == nil else {
+            append("\nStop the current session before adding reference documents.\n")
+            return
+        }
+        let selected = providerName
+        guard ["ollama", "openai-compatible"].contains(selected) else {
+            append("\nResume and job-description context requires Ollama or an OpenAI-compatible provider.\n")
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "Resume and job description"
+        alert.informativeText = "Paste only the text you want to share with \(selected) during your next practice session. This app does not save these documents. Your provider may retain requests."
+        let layout = NSStackView()
+        layout.orientation = .vertical
+        layout.alignment = .leading
+        layout.spacing = 5
+        func editor(_ title: String) -> NSTextView {
+            let label = NSTextField(labelWithString: title)
+            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 420, height: 88))
+            let input = NSTextView(frame: scroll.bounds)
+            input.font = .systemFont(ofSize: 12)
+            input.isRichText = false
+            input.isVerticallyResizable = true
+            input.autoresizingMask = [.width]
+            input.textContainer?.widthTracksTextView = true
+            input.setAccessibilityLabel(title)
+            scroll.documentView = input
+            scroll.hasVerticalScroller = true
+            scroll.borderType = .bezelBorder
+            layout.addArrangedSubview(label)
+            layout.addArrangedSubview(scroll)
+            scroll.widthAnchor.constraint(equalToConstant: 420).isActive = true
+            scroll.heightAnchor.constraint(equalToConstant: 88).isActive = true
+            return input
+        }
+        let resume = editor("Resume")
+        let jd = editor("Job description")
+        layout.frame.size = layout.fittingSize
+        alert.accessoryView = layout
+        alert.addButton(withTitle: "Use for next session")
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Clear queued text")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            guard let draft = SessionReferenceDraft(provider: selected, endpoint: providerEndpoint, model: providerModel,
+                                                    resume: resume.string, jobDescription: jd.string) else {
+                append("\nReference not changed: paste text within the 8 KiB per field and 12 KiB combined limits.\n")
+                return
+            }
+            referenceDraft = draft
+            append("\nReference text is ready for one session with \(selected).\n")
+        case .alertThirdButtonReturn:
+            referenceDraft = nil
+            append("\nQueued reference text cleared.\n")
+        default:
+            break
+        }
+    }
+
+    private var referenceDisclosure: String {
+        guard let draft = matchingReferenceDraft else { return "" }
+        return "\n\nYour queued resume or job-description text will be sent to \(draft.provider) with requests in this session."
+    }
+
+    private var matchingReferenceDraft: SessionReferenceDraft? {
+        guard let draft = referenceDraft, draft.provider == providerName,
+              draft.endpoint == providerEndpoint, draft.model == providerModel else { return nil }
+        return draft
+    }
+
     var providerName: String {
         if let selected = provider?.titleOfSelectedItem { return selected }
         return options.provider ?? pendingProvider ?? "mock"
@@ -1648,7 +1919,7 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         var permissions: [String] = []
         if !ax { permissions.append("Accessibility is not granted, so text-tree reading will fail.") }
         if !screen && allowOCR { permissions.append("Screen Recording is not granted, so the OCR fallback will fail.") }
-        alert.informativeText = "This reads the foreground window's accessible text first, then uses local on-device OCR only if you enabled the fallback. Use it only in your own practice environment or where assistance is permitted.\n\n" + permissions.joined(separator: "\n")
+        alert.informativeText = "This reads the foreground window's accessible text first, then uses local on-device OCR only if you enabled the fallback. Use it only in your own practice environment or where assistance is permitted.\n\n" + permissions.joined(separator: "\n") + referenceDisclosure
         alert.addButton(withTitle: "Authorize and start")
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
@@ -1679,12 +1950,28 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let alert = NSAlert()
         alert.messageText = "Listen with built-in Moonshine?"
-        alert.informativeText = "English speech is transcribed locally and finalized phrases are sent to your selected AI provider. By default nothing is saved. Only save a local archive if everyone being recorded consents. Pause/Stop end capture."
+        alert.informativeText = "English speech is transcribed locally and finalized phrases are sent to your selected AI provider. If you enable foreground window text, it may also be sent to that provider. Local OCR is used only if you separately enabled it. By default nothing is saved. Only save a local archive if everyone being recorded consents. Pause/Stop end capture." + referenceDisclosure
         let saveArchive = NSButton(checkboxWithTitle: "Save audio, transcript and answers locally",
                                    target: nil, action: nil)
+        let readScreen = NSButton(checkboxWithTitle: "Also read foreground window text", target: nil, action: nil)
+        readScreen.state = .off
+        var screenWarnings: [String] = []
+        if !AXIsProcessTrusted() { screenWarnings.append("Accessibility is not granted.") }
+        if allowOCR && !CGPreflightScreenCaptureAccess() { screenWarnings.append("Screen Recording is not granted for OCR fallback.") }
+        if !screenWarnings.isEmpty {
+            alert.informativeText += "\n\nIf you enable screen reading: " + screenWarnings.joined(separator: " ")
+        }
         saveArchive.state = .off
-        saveArchive.sizeToFit()
-        alert.accessoryView = saveArchive
+        if !referenceDisclosure.isEmpty {
+            saveArchive.isEnabled = false
+            saveArchive.toolTip = "Local archiving is disabled for sessions with resume or job-description context."
+        }
+        let consentOptions = NSStackView(views: [readScreen, saveArchive])
+        consentOptions.orientation = .vertical
+        consentOptions.alignment = .leading
+        consentOptions.spacing = 6
+        consentOptions.frame.size = consentOptions.fittingSize
+        alert.accessoryView = consentOptions
         alert.addButton(withTitle: "Microphone")
         alert.addButton(withTitle: "System audio")
         alert.addButton(withTitle: "Cancel")
@@ -1693,6 +1980,10 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let source = choice == .alertFirstButtonReturn ? "microphone" : "system"
         var args = ["audio-live", "--authorized", "--stt", "moonshine", "--source", source,
                     "--provider", providerName]
+        if readScreen.state == .on {
+            args.append("--read-screen")
+            if allowOCR { args.append("--allow-ocr") }
+        }
         if saveArchive.state == .on {
             let folder = NSOpenPanel()
             folder.canChooseFiles = false
@@ -1707,12 +1998,17 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func startLive(_ arguments: [String]) {
         guard observationProcess == nil else { return }
+        let reference = matchingReferenceDraft
 
         let command = Process()
         command.executableURL = URL(fileURLWithPath: cliPath())
-        command.arguments = arguments
+        command.arguments = arguments + (reference == nil ? [] : ["--session-reference-stdin"])
         command.environment = childEnvironment()
         let input = Pipe()
+        guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
+            answerPanel.setStatus("Cannot configure the session control pipe", error: true)
+            return
+        }
         let stdout = Pipe()
         command.standardInput = input
         command.standardOutput = stdout
@@ -1720,8 +2016,10 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         observationBuffer.removeAll()
         pauseRequested = false
+        stopRequested = false
         liveState.reset()
         answerPanel.resetChat()
+        answerPanel.setTranscript("", show: arguments.first == "audio-live")
         answerPanel.setAPI("", response: "")
         answerPanel.setPaused(false)
         answerPanel.setRunning(true)
@@ -1769,6 +2067,25 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         observationProcess = command
         observationInput = input
+        sendingReference = reference != nil
+        if let reference {
+            referenceDraft = nil
+            let handle = input.fileHandleForWriting
+            DispatchQueue.global(qos: .userInitiated).async { [weak self, weak command] in
+                let sent = (try? handle.write(contentsOf: reference.payload)) != nil
+                DispatchQueue.main.async { [weak self, weak command] in
+                    guard let self, let command, self.observationProcess === command else { return }
+                    self.sendingReference = false
+                    self.updateLiveControls()
+                    if !sent && !self.stopRequested && command.isRunning {
+                        self.append("\nCould not send reference text. Stopping the session.\n")
+                        command.terminate()
+                    }
+                }
+            }
+        }
+        liveControlPolicy = LiveControlPolicy(arguments: arguments)
+        updateLiveControls()
         window?.title = "SocketStream — Practice Assistant (ACTIVE)"
         startButton?.isEnabled = false
         stopButton?.isEnabled = true
@@ -1817,9 +2134,11 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func updatePanel(_ state: LiveView) {
         let question = state.questionDisplay.isEmpty ? state.question : state.questionDisplay
         answerPanel.setTurn(requestID: state.requestID, question: question, answer: state.answer)
+        answerPanel.setTranscript(state.transcript, show: liveControlPolicy.audioEnabled)
         answerPanel.setAPI(state.apiRequest, response: state.apiResponse)
         answerPanel.setStatus(panelStatusLine(), error: !state.error.isEmpty)
         answerPanel.setPaused(state.status == "paused" || pauseRequested)
+        updateLiveControls()
         if state.status == "stopped" {
             answerPanel.setRunning(false)
         }
@@ -1837,13 +2156,48 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func togglePause() {
-        guard let process = observationProcess, process.isRunning,
+        guard !stopRequested, !sendingReference, let process = observationProcess, process.isRunning,
               let handle = observationInput?.fileHandleForWriting else { return }
         let shouldResume = pauseRequested || liveState.view.status == "paused"
-        handle.write(Data((shouldResume ? "resume\n" : "pause\n").utf8))
+        do { try handle.write(contentsOf: Data((shouldResume ? "resume\n" : "pause\n").utf8)) }
+        catch {
+            answerPanel.setStatus("The session no longer accepts controls", error: true)
+            return
+        }
         pauseRequested = !shouldResume
         answerPanel.setPaused(pauseRequested)
+        updateLiveControls()
         append("\n\(shouldResume ? "Resume" : "Pause") requested.\n")
+    }
+
+    private var liveControlsAvailable: Bool {
+        observationProcess?.isRunning == true && !stopRequested && !pauseRequested && !sendingReference &&
+            !liveState.view.sessionID.isEmpty && liveState.view.status != "paused" && liveState.view.status != "stopped"
+    }
+
+    private func updateLiveControls() {
+        let active = liveControlsAvailable
+        answerPanel.setLiveControls(screen: liveControlPolicy.allows("read-screen", active: active),
+                                    audio: liveControlPolicy.allows("next-question", active: active))
+    }
+
+    private func captureScreenNow() {
+        guard liveControlPolicy.screenEnabled else {
+            answerPanel.setStatus("Start a session with screen reading enabled first")
+            return
+        }
+        guard liveControlsAvailable else {
+            answerPanel.setStatus("Screen reading is unavailable while the session starts, pauses, or stops")
+            return
+        }
+        sendLiveControl("read-screen")
+    }
+
+    private func sendLiveControl(_ control: String) {
+        guard liveControlPolicy.allows(control, active: liveControlsAvailable),
+              let input = observationInput?.fileHandleForWriting else { return }
+        do { try input.write(contentsOf: Data("\(control)\n".utf8)) }
+        catch { answerPanel.setStatus("The session no longer accepts controls", error: true) }
     }
 
     @objc func stopObservation() {
@@ -1851,8 +2205,16 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
             append("\nNo observation process is active.\n")
             return
         }
+        guard !stopRequested else { return }
+        stopRequested = true
+        updateLiveControls()
+        if sendingReference {
+            if process.isRunning { process.terminate() }
+            return
+        }
         if let handle = observationInput?.fileHandleForWriting {
-            handle.write(Data("stop\n".utf8))
+            do { try handle.write(contentsOf: Data("stop\n".utf8)) }
+            catch { answerPanel.setStatus("Stop signal could not be sent; closing the session", error: true) }
         }
         append("\nStop requested.\n")
         // Give observe-live a moment to flush its final event, then terminate.
@@ -1869,6 +2231,9 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func observationEnded(status: Int32) {
         observationProcess = nil
         observationInput = nil
+        sendingReference = false
+        liveControlPolicy = LiveControlPolicy()
+        updateLiveControls()
         observationBuffer.removeAll()
         startButton?.isEnabled = true
         stopButton?.isEnabled = false
@@ -2163,10 +2528,32 @@ enum LiveStateSelfTest {
             if !condition { failures.append(message) }
         }
 
+        let audioOnly = LiveControlPolicy(arguments: ["audio-live", "--authorized"])
+        expect(!audioOnly.allows("read-screen", active: true), "audio-only shortcut cannot capture a screen")
+        expect(audioOnly.allows("next-question", active: true), "audio session supports next question")
+        let combined = LiveControlPolicy(arguments: ["audio-live", "--authorized", "--read-screen"])
+        expect(combined.allows("read-screen", active: true), "combined session supports manual reading")
+        expect(!combined.allows("read-screen", active: false), "paused or stopped session cannot capture")
+        let screenOnly = LiveControlPolicy(arguments: ["observe-live", "--authorized"])
+        expect(screenOnly.allows("read-screen", active: true), "screen session supports manual reading")
+        expect(!screenOnly.allows("next-question", active: true), "screen-only session does not send speech commands")
+        let draft = SessionReferenceDraft(provider: "mock", resume: "Sample resume\nLine two", jobDescription: "Sample description")
+        expect(draft?.payload.filter { $0 == 0x0A }.count == 1, "reference uses a single JSON line")
+        expect(SessionReferenceDraft(provider: "mock", resume: " ", jobDescription: "") == nil, "reference rejects empty text")
+        expect(SessionReferenceDraft(provider: "mock", resume: String(repeating: "é", count: 5000), jobDescription: "") == nil,
+               "reference limit measures bytes")
+
         // Class reference semantics: `let` is correct, LiveState is mutated in place.
         let state = LiveState()
         expect(state.apply(event("session_started", sequence: 1)), "session_started accepted")
         expect(state.view.status == "observing", "status observing")
+        let cancelled = LiveState()
+        _ = cancelled.apply(event("session_started", sequence: 1))
+        _ = cancelled.apply(event("question_detected", sequence: 2, request: "q1", text: "Question"))
+        expect(cancelled.apply(event("answer_cancelled", sequence: 3, request: "q1")), "answer cancellation accepted")
+        expect(cancelled.view.status == "observing", "cancellation returns to listening")
+        expect(!cancelled.apply(event("answer_delta", sequence: 4, request: "q1", text: "Late")), "late cancelled delta ignored")
+        expect(cancelled.apply(event("question_detected", sequence: 5, request: "q2", text: "Next question")), "next answer can start")
         expect(state.apply(event("question_detected", sequence: 2, request: "q1",
                                  text: "Two Sum please", source: "accessibility")),
                "question_detected accepted")
@@ -2395,6 +2782,15 @@ enum FocusSelfTest {
         let answer = AnswerPanel(stealth: false)
         expect(answer.panel.contentView is IndigoSurface, "native panel uses the indigo surface")
         expect(answer.panel.appearance?.name == .darkAqua, "indigo panel controls use dark contrast")
+        answer.setTurn(requestID: "q1", question: "First question", answer: "First answer")
+        answer.togglePin()
+        answer.setTurn(requestID: "q2", question: "Second question", answer: "Second answer")
+        expect(answer.answerText == "First answer", "copy targets pinned answer while a new turn arrives")
+        answer.togglePin()
+        expect(answer.answerText == "Second answer", "unpin returns to latest turn")
+        answer.togglePin()
+        answer.resetChat()
+        expect(answer.answerText.isEmpty, "new session clears pinned and current answers")
         return failures
     }
 }

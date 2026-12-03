@@ -1018,7 +1018,7 @@ async fn run_session(
                         turn_gate.reset_pending();
                         due = None;
                     }
-                    Some("read-screen") => {
+                    Some("read-screen") if !paused && read_screen => {
                         let _ = reader_signals.send(ReaderSignal::Read(generation));
                     }
                     Some(line) if line.starts_with("question ") => match control_line(line) {
