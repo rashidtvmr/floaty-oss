@@ -41,7 +41,8 @@ def write_tone(path):
         audio.writeframes(frames)
 
 
-@unittest.skipUnless(CLI.is_file(), "requires cargo build")
+@unittest.skipUnless(sys.platform == "darwin" and CLI.is_file(),
+                     "requires macOS (helper capture path) and cargo build")
 class EmbeddedTranscribeE2E(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="embedded-stt-", dir=ROOT / "target")
