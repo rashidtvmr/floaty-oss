@@ -66,8 +66,11 @@ Not yet verified:
 SOCKET_STREAM_BUILD_QA_PKG=1 ./scripts/package-macos.sh
 ```
 
-The QA packaging command verifies the app extracted from the ZIP and PKG, and
-produces checksums. The QA PKG is unnotarized and is not a production release.
+The QA packaging command checks the PKG install destination, verifies and runs
+the extracted app's self-test, and starts the bundled Moonshine runtime in
+check-only mode from both archives. This checks the bundled CLI runtime, not
+live Hex audio. The command produces ZIP and PKG checksums. The QA PKG is
+unnotarized and is not a production release.
 
 The bundle layout is:
 
