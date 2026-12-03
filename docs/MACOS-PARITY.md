@@ -77,3 +77,8 @@ API keys. **List models** fetches a catalog without requesting inference. The
 selection applies only to the current run unless saved explicitly in Settings;
 switching models clears any queued résumé/job-description reference. Ubuntu's
 per-profile credentials and fallback selection are not yet matched.
+
+The Ollama URL is configurable in Settings and can be saved in a named preset.
+Existing presets without a URL use the default loopback endpoint. Session
+consent is checked against the selected provider, endpoint, model, and queued
+reference immediately before capture starts; if they change, authorize again.

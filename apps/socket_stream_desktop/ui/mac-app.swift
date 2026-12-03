@@ -370,6 +370,7 @@ final class LiveState {
 
 struct MacProviderPreset: Codable, Equatable {
     static let storageKey = "socket_stream.provider.presets"
+    static let defaultOllamaEndpoint = "http://127.0.0.1:11434/v1"
     static let providers = ["mock", "ollama", "codex", "openai-compatible"]
     let name: String
     let provider: String
@@ -380,8 +381,17 @@ struct MacProviderPreset: Codable, Equatable {
         guard !name.isEmpty, name.utf8.count <= 80, Self.providers.contains(provider),
               endpoint.utf8.count <= 2048, model.utf8.count <= 256,
               [name, endpoint, model].allSatisfy({ !$0.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) }) else { return false }
-        guard provider == "openai-compatible" else { return endpoint.isEmpty }
-        guard !model.isEmpty, let url = URLComponents(string: endpoint), let host = url.host,
+        switch provider {
+        case "openai-compatible": return !model.isEmpty && Self.validEndpoint(endpoint)
+        case "ollama": return endpoint.isEmpty || Self.validEndpoint(endpoint) // Legacy presets omitted the endpoint.
+        default: return endpoint.isEmpty
+        }
+    }
+
+    static func validEndpoint(_ endpoint: String) -> Bool {
+        guard endpoint.utf8.count <= 2048,
+              !endpoint.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              let url = URLComponents(string: endpoint), let host = url.host,
               !host.isEmpty, url.user == nil, url.password == nil, url.query == nil, url.fragment == nil else { return false }
         return url.scheme == "https" || (url.scheme == "http" && ["localhost", "127.0.0.1", "[::1]", "::1"].contains(host.lowercased()))
     }
@@ -427,6 +437,7 @@ enum SavedSettings {
     static let modelKey = prefix + "model"
     static let apiKeyKey = prefix + "apiKey"
     static let ollamaModelKey = prefix + "ollamaModel"
+    static let ollamaEndpointKey = prefix + "ollamaEndpoint"
     static let codexModelKey = prefix + "codexModel"
     static let providerKey = prefix + "provider"
     static let rememberKey = prefix + "remember"
@@ -452,6 +463,9 @@ enum SavedSettings {
         if let value = defaults.string(forKey: ollamaModelKey), !value.isEmpty {
             state.ollamaModel = value
         }
+        if let value = defaults.string(forKey: ollamaEndpointKey), MacProviderPreset.validEndpoint(value) {
+            state.ollamaEndpoint = value
+        }
         if let value = defaults.string(forKey: codexModelKey), !value.isEmpty {
             state.codexModel = value
         }
@@ -471,6 +485,7 @@ enum SavedSettings {
         defaults.set(state.providerEndpoint, forKey: endpointKey)
         defaults.set(state.providerModel, forKey: modelKey)
         defaults.set(state.ollamaModel, forKey: ollamaModelKey)
+        defaults.set(state.ollamaEndpoint, forKey: ollamaEndpointKey)
         defaults.set(state.codexModel, forKey: codexModelKey)
         // `providerName` falls back to the launch option when the popup has not
         // been built (panel-only mode), which is still the honest selection.
@@ -483,7 +498,7 @@ enum SavedSettings {
     }
 
     static func clear(defaults: UserDefaults = .standard) {
-        for key in [endpointKey, modelKey, apiKeyKey, ollamaModelKey, codexModelKey, providerKey] {
+        for key in [endpointKey, modelKey, apiKeyKey, ollamaModelKey, ollamaEndpointKey, codexModelKey, providerKey] {
             defaults.removeObject(forKey: key)
         }
     }
@@ -511,6 +526,7 @@ enum SavedSettingsSelfTest {
         state.providerModel = "gpt-test-42"
         state.providerApiKey = "sk-secret-abc-123"
         state.ollamaModel = "qwen-test:7b"
+        state.ollamaEndpoint = "http://127.0.0.1:20444/v1"
         state.codexModel = "gpt-5-codex"
         state.pendingProvider = "codex"
         SavedSettings.save(state, defaults: scratch)
@@ -521,6 +537,7 @@ enum SavedSettingsSelfTest {
         expect(restored.providerModel == state.providerModel, "model restored")
         expect(restored.providerApiKey == state.providerApiKey, "api key restored")
         expect(restored.ollamaModel == state.ollamaModel, "ollama model restored")
+        expect(restored.ollamaEndpoint == state.ollamaEndpoint, "ollama endpoint restored")
         expect(restored.codexModel == state.codexModel, "codex model restored")
         expect(restored.pendingProvider == "codex", "provider selection restored")
 
@@ -1363,6 +1380,7 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var providerModel = "gpt-4o-mini"
     var providerApiKey = ""
     var ollamaModel = "qwen2.5-coder:1.5b"
+    var ollamaEndpoint = MacProviderPreset.defaultOllamaEndpoint
     /// Optional Codex model name; empty lets the Codex CLI use its own default.
     var codexModel = ""
     /// Provider restored from preferences, applied once the popup is built.
@@ -2018,6 +2036,7 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         environment["SOCKET_STREAM_MODEL"] = providerModel
         environment["SOCKET_STREAM_API_KEY"] = providerApiKey
         environment["SOCKET_STREAM_OLLAMA_MODEL"] = ollamaModel
+        environment["SOCKET_STREAM_OLLAMA_URL"] = ollamaEndpoint
         environment["SOCKET_STREAM_CODEX_MODEL"] = codexModel
         environment["SOCKET_STREAM_HOME"] = resourceRootPath.path
         // The AX API must run under the same signed executable that received
@@ -2052,6 +2071,11 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let selected = providerName
         guard ["ollama", "openai-compatible"].contains(selected) else {
             append("\nResume and job-description context requires Ollama or an OpenAI-compatible provider.\n")
+            return
+        }
+        let destination = providerDestination
+        guard MacProviderPreset.validEndpoint(destination.endpoint) else {
+            append("\nConfigure a valid provider endpoint before adding reference documents.\n")
             return
         }
         let alert = NSAlert()
@@ -2089,7 +2113,8 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         alert.addButton(withTitle: "Clear queued text")
         switch alert.runModal() {
         case .alertFirstButtonReturn:
-            guard let draft = SessionReferenceDraft(provider: selected, endpoint: providerEndpoint, model: providerModel,
+            guard observationProcess == nil, selected == providerName, destination == providerDestination else { return }
+            guard let draft = SessionReferenceDraft(provider: selected, endpoint: destination.endpoint, model: destination.model,
                                                     resume: resume.string, jobDescription: jd.string) else {
                 append("\nReference not changed: paste text within the 8 KiB per field and 12 KiB combined limits.\n")
                 return
@@ -2106,13 +2131,32 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private var referenceDisclosure: String {
         guard let draft = matchingReferenceDraft else { return "" }
-        return "\n\nYour queued resume or job-description text will be sent to \(draft.provider) with requests in this session."
+        return "\n\nYour queued resume or job-description text will be sent to \(draft.provider) at \(draft.endpoint) with requests in this session."
     }
 
     private var matchingReferenceDraft: SessionReferenceDraft? {
+        let destination = providerDestination
         guard let draft = referenceDraft, draft.provider == providerName,
-              draft.endpoint == providerEndpoint, draft.model == providerModel else { return nil }
+              draft.endpoint == destination.endpoint, draft.model == destination.model else { return nil }
         return draft
+    }
+
+    private var providerDestination: (endpoint: String, model: String) {
+        providerName == "ollama" ? (ollamaEndpoint, ollamaModel) : (providerEndpoint, providerModel)
+    }
+
+    private var consentSnapshot: (String, String, String, String, Data?, Bool) {
+        let destination = providerDestination
+        return (providerName, destination.endpoint, destination.model,
+                providerName == "openai-compatible" ? providerApiKey : "", matchingReferenceDraft?.payload, allowOCR)
+    }
+
+    private func confirmConsentSnapshot(_ expected: (String, String, String, String, Data?, Bool)) -> Bool {
+        guard consentSnapshot == expected else {
+            append("\nSession settings changed. Review them and authorize again before starting.\n")
+            return false
+        }
+        return true
     }
 
     var providerName: String {
@@ -2136,6 +2180,7 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
             append("\nObservation is already active. Stop it first.\n")
             return
         }
+        let expected = consentSnapshot
         let alert = NSAlert()
         alert.messageText = "Start screen reading?"
         let ax = AXIsProcessTrusted()
@@ -2146,7 +2191,7 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         alert.informativeText = "This reads the foreground window's accessible text first, then uses local on-device OCR only if you enabled the fallback. Use it only in your own practice environment or where assistance is permitted.\n\n" + permissions.joined(separator: "\n") + referenceDisclosure
         alert.addButton(withTitle: "Authorize and start")
         alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard alert.runModal() == .alertFirstButtonReturn, confirmConsentSnapshot(expected) else { return }
         startObservation(authorized: true)
     }
 
@@ -2172,6 +2217,7 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
             append("\nStop the active session before listening.\n")
             return
         }
+        let expected = consentSnapshot
         let alert = NSAlert()
         alert.messageText = "Listen with Hex?"
         alert.informativeText = "English speech is transcribed locally and finalized phrases are sent to your selected AI provider. If you enable foreground window text, it may also be sent to that provider. Local OCR is used only if you separately enabled it. By default nothing is saved. Only save a local archive if everyone being recorded consents. Pause/Stop end capture." + referenceDisclosure
@@ -2220,6 +2266,7 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard folder.runModal() == .OK, let path = folder.url?.path else { return }
             args += ["--session-archive", path]
         }
+        guard confirmConsentSnapshot(expected) else { return }
         startLive(args)
     }
 
@@ -2642,7 +2689,9 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
             case "openai-compatible":
                 providerEndpoint = profile.endpoint
                 providerModel = profile.model
-            case "ollama": ollamaModel = profile.model
+            case "ollama":
+                ollamaEndpoint = profile.endpoint.isEmpty ? MacProviderPreset.defaultOllamaEndpoint : profile.endpoint
+                ollamaModel = profile.model
             case "codex": codexModel = profile.model
             default: break
             }
@@ -2653,7 +2702,7 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let model = selected == "ollama" ? ollamaModel : selected == "codex" ? codexModel : selected == "mock" ? "" : providerModel
             let label = name.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             let profile = MacProviderPreset(name: label, provider: selected,
-                                            endpoint: selected == "openai-compatible" ? providerEndpoint : "", model: model)
+                                            endpoint: ["openai-compatible", "ollama"].contains(selected) ? providerDestination.endpoint : "", model: model)
             if profiles.contains(where: { $0.name.caseInsensitiveCompare(label) == .orderedSame }) {
                 let confirm = NSAlert()
                 confirm.messageText = "Replace this saved profile?"
@@ -2708,21 +2757,23 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         alert.addButton(withTitle: "Apply")
         alert.addButton(withTitle: "Cancel")
 
-        let form = NSView(frame: NSRect(x: 0, y: 0, width: 440, height: 253))
+        let form = NSView(frame: NSRect(x: 0, y: 0, width: 440, height: 295))
         let endpoint = NSTextField(string: providerEndpoint)
         let model = NSTextField(string: providerModel)
         let key = NSSecureTextField(string: providerApiKey)
         let localModel = NSTextField(string: ollamaModel)
+        let localEndpoint = NSTextField(string: ollamaEndpoint)
         let codex = NSTextField(string: codexModel)
         let rows: [(String, NSTextField)] = [
             ("API base or full chat-completions URL", endpoint),
             ("Cloud model name", model),
             ("API key (optional for local endpoints)", key),
+            ("Ollama API base URL", localEndpoint),
             ("Ollama model", localModel),
             ("Codex model (optional; empty uses the Codex CLI default)", codex),
         ]
         for (i, row) in rows.enumerated() {
-            let y = CGFloat(213 - i * 42)
+            let y = CGFloat(255 - i * 42)
             let label = NSTextField(labelWithString: row.0)
             label.frame = NSRect(x: 0, y: y + 24, width: 420, height: 17)
             label.font = NSFont.systemFont(ofSize: 11)
@@ -2738,6 +2789,13 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         alert.accessoryView = form
         if alert.runModal() == .alertFirstButtonReturn {
+            let localURL = localEndpoint.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard MacProviderPreset.validEndpoint(localURL) else {
+                append("\nOllama URL must use HTTPS or loopback HTTP, without credentials, query, or fragment. Settings were not changed.\n")
+                return
+            }
+            ollamaEndpoint = localURL
+            referenceDraft = nil
             providerEndpoint = endpoint.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             providerModel = model.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             providerApiKey = key.stringValue
@@ -2793,7 +2851,7 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
             append("\nStop the active operation before choosing a model.\n")
             return
         }
-        let endpoint = providerEndpoint
+        let endpoint = providerDestination.endpoint
         let key = providerApiKey
         let currentModel = selected == "ollama" ? ollamaModel : providerModel
         let task = Process()
@@ -2844,7 +2902,7 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
                 func stillCurrent() -> Bool {
                     self.observationProcess == nil && self.utilityProcess == nil && self.providerName == selected &&
-                    self.providerEndpoint == endpoint && self.providerApiKey == key &&
+                    self.providerDestination.endpoint == endpoint && self.providerApiKey == key &&
                     (selected == "ollama" ? self.ollamaModel : self.providerModel) == currentModel
                 }
                 guard stillCurrent() else { return }
@@ -3298,6 +3356,13 @@ enum FocusSelfTest {
         expect(!MacProviderPreset.save(insecure, in: &presets) && presets == [preset], "insecure endpoint cannot replace a preset")
         let secretURL = MacProviderPreset(name: "Work", provider: "openai-compatible", endpoint: "https://example.com/v1?key=sample", model: "test")
         expect(!secretURL.valid, "preset rejects credentials in URL query")
+        let oldOllama = MacProviderPreset(name: "Local", provider: "ollama", endpoint: "", model: "example")
+        let customOllama = MacProviderPreset(name: "Local", provider: "ollama", endpoint: "http://127.0.0.1:20444/v1", model: "example")
+        expect(oldOllama.valid && customOllama.valid, "Ollama presets support legacy and custom endpoints")
+        let local = MainWindow(options: LaunchOptions())
+        local.ollamaEndpoint = customOllama.endpoint
+        expect(local.childEnvironment()["SOCKET_STREAM_OLLAMA_URL"] == customOllama.endpoint,
+               "Ollama requests use the endpoint selected in settings")
         var editedPresets = presets
         expect(MacProviderPreset.renameOrDuplicate(at: 0, name: " Personal ", duplicate: true, in: &editedPresets),
                "duplicate creates a second preset")
