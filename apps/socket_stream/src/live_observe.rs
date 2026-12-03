@@ -2,6 +2,7 @@
 //! OCR is never invoked without an explicit OCR flag or config opt-in.
 use crate::live_context::{LiveContext, LiveTurn, SCREEN_QUESTION, ScreenInput};
 use crate::live_events::Emitter;
+use crate::session_context;
 use serde_json::json;
 use socket_stream_core::a11y::{A11yReading, A11yTree, ImageRegion, ReadMode, TokenBudget};
 use socket_stream_core::accessibility::{AccessibilityError, needs_ocr, read_foreground_tree};
@@ -16,7 +17,7 @@ use socket_stream_core::ocr::{extract_regions_text, extract_text};
 use socket_stream_core::session::PracticeSession;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::io::AsyncBufReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 use tokio::sync::mpsc;
 
 fn has(args: &[String], flag: &str) -> bool {
@@ -251,6 +252,8 @@ fn spawn_model_task(
     provider: Provider,
     request: String,
     turn: LiveTurn,
+    prompt: String,
+    private_reference: bool,
     sender: mpsc::Sender<ModelMessage>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -259,7 +262,6 @@ fn spawn_model_task(
         let mut answer = String::new();
         // The request owns an immutable context snapshot. Aborting this task
         // drops it without acknowledging any screen changes.
-        let prompt = turn.prompt().to_owned();
         let history = turn.history().to_vec();
         let stream = stream_answer_with_history(
             &provider,
@@ -267,7 +269,7 @@ fn spawn_model_task(
             &history,
             None,
             &parts_tx,
-            Some(&meta_tx),
+            (!private_reference).then_some(&meta_tx),
         );
         tokio::pin!(stream);
         loop {
@@ -1183,6 +1185,22 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
     if !has(args, "--authorized") {
         return Err("observe-live requires explicit --authorized".into());
     }
+    let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+    let reference = if session_context::enabled(args, &provider)? {
+        let mut line = Vec::new();
+        (&mut stdin)
+            .take(session_context::MAX_REFERENCE_LINE_BYTES as u64)
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(|_| "Cannot read session reference from stdin.")?;
+        Some(
+            session_context::decode_reference_line(&line)?
+                .bind_provider(session_context::LIVE_PROVIDER)
+                .map_err(|error| error.to_string())?,
+        )
+    } else {
+        None
+    };
     let interval = limit(args, "--interval", 4, 2, 3600)?;
     let max = limit(args, "--max-captures", 1000, 1, 1000)?;
     let allow_ocr = has(args, "--allow-ocr") || has(args, "--force-ocr");
@@ -1220,7 +1238,7 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
     let mut warned_ocr = false;
     let mut paused = false;
     let mut control_open = true;
-    let mut controls = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    let mut controls = stdin.lines();
     let mut event_error = None;
     // Latest successful screen read, kept as bounded context for manually
     // typed questions so "what does this error mean?" can see the screen.
@@ -1279,12 +1297,22 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
                 context_budget,
             ) {
                 Ok(turn) => {
-                    pending = Some(spawn_model_task(
-                        provider.clone(),
-                        $rid,
-                        turn,
-                        sender.clone(),
-                    ));
+                    match session_context::outbound_prompt(reference.as_ref(), turn.prompt()) {
+                        Ok(prompt) => {
+                            pending = Some(spawn_model_task(
+                                provider.clone(),
+                                $rid,
+                                turn,
+                                prompt,
+                                reference.is_some(),
+                                sender.clone(),
+                            ))
+                        }
+                        Err(error) => {
+                            pending_signature = None;
+                            emit!("error", "system", Some(&last_request), Some(&error));
+                        }
+                    }
                 }
                 Err(error) => {
                     pending_signature = None;

@@ -172,6 +172,9 @@ pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
         "whisper" => {}
         _ => return Err("--stt must be moonshine or whisper".into()),
     }
+    if args.iter().any(|arg| arg == "--session-reference-stdin") {
+        return Err("Reference context requires the built-in Moonshine engine.".into());
+    }
     if option(args, "--speaker-role").is_some() {
         return Err("--speaker-role requires the built-in Moonshine engine; legacy Whisper has no turn-role support".into());
     }

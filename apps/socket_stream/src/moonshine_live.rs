@@ -7,6 +7,7 @@
 use crate::live_context::{LiveContext, LiveTurn, SCREEN_QUESTION, ScreenInput};
 use crate::live_events::Emitter;
 use crate::live_observe::{ScreenReader, a11y_options, bound_context, plausible_question};
+use crate::session_context;
 use crate::turn_gate::{
     SpeechRole, SpokenTranscript, TurnGate, clean_spoken_segment_bounded, with_spoken_context,
 };
@@ -787,6 +788,14 @@ async fn run_session(
     if !args.iter().any(|a| a == "--authorized") {
         return Err("Explicit --authorized is required for audio listening.".into());
     }
+    let reference = if session_context::enabled(args, &provider)? {
+        Some(session_context::read_reference_line_for_provider(
+            &mut std::io::stdin().lock(),
+            session_context::LIVE_PROVIDER,
+        )?)
+    } else {
+        None
+    };
     let source = option(args, "--source").unwrap_or_else(|| "microphone".into());
     if !matches!(source.as_str(), "microphone" | "system") {
         return Err("--source must be microphone or system.".into());
@@ -921,7 +930,13 @@ async fn run_session(
                     continue;
                 }
             };
-            let prompt = turn.prompt().to_owned();
+            let prompt = match session_context::outbound_prompt(reference.as_ref(), turn.prompt()) {
+                Ok(prompt) => prompt,
+                Err(error) => {
+                    emitter.send("error", "system", Some(&answer_id), Some(&error))?;
+                    continue;
+                }
+            };
             let (task, rx) = start_answer(provider.clone(), prompt, turn.history().to_vec(), image);
             pending_context = Some(turn);
             answer_task = Some(task);
@@ -1167,7 +1182,13 @@ async fn run_session(
                         continue;
                     }
                 };
-                let context_prompt = turn.prompt().to_owned();
+                let context_prompt = match session_context::outbound_prompt(reference.as_ref(), turn.prompt()) {
+                    Ok(prompt) => prompt,
+                    Err(error) => {
+                        emitter.send("error", "system", Some(&answer_id), Some(&error))?;
+                        continue;
+                    }
+                };
                 let (task, rx) = start_answer(provider.clone(), context_prompt, turn.history().to_vec(), image);
                 pending_context = Some(turn);
                 answer_task = Some(task);

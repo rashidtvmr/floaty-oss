@@ -125,7 +125,7 @@ class IncrementalScreenE2E(unittest.TestCase):
         temporary.write_text(json.dumps(value))
         temporary.replace(self.tree_file)
 
-    def start(self, mode="observe-live", interval=3600):
+    def start(self, mode="observe-live", interval=3600, reference=None):
         env = dict(os.environ, SOCKET_STREAM_HOME=str(self.root),
                    SOCKET_STREAM_CONFIG=str(self.root / "absent.json"),
                    SOCKET_STREAM_BASE_URL=f"http://127.0.0.1:{self.provider.server.server_port}/v1",
@@ -140,6 +140,8 @@ class IncrementalScreenE2E(unittest.TestCase):
         else:
             args.extend(["--source", "microphone", "--read-screen", "--read-interval",
                          str(interval), "--no-vision"])
+        if reference is not None:
+            args.append("--session-reference-stdin")
         self.proc = subprocess.Popen(args, cwd=ROOT, env=env, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.events = queue.Queue()
@@ -150,8 +152,10 @@ class IncrementalScreenE2E(unittest.TestCase):
             self.events.put(None)
 
         threading.Thread(target=read, daemon=True).start()
-        self.until("session_started")
-        self.until("answer_completed")  # first automatic screen observation
+        if reference is not None:
+            self.send(json.dumps(reference))
+        events = self.until("session_started")
+        return events + self.until("answer_completed")  # first automatic screen observation
 
     def close_process(self):
         if self.proc is None:
@@ -229,6 +233,24 @@ class IncrementalScreenE2E(unittest.TestCase):
 
     def test_speech_screen_requests_use_the_same_incremental_protocol(self):
         self.assert_incremental_flow("audio-live")
+
+    def assert_reference_is_outbound_only(self, mode):
+        resume, jd = "PRIVATE_RESUME_FIXTURE_592", "PRIVATE_JOB_FIXTURE_831"
+        events = self.start(mode, reference={"resume": resume, "job_description": jd})
+        self.send("question How does it relate to the previous answer?")
+        events += self.until("answer_completed")
+        messages = self.provider.requests[-1]["messages"]
+        for marker in (resume, jd):
+            self.assertIn(marker, self.prompt(0))
+            self.assertIn(marker, messages[-1]["content"])
+            self.assertNotIn(marker, json.dumps(messages[:-1]))
+            self.assertNotIn(marker, json.dumps(events))
+
+    def test_observe_reference_is_outbound_only(self):
+        self.assert_reference_is_outbound_only("observe-live")
+
+    def test_audio_reference_is_outbound_only(self):
+        self.assert_reference_is_outbound_only("audio-live")
 
     def test_failed_provider_turn_is_retried_against_the_last_successful_tree(self):
         self.start()
