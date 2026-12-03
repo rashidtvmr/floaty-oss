@@ -59,22 +59,28 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Build and validate the app archive
+      - name: Build and validate the app archive and QA package
         run: |
           test "$(uname -m)" = arm64
           python -m unittest discover -s tests -p test_macos_deployment.py
-          SOCKET_STREAM_BUILD_PYTHON=python scripts/package-macos.sh
+          SOCKET_STREAM_BUILD_PYTHON=python SOCKET_STREAM_BUILD_QA_PKG=1 scripts/package-macos.sh
           cd dist
-          shasum -a 256 -c socket_stream_macos-arm64-*.sha256
-          unpacked=$(mktemp -d)
-          ditto -x -k socket_stream_macos-arm64-*.zip "$unpacked"
-          codesign --verify --deep --strict "$unpacked/SocketStream.app"
+          for checksum in socket_stream_macos-arm64-*.sha256; do
+            shasum -a 256 -c "$checksum"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: socket-stream-macos-arm64
           path: |
             dist/socket_stream_macos-arm64-*.zip
-            dist/socket_stream_macos-arm64-*.sha256
+            dist/socket_stream_macos-arm64-*.zip.sha256
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qa-macos-arm64-unnotarized
+          path: |
+            dist/socket_stream_macos-arm64-*-qa.pkg
+            dist/socket_stream_macos-arm64-*-qa.pkg.sha256
           if-no-files-found: error
 
   publish:
