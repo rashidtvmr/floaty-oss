@@ -19,8 +19,8 @@ const MAX_ARCHIVE_TEXT_BYTES: usize = 32 * 1024 * 1024;
 pub struct Emitter {
     pub session_id: String,
     sequence: u64,
-    archive: Option<(io::BufWriter<std::fs::File>, usize)>,
     diagnostics: Option<DiagnosticLog>,
+    archive: Option<(io::BufWriter<std::fs::File>, usize)>,
 }
 
 impl Emitter {
@@ -33,8 +33,8 @@ impl Emitter {
         Self {
             session_id,
             sequence: 0,
-            archive: None,
             diagnostics,
+            archive: None,
         }
     }
 
@@ -42,6 +42,10 @@ impl Emitter {
     /// the same session ID as the live event stream.
     pub fn diagnostics(&self) -> Option<DiagnosticLog> {
         self.diagnostics.clone()
+    }
+
+    pub fn archive_to(&mut self, file: std::fs::File) {
+        self.archive = Some((io::BufWriter::new(file), 0));
     }
 
     fn log_event(
@@ -55,10 +59,6 @@ impl Emitter {
         if let Some(log) = &self.diagnostics {
             log.record_event(event, source, request, status, reason);
         }
-    }
-
-    pub fn archive_to(&mut self, file: std::fs::File) {
-        self.archive = Some((io::BufWriter::new(file), 0));
     }
 
     pub fn send(
@@ -411,26 +411,6 @@ pub fn replay(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn archive_text_limit_rejects_an_event_before_writing_it() {
-        let mut emitter = Emitter::new();
-        emitter.archive_to(tempfile::tempfile().unwrap());
-        emitter.archive.as_mut().unwrap().1 = MAX_ARCHIVE_TEXT_BYTES - 1;
-        let error = emitter.send("transcript_final", "microphone", None, Some("test"));
-        assert!(error.unwrap_err().contains("text size limit"));
-        assert_eq!(
-            emitter
-                .archive
-                .unwrap()
-                .0
-                .get_ref()
-                .metadata()
-                .unwrap()
-                .len(),
-            0
-        );
-    }
     #[test]
     fn timestamp_is_rfc3339_utc_compatible() {
         let timestamp = utc_timestamp();

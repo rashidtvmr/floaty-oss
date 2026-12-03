@@ -22,8 +22,6 @@ jobs:
         run: |
           swiftc -typecheck scripts/macos-accessibility.swift
           swiftc -typecheck scripts/macos-ocr.swift
-          scripts/build-macos-helpers.sh
-          target/native-helpers/socket_stream_gui --self-test
           swiftc -parse-as-library -typecheck scripts/macos-system-audio.swift
       - name: macOS native helper build
         if: runner.os == 'macOS'
@@ -34,6 +32,7 @@ jobs:
           test -x target/native-helpers/socket_stream_gui
           test -x target/native-helpers/socket_stream_system_audio
           test -x target/native-helpers/socket_stream_audio_stream
+          target/native-helpers/socket_stream_gui --self-test
           status=0
           target/native-helpers/socket_stream_audio_stream --help >/dev/null 2>&1 || status=$?
           test "$status" -eq 2
