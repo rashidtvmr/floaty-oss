@@ -97,6 +97,10 @@ signing with a warning otherwise. It also signs the helpers under
 is no Developer ID identity on this machine. A future signed/notarized release
 should replace the local identity without changing the layout.
 
+If you supply an explicit signing identity, the build fails when that identity
+is unavailable rather than silently falling back. Use `--sign-identity=-` for
+an intentional ad-hoc build. Signing or verification failures stop packaging.
+
 Open the installed app with:
 
 ```sh

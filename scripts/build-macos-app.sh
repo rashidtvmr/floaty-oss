@@ -17,7 +17,8 @@
 # matching and the app reports "not granted" while System Settings still shows
 # the toggle on. Run scripts/create-macos-signing-cert.sh once to create the
 # identity, or pass --sign-identity / set SOCKET_STREAM_SIGNING_IDENTITY. When no
-# identity is available the script falls back to ad-hoc and warns.
+# default local identity is available the script falls back to ad-hoc. An
+# explicitly requested identity must exist or the build stops.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 PROFILE="${SOCKET_STREAM_PROFILE:-release}"
@@ -25,7 +26,8 @@ APP_NAME="SocketStream"
 DIST_DIR=${SOCKET_STREAM_DIST_DIR:-"$ROOT/dist"}
 BUNDLE="$DIST_DIR/$APP_NAME.app"
 INSTALL=1
-SIGN_IDENTITY="${SOCKET_STREAM_SIGNING_IDENTITY:-SocketStream Local Signing}"
+SIGN_IDENTITY="${SOCKET_STREAM_SIGNING_IDENTITY-SocketStream Local Signing}"
+EXPLICIT_IDENTITY=${SOCKET_STREAM_SIGNING_IDENTITY+x}
 
 for argument in "$@"; do
   case "$argument" in
@@ -33,7 +35,7 @@ for argument in "$@"; do
     --install) INSTALL=1 ;;
     --debug) PROFILE="debug" ;;
     --release) PROFILE="release" ;;
-    --sign-identity=*) SIGN_IDENTITY="${argument#--sign-identity=}" ;;
+    --sign-identity=*) SIGN_IDENTITY="${argument#--sign-identity=}"; EXPLICIT_IDENTITY=x ;;
     --sign-identity)
       echo "use --sign-identity=NAME" >&2
       exit 2
@@ -44,6 +46,19 @@ for argument in "$@"; do
       ;;
   esac
 done
+
+if [ -z "$SIGN_IDENTITY" ]; then
+  echo 'Empty signing identity. Use --sign-identity=- for an ad-hoc QA build.' >&2
+  exit 2
+fi
+if [ "$SIGN_IDENTITY" != "-" ] && ! security find-identity -p codesigning 2>/dev/null | grep -qF "\"$SIGN_IDENTITY\""; then
+  if [ "$EXPLICIT_IDENTITY" = x ]; then
+    echo "Requested signing identity not found: $SIGN_IDENTITY" >&2
+    exit 1
+  fi
+  echo 'Default local signing identity not found; using ad-hoc signing for this build.' >&2
+  SIGN_IDENTITY=-
+fi
 
 echo "Building socket_stream ($PROFILE)…"
 cargo build --locked --manifest-path "$ROOT/Cargo.toml" -p socket_stream --profile "$PROFILE"
@@ -123,17 +138,6 @@ PLIST
 /usr/bin/plutil -lint "$BUNDLE/Contents/Info.plist" >/dev/null
 
 echo "Signing…"
-# Prefer a stable identity so TCC grants survive rebuilds. Ad-hoc signing pins
-# the grant to a cdhash that changes on every build.
-if [ -z "$SIGN_IDENTITY" ] || [ "$SIGN_IDENTITY" = "-" ]; then
-  SIGN_IDENTITY="-"
-elif ! security find-identity -p codesigning 2>/dev/null | grep -qF "\"$SIGN_IDENTITY\""; then
-  echo "  warning: signing identity '$SIGN_IDENTITY' not found; using ad-hoc." >&2
-  echo "           Accessibility/Screen Recording will reset on every rebuild." >&2
-  echo "           Run scripts/create-macos-signing-cert.sh once to fix this." >&2
-  SIGN_IDENTITY="-"
-fi
-
 if [ "$SIGN_IDENTITY" = "-" ]; then
   echo "  identity: ad-hoc (TCC grants reset on rebuild)"
 else
@@ -146,7 +150,7 @@ fi
 # requirement stays pinned to a cdhash. Sign them explicitly first.
 for helper in "$BUNDLE/Contents/Resources/target/native-helpers/"*; do
   [ -f "$helper" ] || continue
-  codesign --force --sign "$SIGN_IDENTITY" "$helper" 2>&1 | sed 's/^/  /' || true
+  codesign --force --sign "$SIGN_IDENTITY" "$helper"
 done
 
 # The embedded Python/Moonshine code lives in Resources. Sign each Mach-O
@@ -157,10 +161,8 @@ find "$BUNDLE/Contents/Resources/target/native-helpers/moonshine" -type f -print
   fi
 done
 
-codesign --force --deep --sign "$SIGN_IDENTITY" "$BUNDLE" 2>&1 | sed 's/^/  /' || {
-  echo "warning: signing failed; macOS may re-prompt for permissions" >&2
-}
-codesign --verify --deep --strict "$BUNDLE" 2>&1 | sed 's/^/  /' || true
+codesign --force --deep --sign "$SIGN_IDENTITY" "$BUNDLE"
+codesign --verify --deep --strict "$BUNDLE"
 
 echo "Built $BUNDLE"
 
