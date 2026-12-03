@@ -402,6 +402,19 @@ struct MacProviderPreset: Codable, Equatable {
         }
         return true
     }
+
+    static func renameOrDuplicate(at index: Int, name: String, duplicate: Bool, in values: inout [Self]) -> Bool {
+        guard values.indices.contains(index), !duplicate || values.count < 24 else { return false }
+        let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !values.enumerated().contains(where: { entry in
+            (duplicate || entry.offset != index) && entry.element.name.caseInsensitiveCompare(label) == .orderedSame
+        }) else { return false }
+        let original = values[index]
+        let edited = Self(name: label, provider: original.provider, endpoint: original.endpoint, model: original.model)
+        guard edited.valid else { return false }
+        if duplicate { values.append(edited) } else { values[index] = edited }
+        return true
+    }
 }
 
 /// Provider settings kept in this app's own preferences (`UserDefaults`), so a
@@ -2594,7 +2607,7 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         var profiles = MacProviderPreset.read(defaults)
         let alert = NSAlert()
         alert.messageText = "Provider profiles"
-        alert.informativeText = "Save a named provider, endpoint, and model. Profiles never save an API key. Applying one clears the active key for this run but leaves your startup settings unchanged. Enter any required key in Settings."
+        alert.informativeText = "Profiles save the provider, endpoint, and model, but not the API key. Applying one clears the active key. Startup settings change only if you explicitly apply new settings in the Settings dialog."
         let layout = NSStackView()
         layout.orientation = .vertical
         layout.alignment = .leading
@@ -2614,7 +2627,8 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         alert.addButton(withTitle: "Use profile").isEnabled = !profiles.isEmpty
         alert.addButton(withTitle: "Save current…")
         alert.addButton(withTitle: "Remove profile…").isEnabled = !profiles.isEmpty
-        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Rename or duplicate…").isEnabled = !profiles.isEmpty
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
         let result = alert.runModal()
         guard observationProcess == nil, utilityProcess == nil else { return }
         if result == .alertFirstButtonReturn, profiles.indices.contains(picker.indexOfSelectedItem) {
@@ -2659,6 +2673,26 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
             confirm.addButton(withTitle: "Cancel")
             guard confirm.runModal() == .alertFirstButtonReturn else { return }
             profiles.remove(at: picker.indexOfSelectedItem)
+        } else if result.rawValue == NSApplication.ModalResponse.alertFirstButtonReturn.rawValue + 3,
+                  profiles.indices.contains(picker.indexOfSelectedItem) {
+            let index = picker.indexOfSelectedItem
+            let edit = NSAlert()
+            edit.messageText = "Rename or duplicate profile"
+            edit.informativeText = "Your active provider settings will not change."
+            let field = NSTextField(string: profiles[index].name)
+            field.frame = NSRect(x: 0, y: 0, width: 300, height: 26)
+            field.setAccessibilityLabel("New profile name")
+            edit.accessoryView = field
+            edit.addButton(withTitle: "Rename")
+            edit.addButton(withTitle: "Duplicate")
+            edit.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+            let choice = edit.runModal()
+            guard choice == .alertFirstButtonReturn || choice == .alertSecondButtonReturn else { return }
+            guard MacProviderPreset.renameOrDuplicate(at: index, name: field.stringValue,
+                                                       duplicate: choice == .alertSecondButtonReturn, in: &profiles) else {
+                append("\nProfile not changed. Choose a valid, unused name and stay within the 24-profile limit.\n")
+                return
+            }
         } else {
             return
         }
@@ -3264,6 +3298,14 @@ enum FocusSelfTest {
         expect(!MacProviderPreset.save(insecure, in: &presets) && presets == [preset], "insecure endpoint cannot replace a preset")
         let secretURL = MacProviderPreset(name: "Work", provider: "openai-compatible", endpoint: "https://example.com/v1?key=sample", model: "test")
         expect(!secretURL.valid, "preset rejects credentials in URL query")
+        var editedPresets = presets
+        expect(MacProviderPreset.renameOrDuplicate(at: 0, name: " Personal ", duplicate: true, in: &editedPresets),
+               "duplicate creates a second preset")
+        expect(!MacProviderPreset.renameOrDuplicate(at: 0, name: "personal", duplicate: false, in: &editedPresets),
+               "rename cannot replace another profile")
+        expect(MacProviderPreset.renameOrDuplicate(at: 1, name: "Local", duplicate: false, in: &editedPresets) &&
+               editedPresets[0] == preset && editedPresets[1].name == "Local" && editedPresets[1].endpoint == preset.endpoint,
+               "rename changes only the label")
         expect(MainWindow.catalogModels(Data(#"["model-1","model-1","bad\nline"," ","model-2"]"#.utf8)) == ["model-1", "model-2"],
                "model catalog skips duplicates, empty values and control characters")
         if let domain = UserDefaults(suiteName: "SocketStreamPresetTest-\(UUID().uuidString)"),
