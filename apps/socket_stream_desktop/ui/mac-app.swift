@@ -2140,7 +2140,12 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
             saveArchive.isEnabled = false
             saveArchive.toolTip = "Local archiving is disabled for sessions with resume or job-description context."
         }
-        let consentOptions = NSStackView(views: [readScreen, saveArchive])
+        let rolePicker = NSPopUpButton()
+        rolePicker.addItems(withTitles: ["Practice (default)", "Interviewer", "Interviewee", "Unknown / mixed"])
+        rolePicker.setAccessibilityLabel("Speaker role for this audio source")
+        rolePicker.toolTip = "Applies to the whole source; Hex does not identify individual speakers."
+        let roleLabel = NSTextField(labelWithString: "Speaker role for this audio source")
+        let consentOptions = NSStackView(views: [roleLabel, rolePicker, readScreen, saveArchive])
         consentOptions.orientation = .vertical
         consentOptions.alignment = .leading
         consentOptions.spacing = 6
@@ -2152,12 +2157,9 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let choice = alert.runModal()
         guard choice == .alertFirstButtonReturn || choice == .alertSecondButtonReturn else { return }
         let source = choice == .alertFirstButtonReturn ? "microphone" : "system"
-        var args = ["audio-live", "--authorized", "--stt", "hex", "--source", source,
-                    "--provider", providerName]
-        if readScreen.state == .on {
-            args.append("--read-screen")
-            if allowOCR { args.append("--allow-ocr") }
-        }
+        var args = Self.audioArguments(source: source, roleIndex: rolePicker.indexOfSelectedItem,
+                                       provider: providerName, screen: readScreen.state == .on,
+                                       ocr: allowOCR, interval: observationInterval)
         if saveArchive.state == .on {
             let folder = NSOpenPanel()
             folder.canChooseFiles = false
@@ -2168,6 +2170,19 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
             args += ["--session-archive", path]
         }
         startLive(args)
+    }
+
+    static func audioArguments(source: String, roleIndex: Int, provider: String,
+                               screen: Bool, ocr: Bool, interval: Int) -> [String] {
+        let roles = ["practice", "interviewer", "interviewee", "unknown"]
+        let role = roles.indices.contains(roleIndex) ? roles[roleIndex] : "practice"
+        var args = ["audio-live", "--authorized", "--stt", "hex", "--source", source,
+                    "--provider", provider, "--speaker-role", role]
+        if screen {
+            args += ["--read-screen", "--read-interval", String(min(3600, max(2, interval)))]
+            if ocr { args.append("--allow-ocr") }
+        }
+        return args
     }
 
     func startLive(_ arguments: [String]) {
@@ -3030,6 +3045,12 @@ enum FocusSelfTest {
         let control = MainWindow.followUpCommand("Explain this\nthen stop")
         expect(control == Data("question Explain this then stop\n".utf8), "follow-up cannot inject a second control line")
         expect(MainWindow.followUpCommand("hi") == nil, "short question refused")
+        let audioOnly = MainWindow.audioArguments(source: "microphone", roleIndex: 1, provider: "mock", screen: false, ocr: true, interval: 3)
+        expect(audioOnly.contains("hex") && audioOnly.contains("interviewer"), "speech role is passed to Hex session")
+        expect(!audioOnly.contains("--read-screen") && !audioOnly.contains("--allow-ocr"), "audio-only session cannot enable OCR")
+        let combined = MainWindow.audioArguments(source: "system", roleIndex: 3, provider: "mock", screen: true, ocr: false, interval: 17)
+        expect(combined.suffix(3) == ["--read-screen", "--read-interval", "17"] && !combined.contains("--allow-ocr"),
+               "combined sessions respect configured interval and independent OCR opt-in")
         expect(MainWindow.shortcutConflict("control+option+r", action: "start", values: ["read": "ctrl+alt+r"]),
                "shortcut aliases detect collisions")
         expect(!MainWindow.shortcutConflict("ctrl+alt+r", action: "start", values: ["start": "ctrl+alt+r"]),
