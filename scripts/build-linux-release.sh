@@ -25,7 +25,7 @@ mkdir -p "$DIST_DIR"
 STAGING=$(mktemp -d "$DIST_DIR/.staging.XXXXXXXX")
 trap 'rm -rf "$STAGING"' EXIT HUP INT TERM
 PKG="$STAGING/$NAME"
-mkdir -p "$PKG/bin" "$PKG/apps/socket_stream_desktop/ui" "$PKG/scripts" "$PKG/models" "$PKG/examples" "$PKG/tests/fixtures/live_practice" "$PKG/tests/fixtures/mock_provider" "$PKG/tests/acceptance" "$PKG/security-lab"
+mkdir -p "$PKG/bin" "$PKG/apps/socket_stream_desktop/ui" "$PKG/scripts" "$PKG/models" "$PKG/examples" "$PKG/tests/fixtures/live_practice" "$PKG/tests/fixtures/mock_provider" "$PKG/tests/acceptance" "$PKG/security-lab" "$PKG/native/mutter-capture-filter"
 cp "$BINARY" "$PKG/bin/socket_stream"
 mkdir -p "$PKG/target/native-helpers/moonshine"
 cp -R "$SPEECH" "$PKG/target/native-helpers/moonshine/socket_stream_moonshine"
@@ -36,6 +36,10 @@ for ui_module in "$ROOT"/apps/socket_stream_desktop/ui/*.py; do
   cp "$ui_module" "$PKG/apps/socket_stream_desktop/ui/$(basename "$ui_module")"
 done
 cp "$ROOT/security-lab/overlay_probe.py" "$PKG/security-lab/overlay_probe.py"
+cp "$ROOT/scripts/install-linux-desktop.sh" "$PKG/scripts/install-linux-desktop.sh"
+for guard_file in launch-gnome-shell startup_guard.py startup_probe.py validate_runtime.py stage_runtime.py patch_mutter.py; do
+  cp "$ROOT/native/mutter-capture-filter/$guard_file" "$PKG/native/mutter-capture-filter/$guard_file"
+done
 cp "$ROOT/security-lab/README.md" "$PKG/security-lab/README.md"
 for page in screen-share-test.html screen-share-test.js capture-verification.js; do
   cp "$ROOT/security-lab/$page" "$PKG/security-lab/$page"

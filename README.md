@@ -60,6 +60,25 @@ To create the archives locally, run `./scripts/package-macos.sh` on an Apple
 silicon Mac. On Linux x86-64 with Rust, Zig and `cargo-zigbuild` installed, run
 `python3 scripts/build-moonshine.py`, then `./scripts/build-linux-release.sh x86_64`.
 
+Linux desktop installation is OS-specific and does not enable compositor changes
+by default:
+
+```sh
+./scripts/install-linux-desktop.sh
+./scripts/install-linux-desktop.sh --setup-mutter-guard /path/to/mutter-guard-staging
+```
+
+The optional second command is Linux/GNOME-only. The staging bundle must contain
+matching `build*/`, `install*/` (or `destdir*/`), a Mutter source `.dsc`, and the
+emitted capture `.patch`. It first invokes the canonical root publisher with
+`sudo -n`, then runs the unprivileged current-user setup through
+`security-lab/overlay_probe.py`; it never installs a package, restarts a
+compositor, forces logout, or prompts for credentials. A missing/incomplete
+bundle, unsupported desktop, unavailable non-interactive sudo, or failed
+validation is reported as an error and leaves activation unchanged. A successful
+setup requires the user's normal logout/login before activation. macOS and
+Windows installers do not use this entrypoint.
+
 To publish, push a new version tag from the commit you want to release:
 
 ```sh
