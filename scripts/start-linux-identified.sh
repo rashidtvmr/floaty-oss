@@ -5,8 +5,8 @@ set -eu
 # Shortcuts rejects unowned processes with "An app id is required"; the
 # desktop entry supplies the app id and systemd's app-gnome scope supplies the
 # matching cgroup identity.  This wrapper never changes existing keybindings.
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-APPCTL=${PRACTICE_APPCTL:-$HOME/.local/bin/practice-appctl}
+ROOT=${SOCKET_STREAM_HOME:-$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)}
+APPCTL=${PRACTICE_APPCTL:-$ROOT/socket_stream}
 UNIT="app-gnome-io.github.socketstream.SocketStream-$$"
 TMPROOT=${SOCKET_STREAM_TMPDIR:-${XDG_CACHE_HOME:-$HOME/.cache}/ss-tmp}
 LOCKFILE=${SOCKET_STREAM_LOCKFILE:-${XDG_RUNTIME_DIR:-$HOME/.cache}/socketstream-start.lock}
@@ -28,7 +28,7 @@ if ! flock -n 9; then
 fi
 
 if [ ! -x "$APPCTL" ]; then
-    echo "practice-appctl not found: $APPCTL" >&2
+    echo "SocketStream launcher not found: $APPCTL (set PRACTICE_APPCTL to an installed CLI)" >&2
     exit 2
 fi
 if ! command -v systemd-run >/dev/null 2>&1; then

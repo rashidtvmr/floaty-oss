@@ -2791,6 +2791,17 @@ enum FocusSelfTest {
         answer.togglePin()
         answer.resetChat()
         expect(answer.answerText.isEmpty, "new session clears pinned and current answers")
+        // Capture exclusion ships as the default and is settable per panel; this is
+        // the only automated check that the compiled panel keeps
+        // NSWindow.sharingType = .none (docs/STEALTH-OVERLAY.md §8).
+        expect(answer.panel.sharingType == NSWindow.SharingType.readOnly,
+               "explicit no-stealth panel uses sharingType .readOnly")
+        let stealthAnswer = AnswerPanel(stealth: true)
+        expect(stealthAnswer.stealth, "stealth panel reports capture exclusion on")
+        expect(stealthAnswer.panel.sharingType == NSWindow.SharingType.none,
+               "stealth answer panel uses sharingType .none")
+        expect(AnswerPanel().panel.sharingType == NSWindow.SharingType.none,
+               "default answer panel ships with sharingType .none")
         return failures
     }
 }

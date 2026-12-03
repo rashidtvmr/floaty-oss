@@ -170,4 +170,8 @@ if [ "$INSTALL" -eq 1 ]; then
   rm -rf "$INSTALL_DIR/$APP_NAME.app"
   ditto "$BUNDLE" "$INSTALL_DIR/$APP_NAME.app"
   echo "Installed $INSTALL_DIR/$APP_NAME.app"
+  # Answer-window capture exclusion (NSWindow.sharingType = .none) ships inside
+  # the bundle; report it as part of installation so a missing or unreadable
+  # mechanism fails here instead of surfacing later during a share.
+  "$INSTALL_DIR/$APP_NAME.app/Contents/MacOS/socket_stream" privacy-setup --install
 fi

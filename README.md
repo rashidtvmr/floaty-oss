@@ -56,9 +56,35 @@ archives and SHA-256 files in `dist/`; the binaries are not checked into Git.
 - **macOS 15+, Apple silicon:** verify the ZIP with `shasum -a 256 -c <file.zip.sha256>`, then double-click the ZIP, move `SocketStream.app` to `~/Applications`, and open it. The workflow build is not notarized. If macOS blocks it, you can build a locally signed copy from source instead with `./scripts/build-macos-app.sh`. Grant only the permissions for the features you use.
 - **Linux x86-64:** verify with `sha256sum -c <file.tar.gz.sha256>`, then run `tar -xzf <file.tar.gz>`. In the extracted directory, run `./check-dependencies.sh` and then `./socket_stream`. On Debian/Ubuntu, `./install-dependencies-debian.sh` installs missing desktop dependencies.
 
+Answer-window privacy is part of setup: `./socket_stream privacy-setup`
+reports the capture-exclusion mechanism for the current platform (macOS
+`NSWindow.sharingType` in the installed app, Linux `capture_rules.py`;
+Windows reports unsupported), and `--install` applies it where the platform
+documents one. See
+[the capability matrix and exit codes](docs/STEALTH-OVERLAY.md#8-cross-platform-setup-entry-point).
+
 To create the archives locally, run `./scripts/package-macos.sh` on an Apple
 silicon Mac. On Linux x86-64 with Rust, Zig and `cargo-zigbuild` installed, run
 `python3 scripts/build-moonshine.py`, then `./scripts/build-linux-release.sh x86_64`.
+
+Linux desktop installation is OS-specific and does not enable compositor changes
+by default:
+
+```sh
+./scripts/install-linux-desktop.sh
+./scripts/install-linux-desktop.sh --setup-mutter-guard /path/to/mutter-guard-staging
+```
+
+The optional second command is Linux/GNOME-only. The staging bundle must contain
+matching `build*/`, `install*/` (or `destdir*/`), a Mutter source `.dsc`, and the
+emitted capture `.patch`. It first invokes the canonical root publisher with
+`sudo -n`, then runs the unprivileged current-user setup through
+`security-lab/overlay_probe.py`; it never installs a package, restarts a
+compositor, forces logout, or prompts for credentials. A missing/incomplete
+bundle, unsupported desktop, unavailable non-interactive sudo, or failed
+validation is reported as an error and leaves activation unchanged. A successful
+setup requires the user's normal logout/login before activation. macOS and
+Windows installers do not use this entrypoint.
 
 To publish, push a new version tag from the commit you want to release:
 

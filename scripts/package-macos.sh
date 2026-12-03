@@ -13,6 +13,9 @@ BUNDLE="$STAGING/SocketStream.app"
 codesign --verify --deep --strict "$BUNDLE"
 "${SOCKET_STREAM_BUILD_PYTHON:-python3.12}" "$ROOT/scripts/check-macos-deployment.py" "$BUNDLE"
 "$BUNDLE/Contents/MacOS/SocketStream" --self-test
+# The staged bundle must also report answer-window privacy as applied;
+# SOCKET_STREAM_INSTALL_DIR points the check at the staging tree.
+SOCKET_STREAM_INSTALL_DIR="$STAGING" "$BUNDLE/Contents/MacOS/socket_stream" privacy-setup --install
 NAME="socket_stream_macos-$(uname -m)-$(date +%Y%m%d).zip"
 ditto -c -k --keepParent "$BUNDLE" "$STAGING/$NAME"
 (cd "$STAGING" && shasum -a 256 "$NAME") > "$STAGING/$NAME.sha256"

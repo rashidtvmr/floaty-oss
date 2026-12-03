@@ -16,5 +16,6 @@ pub mod ocr;
 pub mod openai_device_auth;
 pub mod paths;
 pub mod platform;
+pub mod privacy_setup;
 pub mod session;
 pub mod shortcuts;
