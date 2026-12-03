@@ -56,6 +56,13 @@ archives and SHA-256 files in `dist/`; the binaries are not checked into Git.
 - **macOS 15+, Apple silicon:** verify the ZIP with `shasum -a 256 -c <file.zip.sha256>`, then double-click the ZIP, move `SocketStream.app` to `~/Applications`, and open it. The workflow build is not notarized. If macOS blocks it, you can build a locally signed copy from source instead with `./scripts/build-macos-app.sh`. Grant only the permissions for the features you use.
 - **Linux x86-64:** verify with `sha256sum -c <file.tar.gz.sha256>`, then run `tar -xzf <file.tar.gz>`. In the extracted directory, run `./check-dependencies.sh` and then `./socket_stream`. On Debian/Ubuntu, `./install-dependencies-debian.sh` installs missing desktop dependencies.
 
+Answer-window privacy is part of setup: `./socket_stream privacy-setup`
+reports the capture-exclusion mechanism for the current platform (macOS
+`NSWindow.sharingType` in the installed app, Linux `capture_rules.py`;
+Windows reports unsupported), and `--install` applies it where the platform
+documents one. See
+[the capability matrix and exit codes](docs/STEALTH-OVERLAY.md#8-cross-platform-setup-entry-point).
+
 To create the archives locally, run `./scripts/package-macos.sh` on an Apple
 silicon Mac. On Linux x86-64 with Rust, Zig and `cargo-zigbuild` installed, run
 `python3 scripts/build-moonshine.py`, then `./scripts/build-linux-release.sh x86_64`.

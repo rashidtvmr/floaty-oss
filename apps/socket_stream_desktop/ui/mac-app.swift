@@ -2395,6 +2395,17 @@ enum FocusSelfTest {
         let answer = AnswerPanel(stealth: false)
         expect(answer.panel.contentView is IndigoSurface, "native panel uses the indigo surface")
         expect(answer.panel.appearance?.name == .darkAqua, "indigo panel controls use dark contrast")
+        // Capture exclusion ships as the default and is settable per panel; this is
+        // the only automated check that the compiled panel keeps
+        // NSWindow.sharingType = .none (docs/STEALTH-OVERLAY.md §8).
+        expect(answer.panel.sharingType == NSWindow.SharingType.readOnly,
+               "explicit no-stealth panel uses sharingType .readOnly")
+        let stealthAnswer = AnswerPanel(stealth: true)
+        expect(stealthAnswer.stealth, "stealth panel reports capture exclusion on")
+        expect(stealthAnswer.panel.sharingType == NSWindow.SharingType.none,
+               "stealth answer panel uses sharingType .none")
+        expect(AnswerPanel().panel.sharingType == NSWindow.SharingType.none,
+               "default answer panel ships with sharingType .none")
         return failures
     }
 }

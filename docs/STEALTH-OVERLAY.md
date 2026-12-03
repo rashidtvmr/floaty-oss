@@ -468,3 +468,26 @@ The AppKit panel is honest about the same limits: `sharingType` is a documented
 hint, and some capture paths may still include the window. It never hides itself
 during a share. See `docs/MACOS-TESTING.md` for the full build, permission,
 panel-control and capture-exclusion procedure.
+
+## 8. Cross-platform setup entry point
+
+`socket_stream privacy-setup [--install] [--json]` is the single command that
+reports — and where the platform documents one, applies — answer-window capture
+exclusion as part of installation and first run.
+
+| Platform | Without `--install` | With `--install` | Mechanism | Honest limits |
+|---|---|---|---|---|
+| macOS | reports the installed `SocketStream.app` | verifies the installed bundle; the mechanism itself is compiled into the app | `NSWindow.sharingType = .none` (`setStealth` in `mac-app.swift`) | documented AppKit hint; some capture APIs and OS versions may still include the window. `verified` is always `null`: only a real screen share proves exclusion. `scripts/build-macos-app.sh` runs the check after installing; `scripts/package-macos.sh` runs it against the staged bundle, right after `--self-test`, which now asserts the compiled panel keeps `.none` |
+| Linux | runs `capture_rules.py status --json` (read-only) | runs `capture_rules.py install --json` — the canonical compositor-rule CLI; this feature does not edit the Linux scripts | compositor capture-exclusion rule (custom Mutter filter, KWin/Hyprland/niri rules) | the CLI's own honesty is passed through unchanged: `verified` stays `false` until a real whole-screen share is observed, and stock GNOME/X11/sway report `supported: false` with no install advice |
+| Windows | reports unsupported | fails with exit 1 and reports unsupported | none | no desktop entrypoint or installer exists (`docs/PLATFORM-RUNTIME-STATUS.md`) and `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` is not implemented; nothing is installed or changed |
+
+Exit codes: status always exits `0` (it is a report). `--install` exits `0`
+only when the mechanism is confirmed in place, and `1` otherwise — including
+unsupported platforms, where "install" truthfully cannot succeed. `--json`
+prints `platform`, `mechanism`, `supported`, `applied`, `verified`, `detail`,
+`guidance`, `next_steps`; `verified: null` means "no automated check can prove
+this", never "verified".
+
+No flag on this command — or anywhere else — guarantees exclusion from every
+sharing method; §2 remains the capability matrix and a real share remains the
+only proof.
