@@ -1652,8 +1652,8 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         screenLabel?.stringValue = "Screen Recording (OCR fallback): \(screen ? "granted" : "not granted")"
         screenLabel?.textColor = screen ? .systemGreen : .systemOrange
         if !ax || !screen {
-            let hint = "\n\nIf SocketStream is already enabled in System Settings but this still says not granted, the stored permission no longer matches this build. macOS ties each grant to the app's signature; an ad-hoc build's signature changes on every rebuild, so the old grant silently stops matching. Use Repair permissions to clear the stale entry, then grant again. Building with a stable signing identity (scripts/create-macos-signing-cert.sh) makes the grant survive future rebuilds."
-            if let output = output, !output.string.contains("stored permission no longer matches this build") {
+            let hint = "\n\nIf System Settings shows a grant but SocketStream does not, check that you opened the same installed copy and restart it after changing permissions. A grant from an earlier ad-hoc build may not match this build."
+            if let output = output, !output.string.contains("check that you opened the same installed copy") {
                 output.string += hint
             }
         }
@@ -2497,7 +2497,9 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         stopButton?.isEnabled = false
         window?.title = "SocketStream — Practice Assistant (Stopped)"
         answerPanel.setRunning(false)
-        if liveState.view.status != "stopped" {
+        if !liveState.view.error.isEmpty {
+            answerPanel.setStatus(panelStatusLine(), error: true)
+        } else if liveState.view.status != "stopped" {
             answerPanel.setStatus("Stopped (exit \(status))")
         }
         append("\nObservation ended (exit \(status)).\n")

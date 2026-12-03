@@ -1,7 +1,8 @@
 # macOS build and verification
 
-**Target:** macOS 13 or newer on Apple silicon or Intel. Development and the
-verification below were done on macOS 27 with Swift 6.4.2.
+**Current package target:** macOS 15 or newer on Apple silicon. Intel is not
+supported by the current package. The installed-app observations in §1 are
+historical and do not certify the current parity branch.
 
 SocketStream on macOS is a self-contained AppKit app plus the existing Rust CLI.
 The app reads accessibility text first and uses Apple Vision OCR only when the
@@ -45,10 +46,13 @@ Not yet verified:
 
 ## 2. Requirements
 
-- macOS 13+ with Xcode Command Line Tools (`swiftc`, `codesign`, `plutil`).
+- Apple silicon and macOS 15+ with Xcode Command Line Tools (`swiftc`,
+  `codesign`, `plutil`).
 - Rust toolchain with Cargo.
-- Python 3 is not required for the macOS panel; it is still used by the Linux
-  overlay and tests.
+- Packaging requires a compatible Python 3.12 (`SOCKET_STREAM_BUILD_PYTHON`);
+  running the installed Mac panel does not require system Python.
+- Live audio in the Mac panel requires Hex running locally with API v2 and a
+  supported dictation model loaded, plus the appropriate macOS audio grant.
 - Optional for real answers: Ollama, an OpenAI-compatible endpoint and key, or
   the Codex CLI.
 - Optional for audio practice: `ffmpeg` and a local Whisper `.bin` model.
@@ -59,7 +63,11 @@ Not yet verified:
 ./scripts/build-macos-app.sh              # release build, installs to ~/Applications
 ./scripts/build-macos-app.sh --no-install # builds dist/SocketStream.app only
 ./scripts/build-macos-app.sh --debug      # debug CLI profile
+SOCKET_STREAM_BUILD_QA_PKG=1 ./scripts/package-macos.sh
 ```
+
+The QA packaging command verifies the app extracted from the ZIP and PKG, and
+produces checksums. The QA PKG is unnotarized and is not a production release.
 
 The bundle layout is:
 
