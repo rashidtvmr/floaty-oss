@@ -70,6 +70,12 @@ class ProviderEndToEnd(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("mock-model", result.stdout)
 
+    def test_provider_models_json_is_only_a_model_array(self):
+        port = self.start_server(model="mock-model")
+        result = self.run_cli("provider-models", "--provider", "openai-compatible", "--json", port=port)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), ["mock-model"])
+
     def test_provider_test_performs_confirmed_inference(self):
         port = self.start_server(answer="READY")
         result = self.run_cli(

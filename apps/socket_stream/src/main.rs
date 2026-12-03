@@ -329,6 +329,13 @@ async fn run(args: &[String]) -> Result<(), String> {
             let models = list_models(&provider_from_env(args)?)
                 .await
                 .map_err(|e| e.to_string())?;
+            if contains(args, "--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string(&models).map_err(|e| e.to_string())?
+                );
+                return Ok(());
+            }
             println!("Connection and model-list request succeeded; no inference was requested.");
             if models.is_empty() {
                 println!("The provider returned no models.");

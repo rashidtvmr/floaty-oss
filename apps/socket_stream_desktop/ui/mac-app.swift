@@ -368,6 +368,42 @@ final class LiveState {
 
 // MARK: - Saved provider settings
 
+struct MacProviderPreset: Codable, Equatable {
+    static let storageKey = "socket_stream.provider.presets"
+    static let providers = ["mock", "ollama", "codex", "openai-compatible"]
+    let name: String
+    let provider: String
+    let endpoint: String
+    let model: String
+
+    var valid: Bool {
+        guard !name.isEmpty, name.utf8.count <= 80, Self.providers.contains(provider),
+              endpoint.utf8.count <= 2048, model.utf8.count <= 256,
+              [name, endpoint, model].allSatisfy({ !$0.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) }) else { return false }
+        guard provider == "openai-compatible" else { return endpoint.isEmpty }
+        guard !model.isEmpty, let url = URLComponents(string: endpoint), let host = url.host,
+              !host.isEmpty, url.user == nil, url.password == nil, url.query == nil, url.fragment == nil else { return false }
+        return url.scheme == "https" || (url.scheme == "http" && ["localhost", "127.0.0.1", "[::1]", "::1"].contains(host.lowercased()))
+    }
+
+    static func read(_ defaults: UserDefaults) -> [Self] {
+        guard let data = defaults.data(forKey: storageKey), data.count <= 512_000,
+              let values = try? JSONDecoder().decode([Self].self, from: data) else { return [] }
+        return Array(values.filter(\.valid).prefix(24))
+    }
+
+    static func save(_ preset: Self, in values: inout [Self]) -> Bool {
+        guard preset.valid else { return false }
+        if let index = values.firstIndex(where: { $0.name.caseInsensitiveCompare(preset.name) == .orderedSame }) {
+            values[index] = preset
+        } else {
+            guard values.count < 24 else { return false }
+            values.append(preset)
+        }
+        return true
+    }
+}
+
 /// Provider settings kept in this app's own preferences (`UserDefaults`), so a
 /// configured custom endpoint, model and API key survive a quit and relaunch.
 /// Nothing here is shared with any other app, and the key is never logged.
@@ -1306,6 +1342,7 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var isTerminating = false
     private var liveControlPolicy = LiveControlPolicy()
     private var referenceDraft: SessionReferenceDraft?
+    private var transientProviderPreset = false
     private var sendingReference = false
     private var stopRequested = false
 
@@ -1411,7 +1448,7 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         root.addSubview(repair)
 
         provider = NSPopUpButton(frame: NSRect(x: 20, y: 522, width: 170, height: 30), pullsDown: false)
-        provider?.addItems(withTitles: ["mock", "ollama", "codex", "openai-compatible"])
+        provider?.addItems(withTitles: MacProviderPreset.providers)
         // Explicit launch option wins; otherwise restore the remembered choice.
         let requestedProvider = options.provider ?? pendingProvider
         if let requested = requestedProvider, let popup = provider,
@@ -1540,7 +1577,7 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func terminateNow() -> NSApplication.TerminateReply {
         isTerminating = true
-        SavedSettings.save(self)
+        if !transientProviderPreset { SavedSettings.save(self) }
         stopObservation()
         if let server = localAIProcess, server.isRunning { server.terminate() }
         if let monitor = globalMonitor {
@@ -1813,6 +1850,7 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ("Show answer panel", #selector(menuShowPanel)),
             ("Copy answer", #selector(menuCopy)),
             ("Open settings", #selector(showSettings)),
+            ("Provider profiles…", #selector(showProviderProfiles)),
         ] {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
             item.target = self
@@ -2545,6 +2583,88 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
                    label: "OCR and analysis \(url.lastPathComponent)")
     }
 
+    @objc private func showProviderProfiles() {
+        guard observationProcess == nil, utilityProcess == nil else {
+            append("\nStop the current session or analysis before changing profiles.\n")
+            return
+        }
+        let defaults = UserDefaults.standard
+        var profiles = MacProviderPreset.read(defaults)
+        let alert = NSAlert()
+        alert.messageText = "Provider profiles"
+        alert.informativeText = "Save a named provider, endpoint, and model. Profiles never save an API key. Applying one clears the active key for this run but leaves your startup settings unchanged. Enter any required key in Settings."
+        let layout = NSStackView()
+        layout.orientation = .vertical
+        layout.alignment = .leading
+        layout.spacing = 8
+        let picker = NSPopUpButton()
+        picker.addItems(withTitles: profiles.isEmpty ? ["No saved profiles"] : profiles.map(\.name))
+        picker.isEnabled = !profiles.isEmpty
+        picker.setAccessibilityLabel("Saved provider profile")
+        let name = NSTextField()
+        name.placeholderString = "Name for current settings"
+        name.setAccessibilityLabel("Name for current provider settings")
+        layout.addArrangedSubview(picker)
+        layout.addArrangedSubview(name)
+        name.widthAnchor.constraint(equalToConstant: 320).isActive = true
+        layout.frame.size = layout.fittingSize
+        alert.accessoryView = layout
+        alert.addButton(withTitle: "Use profile").isEnabled = !profiles.isEmpty
+        alert.addButton(withTitle: "Save current…")
+        alert.addButton(withTitle: "Remove profile…").isEnabled = !profiles.isEmpty
+        alert.addButton(withTitle: "Cancel")
+        let result = alert.runModal()
+        guard observationProcess == nil, utilityProcess == nil else { return }
+        if result == .alertFirstButtonReturn, profiles.indices.contains(picker.indexOfSelectedItem) {
+            let profile = profiles[picker.indexOfSelectedItem]
+            transientProviderPreset = true
+            providerApiKey = ""
+            referenceDraft = nil
+            pendingProvider = profile.provider
+            provider?.selectItem(withTitle: profile.provider)
+            switch profile.provider {
+            case "openai-compatible":
+                providerEndpoint = profile.endpoint
+                providerModel = profile.model
+            case "ollama": ollamaModel = profile.model
+            case "codex": codexModel = profile.model
+            default: break
+            }
+            append("\nProvider profile applied. Enter an API key in Settings if this provider requires one.\n")
+            return
+        } else if result == .alertSecondButtonReturn {
+            let selected = providerName
+            let model = selected == "ollama" ? ollamaModel : selected == "codex" ? codexModel : selected == "mock" ? "" : providerModel
+            let label = name.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let profile = MacProviderPreset(name: label, provider: selected,
+                                            endpoint: selected == "openai-compatible" ? providerEndpoint : "", model: model)
+            if profiles.contains(where: { $0.name.caseInsensitiveCompare(label) == .orderedSame }) {
+                let confirm = NSAlert()
+                confirm.messageText = "Replace this saved profile?"
+                confirm.addButton(withTitle: "Replace")
+                confirm.addButton(withTitle: "Cancel")
+                guard confirm.runModal() == .alertFirstButtonReturn else { return }
+            }
+            guard MacProviderPreset.save(profile, in: &profiles) else {
+                append("\nProfile not saved. Check its name, endpoint, and model; up to 24 profiles are supported.\n")
+                return
+            }
+        } else if result == .alertThirdButtonReturn, profiles.indices.contains(picker.indexOfSelectedItem) {
+            let confirm = NSAlert()
+            confirm.messageText = "Remove this saved profile?"
+            confirm.informativeText = "Your active provider settings will not change."
+            confirm.addButton(withTitle: "Remove")
+            confirm.addButton(withTitle: "Cancel")
+            guard confirm.runModal() == .alertFirstButtonReturn else { return }
+            profiles.remove(at: picker.indexOfSelectedItem)
+        } else {
+            return
+        }
+        if let data = try? JSONEncoder().encode(profiles) {
+            defaults.set(data, forKey: MacProviderPreset.storageKey)
+        }
+    }
+
     @objc func showSettings() {
         let alert = NSAlert()
         alert.messageText = "AI provider settings"
@@ -2588,6 +2708,7 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ollamaModel = localModel.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             codexModel = codex.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             UserDefaults.standard.set(remember.state == .on, forKey: SavedSettings.rememberKey)
+            transientProviderPreset = false
             SavedSettings.save(self)
             let note = remember.state == .on
                 ? "Provider settings applied and remembered on this Mac (key not logged).\n"
@@ -2632,7 +2753,96 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
             append("\nChoose OpenAI-compatible or Ollama to check the configured endpoint.\n")
             return
         }
-        runUtility(["provider-models", "--provider", selected], label: "List provider models")
+        guard observationProcess == nil, utilityProcess == nil else {
+            append("\nStop the active operation before choosing a model.\n")
+            return
+        }
+        let endpoint = providerEndpoint
+        let key = providerApiKey
+        let currentModel = selected == "ollama" ? ollamaModel : providerModel
+        let task = Process()
+        let outputPipe = Pipe()
+        task.executableURL = URL(fileURLWithPath: cliPath())
+        task.arguments = ["provider-models", "--provider", selected, "--json"]
+        task.environment = childEnvironment()
+        task.standardOutput = outputPipe
+        task.standardError = FileHandle.nullDevice
+        task.standardInput = FileHandle.nullDevice
+        do { try task.run() }
+        catch { append("\nCould not launch model discovery.\n"); return }
+        utilityProcess = task
+        append("\nLoading models; no inference is requested.\n")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self, weak task] in
+            guard let self, let task, self.utilityProcess === task, task.isRunning else { return }
+            task.terminate()
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let input = outputPipe.fileHandleForReading
+            var result = Data()
+            catalogRead: while true {
+                switch readAvailablePipeBytes(input.fileDescriptor, capacity: 8192) {
+                case .data(let chunk):
+                    guard result.count + chunk.count <= 256_000 else {
+                        if task.isRunning { task.terminate() }
+                        result.removeAll()
+                        break catalogRead
+                    }
+                    result.append(chunk)
+                case .endOfFile:
+                    break catalogRead
+                case .failed, .wouldBlock:
+                    if task.isRunning { task.terminate() }
+                    result.removeAll()
+                    break catalogRead
+                }
+            }
+            try? input.close()
+            task.waitUntilExit()
+            let models = task.terminationStatus == 0 ? Self.catalogModels(result) : []
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.utilityProcess === task else { return }
+                self.utilityProcess = nil
+                guard !models.isEmpty else {
+                    self.append("\nNo models available. Check the endpoint and credentials, then retry.\n")
+                    return
+                }
+                func stillCurrent() -> Bool {
+                    self.observationProcess == nil && self.utilityProcess == nil && self.providerName == selected &&
+                    self.providerEndpoint == endpoint && self.providerApiKey == key &&
+                    (selected == "ollama" ? self.ollamaModel : self.providerModel) == currentModel
+                }
+                guard stillCurrent() else { return }
+                let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 360, height: 26))
+                picker.addItems(withTitles: models)
+                if models.contains(currentModel) { picker.selectItem(withTitle: currentModel) }
+                picker.setAccessibilityLabel("Discovered provider model")
+                let confirm = NSAlert()
+                confirm.messageText = "Choose a provider model"
+                confirm.informativeText = "Only applies to the selected provider. Use Settings to make the change permanent."
+                confirm.accessoryView = picker
+                confirm.addButton(withTitle: "Use model")
+                confirm.addButton(withTitle: "Cancel")
+                guard confirm.runModal() == .alertFirstButtonReturn, stillCurrent(), let model = picker.titleOfSelectedItem else { return }
+                if selected == "ollama" { self.ollamaModel = model } else { self.providerModel = model }
+                self.transientProviderPreset = true
+                self.referenceDraft = nil
+                self.append("\nModel selected for this run.\n")
+            }
+        }
+    }
+
+    static func catalogModels(_ data: Data) -> [String] {
+        guard data.count <= 256_000, let strings = try? JSONDecoder().decode([String].self, from: data) else { return [] }
+        var seen = Set<String>()
+        var models: [String] = []
+        for value in strings {
+            guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, value.utf8.count <= 256,
+                  !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+                  seen.insert(value).inserted else { continue }
+            models.append(value)
+            if models.count == 250 { break }
+        }
+        return models
     }
 
     @objc func testProvider() {
@@ -3045,6 +3255,23 @@ enum FocusSelfTest {
         let control = MainWindow.followUpCommand("Explain this\nthen stop")
         expect(control == Data("question Explain this then stop\n".utf8), "follow-up cannot inject a second control line")
         expect(MainWindow.followUpCommand("hi") == nil, "short question refused")
+        var presets: [MacProviderPreset] = []
+        let preset = MacProviderPreset(name: "Work", provider: "openai-compatible", endpoint: "https://example.com/v1", model: "test")
+        expect(MacProviderPreset.save(preset, in: &presets), "valid provider preset saves")
+        let insecure = MacProviderPreset(name: "Work", provider: "openai-compatible", endpoint: "http://example.com/v1", model: "test")
+        expect(!MacProviderPreset.save(insecure, in: &presets) && presets == [preset], "insecure endpoint cannot replace a preset")
+        let secretURL = MacProviderPreset(name: "Work", provider: "openai-compatible", endpoint: "https://example.com/v1?key=sample", model: "test")
+        expect(!secretURL.valid, "preset rejects credentials in URL query")
+        expect(MainWindow.catalogModels(Data(#"["model-1","model-1","bad\nline"," ","model-2"]"#.utf8)) == ["model-1", "model-2"],
+               "model catalog skips duplicates, empty values and control characters")
+        if let domain = UserDefaults(suiteName: "SocketStreamPresetTest-\(UUID().uuidString)"),
+           let encoded = try? JSONEncoder().encode(presets) {
+            domain.set(encoded, forKey: MacProviderPreset.storageKey)
+            expect(MacProviderPreset.read(domain) == [preset], "provider presets survive serialization")
+            domain.removeObject(forKey: MacProviderPreset.storageKey)
+        } else {
+            expect(false, "provider preset test store initialized")
+        }
         let audioOnly = MainWindow.audioArguments(source: "microphone", roleIndex: 1, provider: "mock", screen: false, ocr: true, interval: 3)
         expect(audioOnly.contains("hex") && audioOnly.contains("interviewer"), "speech role is passed to Hex session")
         expect(!audioOnly.contains("--read-screen") && !audioOnly.contains("--allow-ocr"), "audio-only session cannot enable OCR")

@@ -66,3 +66,14 @@ edit, unbind, or restore an individual Mac binding; the existing OS grant and
 configuration-wide enable gate still apply. Native self-tests cover navigation,
 follow-up control framing, appearance bounds, and shortcut conflicts. Physical
 shortcut delivery and visual/VoiceOver testing still need an interactive run.
+
+### Provider profiles
+
+**Practice → Provider profiles** saves named provider, endpoint, and model
+presets. Applying one is explicit, requires an idle app, clears the active API
+key and any queued résumé/job-description text, and leaves previously saved
+startup settings alone unless you apply new Settings. Presets do not contain
+API keys. **List models** fetches a catalog without requesting inference. The
+selection applies only to the current run unless saved explicitly in Settings;
+switching models clears any queued résumé/job-description reference. Ubuntu's
+per-profile credentials and fallback selection are not yet matched.
