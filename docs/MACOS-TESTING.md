@@ -51,8 +51,10 @@ Not yet verified:
 - Rust toolchain with Cargo.
 - Packaging requires a compatible Python 3.12 (`SOCKET_STREAM_BUILD_PYTHON`);
   running the installed Mac panel does not require system Python.
-- Live audio in the Mac panel requires Hex running locally with API v2 and a
-  supported dictation model loaded, plus the appropriate macOS audio grant.
+- Live audio in the Mac panel uses the packaged embedded transcription worker
+  and model, plus the appropriate macOS audio grant. No separate Hex app or
+  service is required. Building the worker requires CMake and pinned upstream
+  source and model downloads.
 - Optional for real answers: Ollama, an OpenAI-compatible endpoint and key, or
   the Codex CLI.
 - Optional for audio practice: `ffmpeg` and a local Whisper `.bin` model.

@@ -1518,7 +1518,7 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         typealias ActionButton = (String, Selector, CGFloat)
         let groups: [(String, [ActionButton])] = [
-            ("Session", [("Listen · Hex", #selector(listenAudio), 112),
+            ("Session", [("Listen", #selector(listenAudio), 112),
                          ("Resume / job description…", #selector(editSessionReference), 178),
                          ("Show panel", #selector(showPanel), 100),
                          ("Appearance…", #selector(showAppearance), 108)]),
@@ -2250,11 +2250,11 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let expected = consentSnapshot
         let alert = NSAlert()
-        alert.messageText = "Listen with Hex?"
+        alert.messageText = "Start local transcription?"
         alert.informativeText = "English speech is transcribed locally and finalized phrases are sent to your selected AI provider. If you enable foreground window text, it may also be sent to that provider. Local OCR is used only if you separately enabled it. By default nothing is saved. Only save a local archive if everyone being recorded consents. Pause/Stop end capture." + referenceDisclosure
         let saveArchive = NSButton(checkboxWithTitle: "Save audio, transcript and answers locally",
                                    target: nil, action: nil)
-        alert.informativeText += "\n\nOpen Hex and load a supported dictation model first. Audio goes only to the local Hex service for transcription; SocketStream does not switch speech engines if Hex is unavailable."
+        alert.informativeText += "\n\nTranscription runs inside SocketStream using its bundled speech engine. No Hex app or background service is required."
         let readScreen = NSButton(checkboxWithTitle: "Also read foreground window text", target: nil, action: nil)
         readScreen.state = .off
         var screenWarnings: [String] = []
@@ -2271,7 +2271,7 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let rolePicker = NSPopUpButton()
         rolePicker.addItems(withTitles: ["Practice (default)", "Interviewer", "Interviewee", "Unknown / mixed"])
         rolePicker.setAccessibilityLabel("Speaker role for this audio source")
-        rolePicker.toolTip = "Applies to the whole source; Hex does not identify individual speakers."
+        rolePicker.toolTip = "Applies to the whole source; transcription does not identify individual speakers."
         let roleLabel = NSTextField(labelWithString: "Speaker role for this audio source")
         let consentOptions = NSStackView(views: [roleLabel, rolePicker, readScreen, saveArchive])
         consentOptions.orientation = .vertical
@@ -2305,7 +2305,7 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                screen: Bool, ocr: Bool, interval: Int) -> [String] {
         let roles = ["practice", "interviewer", "interviewee", "unknown"]
         let role = roles.indices.contains(roleIndex) ? roles[roleIndex] : "practice"
-        var args = ["audio-live", "--authorized", "--stt", "hex", "--source", source,
+        var args = ["audio-live", "--authorized", "--stt", "embedded", "--source", source,
                     "--provider", provider, "--speaker-role", role]
         if screen {
             args += ["--read-screen", "--read-interval", String(min(3600, max(2, interval)))]
@@ -3413,7 +3413,7 @@ enum FocusSelfTest {
             expect(false, "provider preset test store initialized")
         }
         let audioOnly = MainWindow.audioArguments(source: "microphone", roleIndex: 1, provider: "mock", screen: false, ocr: true, interval: 3)
-        expect(audioOnly.contains("hex") && audioOnly.contains("interviewer"), "speech role is passed to Hex session")
+        expect(audioOnly.contains("embedded") && audioOnly.contains("interviewer"), "speech role is passed to embedded session")
         expect(!audioOnly.contains("--read-screen") && !audioOnly.contains("--allow-ocr"), "audio-only session cannot enable OCR")
         let combined = MainWindow.audioArguments(source: "system", roleIndex: 3, provider: "mock", screen: true, ocr: false, interval: 17)
         expect(combined.suffix(3) == ["--read-screen", "--read-interval", "17"] && !combined.contains("--allow-ocr"),

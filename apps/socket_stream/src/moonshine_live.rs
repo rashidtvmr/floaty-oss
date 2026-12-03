@@ -172,17 +172,17 @@ enum SpeechEvent {
 
 fn parse_event(bytes: &[u8]) -> Result<SpeechEvent, String> {
     let value: serde_json::Value = serde_json::from_slice(bytes)
-        .map_err(|_| "Invalid Moonshine event; rebuild the speech runtime.")?;
+        .map_err(|_| "Invalid local speech event; rebuild or reinstall SocketStream.")?;
     let text = value["text"].as_str().unwrap_or("");
     if text.chars().count() > MAX_TEXT {
-        return Err("Moonshine transcript exceeded its limit.".into());
+        return Err("Local speech transcript exceeded its limit.".into());
     }
     match value["type"].as_str() {
         Some("ready") => Ok(SpeechEvent::Ready),
         Some("partial") => Ok(SpeechEvent::Partial(text.into())),
         Some("final") => Ok(SpeechEvent::Final(text.into())),
         Some("checkpoint") => Ok(SpeechEvent::Checkpoint),
-        _ => Err("Built-in Moonshine failed; verify the speech runtime and model.".into()),
+        _ => Err("Local speech worker failed; verify the speech runtime and model.".into()),
     }
 }
 
@@ -194,12 +194,12 @@ async fn read_event<R: tokio::io::AsyncBufRead + Unpin>(
         .take(MAX_EVENT + 1)
         .read_until(b'\n', &mut bytes)
         .await
-        .map_err(|_| "Moonshine event channel failed.")?;
+        .map_err(|_| "Local speech event channel failed.")?;
     if count == 0 {
         return Err("Audio stream ended; check the selected device and OS permission.".into());
     }
     if bytes.len() as u64 > MAX_EVENT || bytes.last() != Some(&b'\n') {
-        return Err("Invalid or oversized Moonshine event.".into());
+        return Err("Invalid or oversized local speech event.".into());
     }
     parse_event(&bytes)
 }
@@ -279,6 +279,46 @@ struct SpeechSession {
     hex: Option<OwnedHexStream>,
 }
 
+#[derive(Clone, Copy)]
+enum LocalWorker {
+    Moonshine,
+    Embedded,
+}
+
+impl LocalWorker {
+    fn command(self, root: &Path) -> Result<Command, String> {
+        let helpers = root.join("target/native-helpers");
+        let mut command = match self {
+            Self::Moonshine => Command::new(
+                helpers.join("moonshine/socket_stream_moonshine/socket_stream_moonshine"),
+            ),
+            Self::Embedded => Command::new(helpers.join("socket_stream_transcribe")),
+        };
+        if !Path::new(command.as_std().get_program()).is_file() {
+            return Err(match self {
+                Self::Moonshine => {
+                    "Built-in Moonshine is missing. Build it with scripts/build-moonshine.py."
+                }
+                Self::Embedded => {
+                    "Embedded transcription worker is missing. Rebuild or reinstall SocketStream."
+                }
+            }
+            .into());
+        }
+        if matches!(self, Self::Embedded) {
+            let model = helpers.join("transcribe-model.gguf");
+            if !model.is_file() {
+                return Err(
+                    "Embedded transcription model is missing. Rebuild or reinstall SocketStream."
+                        .into(),
+                );
+            }
+            command.arg("--model").arg(model);
+        }
+        Ok(command)
+    }
+}
+
 struct OwnedHexStream(Option<Arc<StreamSession>>);
 
 impl OwnedHexStream {
@@ -313,20 +353,16 @@ impl Drop for SpeechSession {
 impl SpeechSession {
     async fn start(
         root: &Path,
+        engine: LocalWorker,
         source: &str,
         device: &str,
         generation: u64,
         tx: mpsc::Sender<(u64, Result<SpeechEvent, String>)>,
         archive_audio: Option<&std::fs::File>,
     ) -> Result<Self, String> {
-        let executable = root.join(
-            "target/native-helpers/moonshine/socket_stream_moonshine/socket_stream_moonshine",
-        );
-        if !executable.is_file() {
-            return Err("Built-in Moonshine is missing. Build it with Python 3.10+: scripts/build-moonshine.py".into());
-        }
         let worker = child(
-            Command::new(executable)
+            engine
+                .command(root)?
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped()),
         )?;
@@ -340,17 +376,17 @@ impl SpeechSession {
             session
                 .worker
                 .as_mut()
-                .expect("Moonshine worker was just started")
+                .expect("speech worker was just started")
                 .stdout
                 .take()
                 .ok_or("Missing speech event pipe.")?,
         );
         if tokio::time::timeout(Duration::from_secs(30), read_event(&mut reader))
             .await
-            .map_err(|_| "Moonshine model initialization timed out.")??
+            .map_err(|_| "Local speech model initialization timed out.")??
             != SpeechEvent::Ready
         {
-            return Err("Moonshine did not initialize correctly.".into());
+            return Err("Local speech model did not initialize correctly.".into());
         }
         // No device is opened until the local model is ready.
         let archive = archive_audio
@@ -365,7 +401,7 @@ impl SpeechSession {
         let mut input = session
             .worker
             .as_mut()
-            .expect("Moonshine worker was just started")
+            .expect("speech worker was just started")
             .stdin
             .take()
             .ok_or("Missing speech input pipe.")?;
@@ -953,6 +989,11 @@ async fn run_session(
     }
     let device = option(args, "--device").unwrap_or_else(|| "default".into());
     let use_hex = option(args, "--stt").as_deref() == Some("hex");
+    let engine = if option(args, "--stt").as_deref() == Some("embedded") {
+        LocalWorker::Embedded
+    } else {
+        LocalWorker::Moonshine
+    };
     // Explicit CLI export only: the caller owns the stdout destination. Keep
     // individual recognizer segments (including ones the turn gate suppresses).
     let archive_parent = option(args, "--session-archive");
@@ -1103,7 +1144,7 @@ async fn run_session(
             if use_hex {
                 SpeechSession::start_hex(root, source, device, generation, tx, archive).await
             } else {
-                SpeechSession::start(root, source, device, generation, tx, archive).await
+                SpeechSession::start(root, engine, source, device, generation, tx, archive).await
             }
         })
     };
@@ -1403,6 +1444,35 @@ async fn run_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_worker_requires_its_own_model_and_receives_its_absolute_path() {
+        let root = tempfile::tempdir().unwrap();
+        let helpers = root.path().join("target/native-helpers");
+        std::fs::create_dir_all(&helpers).unwrap();
+        let worker = helpers.join("socket_stream_transcribe");
+        let model = helpers.join("transcribe-model.gguf");
+        assert!(
+            LocalWorker::Embedded
+                .command(root.path())
+                .unwrap_err()
+                .contains("worker is missing")
+        );
+        std::fs::write(&worker, b"fixture").unwrap();
+        assert!(
+            LocalWorker::Embedded
+                .command(root.path())
+                .unwrap_err()
+                .contains("model is missing")
+        );
+        std::fs::write(&model, b"fixture").unwrap();
+        let command = LocalWorker::Embedded.command(root.path()).unwrap();
+        assert_eq!(command.as_std().get_program(), worker.as_os_str());
+        assert_eq!(
+            command.as_std().get_args().collect::<Vec<_>>(),
+            [std::ffi::OsStr::new("--model"), model.as_os_str()]
+        );
+    }
 
     #[test]
     fn archive_requires_an_existing_absolute_directory() {

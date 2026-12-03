@@ -15,6 +15,8 @@ verify_bundle() {
     codesign --verify --deep --strict "$1"
     "$1/Contents/MacOS/SocketStream" --self-test
     "$1/Contents/Resources/target/native-helpers/moonshine/socket_stream_moonshine/socket_stream_moonshine" --check
+    helpers="$1/Contents/Resources/target/native-helpers"
+    "$helpers/socket_stream_transcribe" --check --model "$helpers/transcribe-model.gguf"
 }
 "$PYTHON" "$ROOT/scripts/check-macos-deployment.py" "$BUNDLE"
 verify_bundle "$BUNDLE"
@@ -27,12 +29,16 @@ ditto -c -k --keepParent "$BUNDLE" "$STAGING/$NAME"
 ditto -x -k "$STAGING/$NAME" "$STAGING/unpacked"
 UNPACKED="$STAGING/unpacked/SocketStream.app"
 verify_bundle "$UNPACKED"
+# The unpacked ZIP is a verification copy, not a second installer input.
+# Release its disk space before building the PKG with the large speech model.
+rm -rf "$STAGING/unpacked"
 
 if [ "${SOCKET_STREAM_BUILD_QA_PKG:-0}" = 1 ]; then
     PKG="${NAME%.zip}-qa.pkg"
-    VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$UNPACKED/Contents/Info.plist")
-    pkgbuild --root "$UNPACKED" --identifier dev.socketstream.app --version "$VERSION" \
+    VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$BUNDLE/Contents/Info.plist")
+    pkgbuild --root "$BUNDLE" --identifier dev.socketstream.app --version "$VERSION" \
         --install-location /Applications/SocketStream.app "$STAGING/$PKG"
+    rm -rf "$BUNDLE"
     pkgutil --expand-full "$STAGING/$PKG" "$STAGING/expanded"
     "$PYTHON" - "$STAGING/expanded/PackageInfo" "$VERSION" <<'PY'
 import sys

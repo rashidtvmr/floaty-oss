@@ -69,6 +69,7 @@ echo "Building native helpers…"
 "$ROOT/scripts/build-macos-helpers.sh"
 MOONSHINE_PYTHON=${SOCKET_STREAM_BUILD_PYTHON:-python3.12}
 "$MOONSHINE_PYTHON" "$ROOT/scripts/build-moonshine.py"
+"$ROOT/scripts/build-embedded-transcribe.sh"
 GUI="$ROOT/target/native-helpers/socket_stream_gui"
 for helper in socket_stream_a11y socket_stream_ocr socket_stream_system_audio socket_stream_audio_stream; do
   [ -x "$ROOT/target/native-helpers/$helper" ] || {
@@ -89,6 +90,9 @@ cp "$ROOT/target/native-helpers/socket_stream_ocr" "$BUNDLE/Contents/Resources/t
 cp "$ROOT/target/native-helpers/socket_stream_system_audio" "$BUNDLE/Contents/Resources/target/native-helpers/"
 cp "$ROOT/target/native-helpers/socket_stream_audio_stream" "$BUNDLE/Contents/Resources/target/native-helpers/"
 cp -R "$ROOT/target/native-helpers/moonshine" "$BUNDLE/Contents/Resources/target/native-helpers/"
+for item in socket_stream_transcribe transcribe-model.gguf transcribe-notices.txt transcribe-model-license.html; do
+  cp "$ROOT/target/native-helpers/$item" "$BUNDLE/Contents/Resources/target/native-helpers/"
+done
 cp "$ROOT"/scripts/macos-*.swift "$BUNDLE/Contents/Resources/scripts/"
 if [ -d "$ROOT/models" ]; then
   cp -R "$ROOT/models" "$BUNDLE/Contents/Resources/models"
@@ -148,7 +152,7 @@ fi
 # (MacOS/, Frameworks/, PlugIns/, ...). The helpers live under Contents/Resources,
 # so --deep leaves their build-time ad-hoc signatures in place and their TCC
 # requirement stays pinned to a cdhash. Sign them explicitly first.
-for helper in "$BUNDLE/Contents/Resources/target/native-helpers/"*; do
+for helper in "$BUNDLE/Contents/Resources/target/native-helpers/"socket_stream_*; do
   [ -f "$helper" ] || continue
   codesign --force --sign "$SIGN_IDENTITY" "$helper"
 done

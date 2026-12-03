@@ -23,13 +23,23 @@ personal tabs. Live microphone and playback checks require the OS's ordinary
 permission flow and a separate authorized hardware run. Report pass, fail and
 skip per check; no suite can guarantee recognition on every app or page.
 
-The Mac **Listen · Hex** button uses Hex's local API v2 desktop streaming
-service for both microphone and system audio, with no automatic fallback.
-Install and open Hex separately, enable its local API, and load a supported
-dictation model. The embedded service does not support live streams. The CLI
-can use `--stt hex`; its default and the Linux desktop remain unchanged.
-Loopback fixtures verify the capture-to-Hex route and cancellation. Live
-interoperability with the installed Hex app and hardware audio are not yet verified.
+The Mac **Listen** button selects SocketStream's bundled transcription worker
+(`--stt embedded`) for microphone or system playback. Audio capture remains
+owned by SocketStream; Hex's window, desktop service, and installation are not
+required for this mode. Missing worker/model files stop startup before opening
+the source. The existing desktop-service adapter remains a separate explicit
+CLI option (`--stt hex`); the CLI and Linux defaults are unchanged. Hardware
+audio validation is still an independent release gate.
+
+On Apple silicon, the bundled Anomaly `transcribe.cpp` worker and Parakeet
+model finalized two generated speech turns while the PCM stream was still
+open. A separate native CLI run produced a transcript and an answer from the
+mock provider with an isolated home containing no Hex discovery file. These
+tests used generated audio, not the microphone or a system playback device.
+`scripts/test-macos-embedded-bundle.py` also verified two concurrent sessions
+from an extracted QA app with Hex running. Each CLI owned one worker; stopping
+the first left the second worker and Hex alive. This does not establish that
+two apps can share every hardware audio device.
 
 Resume/JD reference text is pasted into the Mac panel, queued in memory for
 one session, and sent through the child process's control pipe before capture.

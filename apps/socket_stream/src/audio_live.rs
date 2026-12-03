@@ -168,19 +168,23 @@ impl WhisperSpoken {
 
 pub async fn run(args: &[String], provider: Provider) -> Result<(), String> {
     match option(args, "--stt").as_deref().unwrap_or("moonshine") {
-        "hex" | "moonshine" => return crate::moonshine_live::run(args, provider).await,
+        "embedded" | "hex" | "moonshine" => {
+            return crate::moonshine_live::run(args, provider).await;
+        }
         "whisper" => {}
-        _ => return Err("--stt must be hex, moonshine or whisper".into()),
+        _ => return Err("--stt must be embedded, hex, moonshine or whisper".into()),
     }
     if args.iter().any(|arg| arg == "--session-reference-stdin") {
-        return Err("Reference context requires the built-in Moonshine engine.".into());
+        return Err("Reference context is unsupported with legacy Whisper.".into());
     }
     if option(args, "--speaker-role").is_some() {
-        return Err("--speaker-role requires the built-in Moonshine engine; legacy Whisper has no turn-role support".into());
+        return Err("--speaker-role is unsupported with legacy Whisper.".into());
     }
     for flag in ["--session-archive", "--export-transcript"] {
         if args.iter().any(|arg| arg == flag) {
-            return Err(format!("{flag} requires the built-in Moonshine engine."));
+            return Err(format!(
+                "{flag} requires the built-in Moonshine engine or another supported streaming engine; legacy Whisper does not support it."
+            ));
         }
     }
     if !args.iter().any(|arg| arg == "--authorized") {

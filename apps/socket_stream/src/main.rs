@@ -38,21 +38,20 @@ fn usage() {
     eprintln!("    macOS: NSWindow.sharingType in the installed app; Linux: capture_rules.py;");
     eprintln!("    Windows reports unsupported (no desktop entrypoint or installer)");
     eprintln!(
-        "  audio-live --authorized --source microphone|system [--stt hex|moonshine|whisper] [--device DEVICE] [--provider PROVIDER] [--read-screen] [--portal] [--vision|--no-vision]"
+        "  audio-live --authorized --source microphone|system [--stt embedded|hex|moonshine|whisper] [--device DEVICE] [--provider PROVIDER] [--read-screen] [--portal] [--vision|--no-vision]"
     );
-    eprintln!("    Moonshine is built in; legacy Whisper requires --stt whisper --model MODEL.");
+    eprintln!(
+        "    Embedded uses the bundled worker and model without Hex; Moonshine is the CLI default."
+    );
+    eprintln!("    Legacy Whisper requires --stt whisper --model MODEL.");
     eprintln!(
         "    audio-live stdin controls: pause, resume, stop, read-screen, next-question, question TEXT"
     );
     eprintln!(
-        "    --export-transcript adds individual finalized Moonshine segments to stdout; no raw audio."
+        "    --export-transcript adds individual finalized speech segments to stdout; no raw audio."
     );
-    eprintln!(
-        "    --session-archive FOLDER explicitly saves Moonshine audio and conversation locally."
-    );
-    eprintln!(
-        "    Moonshine: --speaker-role practice|interviewer|interviewee|unknown; stdin speaker ROLE"
-    );
+    eprintln!("    --session-archive FOLDER explicitly saves audio and conversation locally.");
+    eprintln!("    --speaker-role practice|interviewer|interviewee|unknown; stdin speaker ROLE");
     eprintln!(
         "    --read-screen reads the screen in parallel (accessibility first, OCR with --allow-ocr);"
     );

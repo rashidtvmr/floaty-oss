@@ -57,6 +57,7 @@ class SigningPreflightTests(unittest.TestCase):
                 (root / "target/native-helpers/moonshine").mkdir(parents=True)
                 for relative, body in {
                     "scripts/build-macos-helpers.sh": "exit 0",
+                    "scripts/build-embedded-transcribe.sh": "exit 0",
                     "bin/cargo": "exit 0",
                     "bin/codesign": (
                         'case "$SIGN_FAILURE:$1:$2" in\n'
@@ -64,7 +65,10 @@ class SigningPreflightTests(unittest.TestCase):
                         'esac\nexit 0'
                     ),
                     **{f"target/native-helpers/socket_stream_{name}": "exit 0"
-                       for name in ("gui", "a11y", "ocr", "system_audio", "audio_stream")},
+                       for name in ("gui", "a11y", "ocr", "system_audio", "audio_stream", "transcribe")},
+                    "target/native-helpers/transcribe-model.gguf": "exit 0",
+                    "target/native-helpers/transcribe-notices.txt": "exit 0",
+                    "target/native-helpers/transcribe-model-license.html": "exit 0",
                     "target/release/socket_stream": "exit 0",
                 }.items():
                     path = root / relative
