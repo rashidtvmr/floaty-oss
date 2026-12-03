@@ -23,6 +23,7 @@ use socket_stream_core::capture::{PortalFrameSource, capture_to, requires_linux_
 use socket_stream_core::context::{Deduplicator, ScreenContext};
 use socket_stream_core::ocr::{extract_text, quality_warnings};
 use socket_stream_core::platform::{capability_groups, display_name};
+use socket_stream_core::privacy_setup::{self, SetupMode};
 use socket_stream_core::session::PracticeSession;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -31,6 +32,9 @@ fn usage() {
     eprintln!("SocketStream - permission-based coding practice assistant");
     eprintln!("Commands:");
     eprintln!("  doctor");
+    eprintln!("  privacy-setup [--install] [--json]   answer-window capture-exclusion status");
+    eprintln!("    macOS: NSWindow.sharingType in the installed app; Linux: capture_rules.py;");
+    eprintln!("    Windows reports unsupported (no desktop entrypoint or installer)");
     eprintln!(
         "  audio-live --authorized --source microphone|system [--stt moonshine|whisper] [--device DEVICE] [--provider PROVIDER] [--read-screen] [--portal] [--vision|--no-vision]"
     );
@@ -372,6 +376,34 @@ async fn run(args: &[String]) -> Result<(), String> {
                 "Info: entries under 'optional / other platforms' are expected to be missing."
             );
             println!("Info: screen and microphone capture require explicit user permission.");
+            Ok(())
+        }
+        "privacy-setup" => {
+            for arg in args.iter().skip(1) {
+                if arg != "--install" && arg != "--json" {
+                    return Err(format!("unknown privacy-setup flag: {arg}"));
+                }
+            }
+            let mode = if contains(args, "--install") {
+                SetupMode::Install
+            } else {
+                SetupMode::Status
+            };
+            let report = privacy_setup::report(mode);
+            if contains(args, "--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+            } else {
+                print!("{}", report.render_human());
+            }
+            if mode == SetupMode::Install && !report.applied {
+                return Err(format!(
+                    "answer-window privacy is not in place on {}: {}",
+                    report.platform, report.detail
+                ));
+            }
             Ok(())
         }
         "analyze-file" => {
