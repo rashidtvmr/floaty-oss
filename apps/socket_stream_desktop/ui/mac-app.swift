@@ -1434,16 +1434,17 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // ---- main window -----------------------------------------------------
 
-    func buildMainWindow() {
+    func buildMainWindow(restoreFrame: Bool = true) {
         let rect = NSRect(x: 0, y: 0, width: 820, height: 640)
         let window = NSWindow(contentRect: rect,
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
         window.title = "SocketStream — Practice Assistant (Stopped)"
+        window.contentMinSize = NSSize(width: 820, height: 540)
         window.center()
         window.isReleasedWhenClosed = false
         window.delegate = self
-        window.setFrameAutosaveName("SocketStreamMainWindow")
+        if restoreFrame { window.setFrameAutosaveName("SocketStreamMainWindow") }
         self.window = window
 
         let root = IndigoSurface(frame: rect)
@@ -1480,6 +1481,7 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         provider = NSPopUpButton(frame: NSRect(x: 20, y: 522, width: 170, height: 30), pullsDown: false)
         provider?.addItems(withTitles: MacProviderPreset.providers)
+        provider?.setAccessibilityLabel("Session provider")
         // Explicit launch option wins; otherwise restore the remembered choice.
         let requestedProvider = options.provider ?? pendingProvider
         if let requested = requestedProvider, let popup = provider,
@@ -1498,6 +1500,7 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         intervalField = NSTextField(string: String(options.interval))
         intervalField?.frame = NSRect(x: 277, y: 524, width: 55, height: 26)
         intervalField?.alignment = .center
+        intervalField?.setAccessibilityLabel("Screen reading interval in seconds")
         root.addSubview(intervalField!)
 
         ocrCheckbox = NSButton(checkboxWithTitle: "Local OCR fallback", target: nil, action: nil)
@@ -1513,34 +1516,41 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         stopButton?.isEnabled = false
         root.addSubview(stopButton!)
 
-        let utility: [(String, Selector, CGFloat, CGFloat)] = [
-            ("Analyze file", #selector(analyzeFile), 20, 125),
-            ("Analyze screenshot", #selector(analyzeImage), 153, 165),
-            ("Listen · Hex", #selector(listenAudio), 326, 175),
-            ("Settings", #selector(showSettings), 509, 95),
-            ("Show panel", #selector(showPanel), 610, 86),
-            ("Appearance…", #selector(showAppearance), 700, 100),
+        typealias ActionButton = (String, Selector, CGFloat)
+        let groups: [(String, [ActionButton])] = [
+            ("Session", [("Listen · Hex", #selector(listenAudio), 112),
+                         ("Resume / job description…", #selector(editSessionReference), 178),
+                         ("Show panel", #selector(showPanel), 100),
+                         ("Appearance…", #selector(showAppearance), 108)]),
+            ("Provider", [("Profiles…", #selector(showProviderProfiles), 95),
+                          ("Settings…", #selector(showSettings), 90),
+                          ("List models", #selector(checkProviderModels), 98),
+                          ("Test AI", #selector(testProvider), 85),
+                          ("Start local AI", #selector(startLocalAI), 105),
+                          ("Stop local AI", #selector(stopLocalAI), 105)]),
+            ("Files", [("Analyze file", #selector(analyzeFile), 120),
+                       ("Analyze screenshot", #selector(analyzeImage), 152)]),
         ]
-        for (title, action, x, width) in utility {
-            let button = makeButton(title, action, NSRect(x: x, y: 484, width: width, height: 28))
-            root.addSubview(button)
+        for (index, group) in groups.enumerated() {
+            let y = CGFloat(480 - index * 36)
+            let section = NSTextField(labelWithString: group.0)
+            section.font = .systemFont(ofSize: PanelTheme.caption, weight: .semibold)
+            section.textColor = .secondaryLabelColor
+            section.frame = NSRect(x: 20, y: y + 6, width: 85, height: 16)
+            root.addSubview(section)
+            var x: CGFloat = 108
+            for (title, action, width) in group.1 {
+                root.addSubview(makeButton(title, action, NSRect(x: x, y: y, width: width, height: 28)))
+                x += width + PanelTheme.gap
+            }
         }
 
-        let auxAI: [(String, Selector, CGFloat, CGFloat)] = [
-            ("Start local AI", #selector(startLocalAI), 20, 120),
-            ("Stop local AI", #selector(stopLocalAI), 148, 120),
-            ("List models", #selector(checkProviderModels), 276, 110),
-            ("Test AI response", #selector(testProvider), 394, 130),
-            ("Minimize", #selector(minimizeMain), 532, 90),
-            ("Resume / job description…", #selector(editSessionReference), 624, 176),
-        ]
-        for (title, action, x, width) in auxAI {
-            let button = makeButton(title, action, NSRect(x: x, y: 448, width: width, height: 28))
-            root.addSubview(button)
-        }
-
-        let scroll = NSScrollView(frame: NSRect(x: 20, y: 20, width: 780, height: 416))
+        // Controls stay attached to the top edge; only the diagnostics area
+        // grows when the window is resized.
+        for control in root.subviews { control.autoresizingMask = [.minYMargin] }
+        let scroll = NSScrollView(frame: NSRect(x: 20, y: 20, width: 780, height: 374))
         scroll.autoresizingMask = [.width, .height]
+        scroll.setAccessibilityLabel("Session activity and diagnostics")
         scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
         let text = NSTextView(frame: scroll.bounds)
@@ -1550,6 +1560,27 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         scroll.documentView = text
         output = text
         root.addSubview(scroll)
+    }
+
+    static func workspaceLayoutSelfTest() -> [String] {
+        let controller = MainWindow(options: LaunchOptions())
+        controller.buildMainWindow(restoreFrame: false)
+        guard let window = controller.window, let root = window.contentView,
+              let scroll = root.subviews.compactMap({ $0 as? NSScrollView }).first else {
+            return ["workspace and diagnostics are constructed"]
+        }
+        let toolbar = root.subviews.filter { $0 !== scroll }
+        guard toolbar.compactMap({ $0 as? NSButton }).contains(where: { $0.title == "Profiles…" }) else {
+            return ["workspace exposes a direct provider profiles action"]
+        }
+        for height in [540.0, 640.0, 780.0] {
+            window.setContentSize(NSSize(width: 820, height: height))
+            root.layoutSubtreeIfNeeded()
+            if toolbar.contains(where: { !root.bounds.contains($0.frame) || scroll.frame.intersects($0.frame) }) {
+                return ["workspace actions fit without overlapping diagnostics at height \(height)"]
+            }
+        }
+        return []
     }
 
     private func makeButton(_ title: String, _ action: Selector, _ frame: NSRect) -> NSButton {
@@ -3416,7 +3447,7 @@ let launchOptions = LaunchOptions.parse(CommandLine.arguments)
 
 if CommandLine.arguments.contains("--self-test") {
     let failures = LiveStateSelfTest.run() + SavedSettingsSelfTest.run() + PipeReadSelfTest.run()
-        + FocusSelfTest.run()
+        + FocusSelfTest.run() + MainWindow.workspaceLayoutSelfTest()
     if failures.isEmpty {
         print("macOS panel self-test: ok")
         exit(0)
