@@ -41,7 +41,11 @@ def main():
                     for p in sorted(output.iterdir()) if p.is_file()}
         (output.parent / "SHA256.json").write_text(json.dumps(manifest, indent=2) + "\n")
         return
-    env_dir = ROOT / "target/moonshine-build-venv"
+    # Switching from a host-built Python to a compatible one must not silently
+    # reuse the previous interpreter when freezing the macOS runtime.
+    interpreter = Path(sys.executable).resolve()
+    build_key = hashlib.sha256(f"{interpreter}:{platform.python_version()}".encode()).hexdigest()[:16]
+    env_dir = ROOT / "target" / f"moonshine-build-venv-{build_key}"
     if not (env_dir / "bin/python").exists():
         subprocess.run([sys.executable, "-m", "venv", str(env_dir)], check=True)
     python = str(env_dir / "bin/python")

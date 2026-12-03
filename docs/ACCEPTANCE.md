@@ -13,6 +13,13 @@ Before marking any task done:
 9. Performance and OCR accuracy require measured baselines, not assumptions.
 10. Independent review must record any incompleteness explicitly.
 
+macOS distribution: packaging checks the arm64 deployment target of every
+Mach-O in the app, including Python/Moonshine and all native helpers, against
+the declared minimum OS. Build with a Python distribution compatible with
+that minimum (`SOCKET_STREAM_BUILD_PYTHON`); Python installed on a newer OS can
+carry a newer minimum even if the Swift helpers target macOS 15. This gate
+does not replace launching on the minimum OS or testing real permission grants.
+
 Session archive review: the macOS opt-in now uses a dedicated, unchecked
 control, and Whisper rejects unsupported archive flags. Tests cover the audio
 and text limits, invalid destination folders, and opt-in/pause behavior. Hitting

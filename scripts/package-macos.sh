@@ -11,6 +11,7 @@ trap 'rm -rf "$STAGING"' EXIT HUP INT TERM
 SOCKET_STREAM_DIST_DIR="$STAGING" "$ROOT/scripts/build-macos-app.sh" --no-install
 BUNDLE="$STAGING/SocketStream.app"
 codesign --verify --deep --strict "$BUNDLE"
+"${SOCKET_STREAM_BUILD_PYTHON:-python3.12}" "$ROOT/scripts/check-macos-deployment.py" "$BUNDLE"
 "$BUNDLE/Contents/MacOS/SocketStream" --self-test
 NAME="socket_stream_macos-$(uname -m)-$(date +%Y%m%d).zip"
 ditto -c -k --keepParent "$BUNDLE" "$STAGING/$NAME"
