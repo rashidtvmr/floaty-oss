@@ -634,6 +634,9 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
     private let captureButton: NSButton
     private let nextButton: NSButton
     private let pinButton: NSButton
+    private let previousButton = NSButton(title: "‹", target: nil, action: nil)
+    private let forwardButton = NSButton(title: "›", target: nil, action: nil)
+    private let askButton = NSButton(title: "Ask…", target: nil, action: nil)
     private let answerView: NSTextView
     private let answerScroll: NSScrollView
     private let transcriptView = NSTextView()
@@ -656,6 +659,8 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
     private(set) var compact = false
     private(set) var stealth = true
     private(set) var running = false
+    private(set) var textSize = PanelTheme.body
+    private(set) var reducePanelMotion = false
     /// Mirrors the last state applied to the widgets so a stream of deltas does
     /// not rebuild the whole text view on every event.
     private var lastAnswer = ""
@@ -665,12 +670,15 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
     private var chatRequest = ""
     private var chatRanges: [Int] = []
     private var chatAnswerStart = 0
+    private var history: [(question: String, answer: String)] = []
+    private var readingIndex: Int?
     private var lastAPI = ""
 
     var onStop: (() -> Void)?
     var onPause: (() -> Void)?
     var onCapture: (() -> Void)?
     var onNextQuestion: (() -> Void)?
+    var onAsk: (() -> Void)?
     var onCopy: (() -> Void)?
     var onShowMain: (() -> Void)?
 
@@ -777,6 +785,18 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
         pinButton.target = self
         pinButton.action = #selector(togglePin)
         pinButton.isEnabled = false
+        for (button, action, label) in [(previousButton, #selector(previousTurn), "Previous question"),
+                                         (forwardButton, #selector(forwardTurn), "Next saved question"),
+                                         (askButton, #selector(askQuestion), "Type a follow-up question")] {
+            button.target = self
+            button.action = action
+            button.controlSize = .small
+            button.bezelStyle = .rounded
+            button.toolTip = label
+            button.setAccessibilityLabel(label)
+        }
+        refreshHistoryControls()
+        askButton.isEnabled = false
         setLiveControls(screen: false, audio: false)
         compactButton.target = self
         compactButton.action = #selector(toggleCompact)
@@ -839,6 +859,10 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
         captureControls.spacing = PanelTheme.gap
         captureControls.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(captureControls)
+        let conversationControls = NSStackView(views: [previousButton, forwardButton, askButton])
+        conversationControls.spacing = PanelTheme.gap
+        conversationControls.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(conversationControls)
 
         content.addSubview(statusLabel)
         content.addSubview(answerScroll)
@@ -853,7 +877,9 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
             captureControls.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
             captureControls.centerYAnchor.constraint(equalTo: statusLabel.centerYAnchor),
 
-            answerScroll.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 7),
+            conversationControls.topAnchor.constraint(equalTo: captureControls.bottomAnchor, constant: 4),
+            conversationControls.leadingAnchor.constraint(equalTo: statusLabel.leadingAnchor),
+            answerScroll.topAnchor.constraint(equalTo: conversationControls.bottomAnchor, constant: 7),
             answerScroll.leadingAnchor.constraint(equalTo: statusLabel.leadingAnchor),
             answerScroll.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
             answerScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 80),
@@ -907,7 +933,7 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
         // stealing focus from the practice window.
         panel.orderFrontRegardless()
         if entering,
-           let fade = Self.entryAnimation(reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion),
+           let fade = Self.entryAnimation(reduceMotion: reducePanelMotion || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion),
            let layer = panel.contentView?.layer {
             layer.add(fade, forKey: "panel-entry")
         }
@@ -951,6 +977,8 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
         chatRequest = ""
         chatRanges = []
         chatAnswerStart = 0
+        history.removeAll()
+        refreshHistoryControls()
         lastAnswer = ""
         lastQuestion = ""
         pinButton.isEnabled = false
@@ -964,7 +992,7 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
         let visible = answerScroll.contentView.bounds
         let following = visible.maxY >= answerView.bounds.maxY - 24
         let body: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: PanelTheme.body),
+            .font: NSFont.systemFont(ofSize: textSize),
             .foregroundColor: PanelTheme.ink,
         ]
         let heading: [NSAttributedString.Key: Any] = [
@@ -973,6 +1001,16 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
         ]
         storage.beginEditing()
         if newTurn {
+            if !lastQuestion.isEmpty {
+                if history.count == 23 {
+                    history.removeFirst()
+                    if let index = readingIndex { readingIndex = max(-1, index - 1) }
+                }
+                history.append((lastQuestion, lastAnswer))
+                if pinnedText != nil && readingIndex == nil {
+                    readingIndex = history.count - 1
+                }
+            }
             if chatRanges.isEmpty { storage.setAttributedString(NSAttributedString(string: "")) }
             chatRanges.append(storage.length)
             storage.append(NSAttributedString(string: chatRequest.isEmpty ? "Question\n" : "\n\nQuestion\n", attributes: heading))
@@ -990,8 +1028,9 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
         lastQuestion = question
         pinButton.isEnabled = pinnedText != nil || (!question.isEmpty && !answer.isEmpty)
         let tail = NSRange(location: chatAnswerStart, length: storage.length - chatAnswerStart)
-        storage.replaceCharacters(in: tail, with: NSAttributedString(string: answer, attributes: body))
+        storage.replaceCharacters(in: tail, with: formattedAnswer(answer, body: body))
         storage.endEditing()
+        refreshHistoryControls()
         if pinnedText == nil && (newTurn || following) {
             answerView.scrollToEndOfDocument(nil)
         }
@@ -1003,6 +1042,10 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
             return
         }
         guard !lastQuestion.isEmpty, !lastAnswer.isEmpty else { return }
+        showPinned(question: lastQuestion, answer: lastAnswer, index: nil)
+    }
+
+    private func showPinned(question: String, answer: String, index: Int?) {
         let view = NSTextView(frame: answerScroll.contentView.bounds)
         view.isEditable = false
         view.isSelectable = true
@@ -1013,24 +1056,93 @@ final class AnswerPanel: NSObject, NSWindowDelegate {
         view.font = answerView.font
         view.backgroundColor = answerView.backgroundColor
         view.textColor = answerView.textColor
-        view.string = "Pinned question\n\(lastQuestion)\n\nPinned answer\n\(lastAnswer)"
+        let text = NSMutableAttributedString(string: "Pinned question\n\(question)\n\nPinned answer\n",
+                                             attributes: [.font: NSFont.systemFont(ofSize: textSize), .foregroundColor: PanelTheme.ink])
+        text.append(formattedAnswer(answer, body: [.font: NSFont.systemFont(ofSize: textSize), .foregroundColor: PanelTheme.ink]))
+        view.textStorage?.setAttributedString(text)
         view.setAccessibilityLabel("Pinned question and answer")
         pinnedText = view
-        pinnedAnswer = lastAnswer
+        pinnedAnswer = answer
+        readingIndex = index
         answerScroll.documentView = view
         pinButton.title = "Latest"
         pinButton.toolTip = "Unpin and follow the latest answer"
         view.scrollToBeginningOfDocument(nil)
+        refreshHistoryControls()
+    }
+
+    private func formattedAnswer(_ answer: String, body: [NSAttributedString.Key: Any]) -> NSAttributedString {
+        let result = NSMutableAttributedString()
+        var fenceWidth = 0
+        let mono = NSFont.monospacedSystemFont(ofSize: textSize, weight: .regular)
+        for (index, line) in answer.components(separatedBy: "\n").enumerated() {
+            if index > 0 { result.append(NSAttributedString(string: "\n", attributes: body)) }
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let backticks = trimmed.prefix(while: { $0 == "`" }).count
+            if fenceWidth == 0 && backticks >= 3 {
+                fenceWidth = backticks
+                continue
+            }
+            if fenceWidth > 0 && backticks >= fenceWidth && trimmed.count == backticks {
+                fenceWidth = 0
+                continue
+            }
+            var attrs = body
+            if fenceWidth > 0 { attrs[.font] = mono; attrs[.foregroundColor] = PanelTheme.accent }
+            result.append(NSAttributedString(string: line, attributes: attrs))
+        }
+        return result
+    }
+
+    @objc func previousTurn() { browseTurn((readingIndex ?? history.count) - 1) }
+    @objc func forwardTurn() {
+        guard let readingIndex else { followLatest(); return }
+        browseTurn(readingIndex + 1)
+    }
+
+    private func browseTurn(_ index: Int) {
+        if index == history.count { followLatest(); return }
+        guard history.indices.contains(index) else { return }
+        let turn = history[index]
+        showPinned(question: turn.question, answer: turn.answer, index: index)
+    }
+
+    private func refreshHistoryControls() {
+        previousButton.isEnabled = (readingIndex ?? history.count) > 0
+        forwardButton.isEnabled = pinnedText != nil
+    }
+
+    @objc private func askQuestion() { onAsk?() }
+
+    func setAskAvailable(_ available: Bool) { askButton.isEnabled = available }
+
+    func applyAppearance(opacity: Double, textSize: CGFloat, reducedMotion: Bool) {
+        panel.alphaValue = opacity.isFinite ? min(1, max(0.85, opacity)) : 0.94
+        self.textSize = textSize.isFinite ? min(22, max(11, textSize)) : PanelTheme.body
+        reducePanelMotion = reducedMotion
+        for view in [answerView, pinnedText].compactMap({ $0 }) {
+            guard let storage = view.textStorage else { continue }
+            let full = NSRange(location: 0, length: storage.length)
+            storage.beginEditing()
+            storage.enumerateAttribute(.font, in: full) { value, range, _ in
+                let font = (value as? NSFont).flatMap { NSFont(descriptor: $0.fontDescriptor, size: self.textSize) }
+                storage.addAttribute(.font, value: font ?? NSFont.systemFont(ofSize: self.textSize), range: range)
+            }
+            storage.endEditing()
+        }
+        if reducedMotion { panel.contentView?.layer?.removeAnimation(forKey: "panel-entry") }
     }
 
     private func followLatest() {
         guard pinnedText != nil else { return }
         pinnedText = nil
         pinnedAnswer = nil
+        readingIndex = nil
         answerScroll.documentView = answerView
         answerView.scrollToEndOfDocument(nil)
         pinButton.title = "Pin"
         pinButton.toolTip = "Keep the current question and answer in view"
+        refreshHistoryControls()
     }
 
     /// Render the provider exchange in the small API area. Empty strings show a
@@ -1222,10 +1334,15 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // child process is spawned.
         SavedSettings.load(into: self)
         answerPanel = AnswerPanel(stealth: options.stealth, compact: options.compact, opacity: options.opacity)
+        let defaults = UserDefaults.standard
+        answerPanel.applyAppearance(opacity: defaults.object(forKey: "panel.opacity") as? Double ?? options.opacity,
+                                    textSize: defaults.object(forKey: "panel.textSize") as? CGFloat ?? PanelTheme.body,
+                                    reducedMotion: defaults.bool(forKey: "panel.reduceMotion"))
         answerPanel.onStop = { [weak self] in self?.userStoppedFromPanel() }
         answerPanel.onPause = { [weak self] in self?.togglePause() }
         answerPanel.onCapture = { [weak self] in self?.captureScreenNow() }
         answerPanel.onNextQuestion = { [weak self] in self?.sendLiveControl("next-question") }
+        answerPanel.onAsk = { [weak self] in self?.promptFollowUp() }
         answerPanel.onCopy = { [weak self] in self?.copyAnswer() }
         answerPanel.onShowMain = { [weak self] in self?.showMainWindow() }
 
@@ -1333,7 +1450,8 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ("Analyze screenshot", #selector(analyzeImage), 153, 165),
             ("Listen · Hex", #selector(listenAudio), 326, 175),
             ("Settings", #selector(showSettings), 509, 95),
-            ("Show answer panel", #selector(showPanel), 612, 145),
+            ("Show panel", #selector(showPanel), 610, 86),
+            ("Appearance…", #selector(showAppearance), 700, 100),
         ]
         for (title, action, x, width) in utility {
             let button = makeButton(title, action, NSRect(x: x, y: 484, width: width, height: 28))
@@ -1543,16 +1661,68 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// false` yields no bindings at all.
     func resolvedShortcuts() -> [(String, Accelerator)] {
         guard configShortcutsEnabled() else { return [] }
-        var values = defaultShortcutBindings
-        if let overrides = configShortcutBindings() {
-            for (action, value) in overrides where values[action] != nil {
-                values[action] = value
-            }
-        }
+        let values = shortcutValues()
         return shortcutActions.compactMap { action in
             guard let raw = values[action], let accel = Accelerator.parse(raw) else { return nil }
             return (action, accel)
         }
+    }
+
+    private func shortcutValues(includeLocal: Bool = true) -> [String: String] {
+        var values = defaultShortcutBindings
+        for overrides in [configShortcutBindings(), includeLocal ? UserDefaults.standard.dictionary(forKey: "panel.shortcuts") as? [String: String] : nil].compactMap({ $0 }) {
+            for (action, value) in overrides where values[action] != nil {
+                values[action] = value
+            }
+        }
+        return values
+    }
+
+    static func shortcutConflict(_ raw: String, action: String, values: [String: String]) -> Bool {
+        guard let accelerator = Accelerator.parse(raw) else { return false }
+        return values.contains { id, value in id != action && Accelerator.parse(value) == accelerator }
+    }
+
+    @objc private func editShortcut() {
+        let alert = NSAlert()
+        alert.messageText = "Edit a macOS shortcut"
+        alert.informativeText = "Choose an action and enter a combination such as ctrl+alt+r. Leave it blank to unbind. macOS still controls out-of-focus access."
+        let layout = NSStackView()
+        layout.orientation = .vertical
+        layout.spacing = 8
+        let actions = NSPopUpButton()
+        actions.addItems(withTitles: shortcutActions.map(shortcutTitle))
+        let value = NSTextField()
+        value.placeholderString = "e.g. ctrl+alt+r"
+        value.setAccessibilityLabel("New shortcut binding")
+        let current = shortcutValues()
+        for (index, id) in shortcutActions.enumerated() {
+            actions.item(at: index)?.title += " · " + (current[id].flatMap(Accelerator.parse)?.display ?? "Unbound")
+        }
+        layout.addArrangedSubview(actions)
+        layout.addArrangedSubview(value)
+        value.widthAnchor.constraint(equalToConstant: 300).isActive = true
+        layout.frame.size = layout.fittingSize
+        alert.accessoryView = layout
+        alert.addButton(withTitle: "Apply")
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Use configured binding")
+        let response = alert.runModal()
+        guard response == .alertFirstButtonReturn || response == .alertThirdButtonReturn,
+              shortcutActions.indices.contains(actions.indexOfSelectedItem) else { return }
+        let action = shortcutActions[actions.indexOfSelectedItem]
+        var local = UserDefaults.standard.dictionary(forKey: "panel.shortcuts") as? [String: String] ?? [:]
+        let reset = response == .alertThirdButtonReturn
+        let raw = reset ? shortcutValues(includeLocal: false)[action, default: ""] : value.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (raw.isEmpty || Accelerator.parse(raw) != nil), !Self.shortcutConflict(raw, action: action, values: current) else {
+            append("\nInvalid or duplicate shortcut; bindings were not changed.\n")
+            return
+        }
+        local[action] = reset ? nil : raw
+        UserDefaults.standard.set(local, forKey: "panel.shortcuts")
+        shortcutBindings = resolvedShortcuts()
+        buildMenu()
+        installGlobalMonitor()
     }
 
     /// Mirror `socket_stream_core::config::Config::default_path`.
@@ -1665,6 +1835,9 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
             shortcutsMenu.addItem(item)
         }
         shortcutsMenu.addItem(NSMenuItem.separator())
+        let edit = NSMenuItem(title: "Edit shortcut…", action: #selector(editShortcut), keyEquivalent: "")
+        edit.target = self
+        shortcutsMenu.addItem(edit)
         if shortcutBindings.isEmpty {
             let disabled = NSMenuItem(title: "Shortcuts are disabled in the config file",
                                       action: nil, keyEquivalent: "")
@@ -2178,8 +2351,39 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func updateLiveControls() {
         let active = liveControlsAvailable
+        answerPanel.setAskAvailable(active)
         answerPanel.setLiveControls(screen: liveControlPolicy.allows("read-screen", active: active),
                                     audio: liveControlPolicy.allows("next-question", active: active))
+    }
+
+    static func followUpCommand(_ text: String) -> Data? {
+        let query = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard query.utf8.count <= 8000, query.unicodeScalars.filter({ CharacterSet.letters.contains($0) }).count >= 3,
+              !query.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return nil }
+        return Data("question \(query)\n".utf8)
+    }
+
+    private func promptFollowUp() {
+        guard liveControlsAvailable, let activeProcess = observationProcess else { return }
+        let prompt = NSAlert()
+        prompt.messageText = "Ask a follow-up"
+        prompt.informativeText = "Send a question to the provider selected for this session, with the session’s available context."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 400, height: 26))
+        field.placeholderString = "Type a practice question"
+        field.setAccessibilityLabel("Follow-up question")
+        prompt.accessoryView = field
+        prompt.addButton(withTitle: "Send")
+        prompt.addButton(withTitle: "Cancel")
+        showMainWindow()
+        prompt.window.initialFirstResponder = field
+        guard prompt.runModal() == .alertFirstButtonReturn, observationProcess === activeProcess,
+              liveControlsAvailable, let input = observationInput?.fileHandleForWriting else { return }
+        guard let command = Self.followUpCommand(field.stringValue) else {
+            answerPanel.setStatus("Enter a question with at least three letters and at most 8 KB", error: true)
+            return
+        }
+        do { try input.write(contentsOf: command) }
+        catch { answerPanel.setStatus("The session no longer accepts questions", error: true) }
     }
 
     private func captureScreenNow() {
@@ -2375,6 +2579,36 @@ final class MainWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 : "Provider settings applied for this session; saved credentials were cleared.\n"
             append("\n" + note)
         }
+    }
+
+    @objc func showAppearance() {
+        let alert = NSAlert()
+        alert.messageText = "Panel appearance"
+        alert.addButton(withTitle: "Apply")
+        alert.addButton(withTitle: "Cancel")
+        let list = NSStackView()
+        list.orientation = .vertical
+        list.alignment = .leading
+        list.spacing = 8
+        let opacity = NSSlider(value: answerPanel.panel.alphaValue, minValue: 0.85, maxValue: 1, target: nil, action: nil)
+        let font = NSSlider(value: answerPanel.textSize, minValue: 11, maxValue: 22, target: nil, action: nil)
+        let motion = NSButton(checkboxWithTitle: "Reduce panel motion", target: nil, action: nil)
+        motion.state = answerPanel.reducePanelMotion ? .on : .off
+        for (label, slider) in [("Panel opacity", opacity), ("Conversation text size", font)] {
+            list.addArrangedSubview(NSTextField(labelWithString: label))
+            slider.setAccessibilityLabel(label)
+            list.addArrangedSubview(slider)
+            slider.widthAnchor.constraint(equalToConstant: 270).isActive = true
+        }
+        list.addArrangedSubview(motion)
+        list.frame.size = list.fittingSize
+        alert.accessoryView = list
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let reduceMotion = motion.state == .on
+        answerPanel.applyAppearance(opacity: opacity.doubleValue, textSize: font.doubleValue, reducedMotion: reduceMotion)
+        UserDefaults.standard.set(opacity.doubleValue, forKey: "panel.opacity")
+        UserDefaults.standard.set(font.doubleValue, forKey: "panel.textSize")
+        UserDefaults.standard.set(reduceMotion, forKey: "panel.reduceMotion")
     }
 
     @objc func checkProviderModels() {
@@ -2789,6 +3023,20 @@ enum FocusSelfTest {
         expect(answer.answerText == "First answer", "copy targets pinned answer while a new turn arrives")
         answer.togglePin()
         expect(answer.answerText == "Second answer", "unpin returns to latest turn")
+        answer.previousTurn()
+        expect(answer.answerText == "First answer", "previous turn pins the historical answer")
+        answer.forwardTurn()
+        expect(answer.answerText == "Second answer", "forward from newest historical turn follows live")
+        let control = MainWindow.followUpCommand("Explain this\nthen stop")
+        expect(control == Data("question Explain this then stop\n".utf8), "follow-up cannot inject a second control line")
+        expect(MainWindow.followUpCommand("hi") == nil, "short question refused")
+        expect(MainWindow.shortcutConflict("control+option+r", action: "start", values: ["read": "ctrl+alt+r"]),
+               "shortcut aliases detect collisions")
+        expect(!MainWindow.shortcutConflict("ctrl+alt+r", action: "start", values: ["start": "ctrl+alt+r"]),
+               "a shortcut does not conflict with itself")
+        answer.applyAppearance(opacity: 0.5, textSize: 99, reducedMotion: true)
+        expect(answer.panel.alphaValue == 0.85 && answer.textSize == 22 && answer.reducePanelMotion,
+               "appearance preferences stay within supported bounds")
         answer.togglePin()
         answer.resetChat()
         expect(answer.answerText.isEmpty, "new session clears pinned and current answers")

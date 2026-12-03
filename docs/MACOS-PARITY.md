@@ -57,3 +57,12 @@ shape radii, or timings. SocketStream uses its own AppKit tokens and assets:
 rounded inset cards, a quiet top glow, readable conversation type, and a
 short entry fade disabled by macOS Reduce Motion. This is an interpretation,
 not a verified visual match or a port of Remio code.
+
+The native panel supports previous/next turn navigation over a bounded session
+history, pinning without interrupting the live session, fenced-code styling,
+and an explicit Ask dialog for active sessions. Appearance settings expose
+opacity, conversation text size, and reduced motion. The Shortcuts menu can
+edit, unbind, or restore an individual Mac binding; the existing OS grant and
+configuration-wide enable gate still apply. Native self-tests cover navigation,
+follow-up control framing, appearance bounds, and shortcut conflicts. Physical
+shortcut delivery and visual/VoiceOver testing still need an interactive run.
