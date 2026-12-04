@@ -109,7 +109,7 @@ impl Deduplicator {
         let normalized = normalize_text(text);
         let lines: Vec<&str> = normalized.lines().collect();
         let volatile = self.track(&lines);
-        let signature = content_signature(&lines, &volatile);
+        let signature = screen_signature(&lines, &volatile);
         let stable = match self.last_signature {
             // The first reading of a session has nothing to compare against;
             // keep the previous long/short split so a cold, half-rendered page
@@ -214,6 +214,75 @@ fn content_signature(lines: &[&str], volatile: &HashSet<usize>) -> u64 {
     let mut selected = long_lines(SIGNATURE_MIN_LINE_CHARS);
     if selected.is_empty() {
         selected = long_lines(1);
+    }
+    selected.sort_unstable();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for line in selected {
+        line.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// Ignore recognized UI countdowns, but keep short explicit questions even
+/// when surrounded by longer instructions. A question that changes several
+/// times during rapid navigation is not a self-updating status line.
+fn screen_signature(lines: &[&str], volatile: &HashSet<usize>) -> u64 {
+    let content = |line: &str| {
+        let line = line.trim();
+        let lower = line.to_ascii_lowercase();
+        ![
+            "answer time",
+            "time remaining",
+            "time left",
+            "interview in progress",
+        ]
+        .iter()
+        .any(|label| {
+            lower.match_indices(label).any(|(start, _)| {
+                let prefix = lower[..start].trim();
+                let suffix = lower[start + label.len()..].trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, ':' | '·' | '–' | '—' | '-')
+                });
+                !line.ends_with('?')
+                    && (prefix.is_empty()
+                        || matches!(
+                            prefix,
+                            "label"
+                                | "static"
+                                | "statictext"
+                                | "text"
+                                | "paragraph"
+                                | "status"
+                                | "group"
+                                | "container"
+                        ))
+                    && suffix.split_whitespace().next().is_some_and(|token| {
+                        let parts: Vec<_> = token.split(':').collect();
+                        (2..=3).contains(&parts.len())
+                            && parts.iter().all(|part| {
+                                (1..=2).contains(&part.len())
+                                    && part.bytes().all(|b| b.is_ascii_digit())
+                            })
+                    })
+            })
+        })
+    };
+    let eligible: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &line)| {
+            let question = line.trim_end().ends_with('?');
+            (content(line) && (!volatile.contains(&index) || question)).then_some((line, question))
+        })
+        .collect();
+    let mut selected: Vec<_> = eligible
+        .iter()
+        .filter_map(|&(line, question)| {
+            (question || line.trim().chars().count() >= SIGNATURE_MIN_LINE_CHARS).then_some(line)
+        })
+        .collect();
+    if selected.is_empty() {
+        selected.extend(eligible.into_iter().map(|(line, _)| line));
     }
     selected.sort_unstable();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -342,6 +411,52 @@ mod tests {
                 "the same question must not be answered again while the clock ticks"
             );
         }
+    }
+
+    #[test]
+    fn interview_countdown_does_not_hide_a_changing_short_follow_up() {
+        let mut d = Deduplicator::new(8);
+        let reading = |clock: &str, question: &str| {
+            format!(
+                "heading {question}\nparagraph Think aloud and explain your reasoning as you work through the problem.\nstatictext Answer time · {clock} until the next prompt."
+            )
+        };
+        let (first, stable) = d.observe_screen(&reading("00:59", "Why Rust?"));
+        assert!(stable);
+        d.remember(first);
+        assert_eq!(
+            d.observe_screen(&reading("00:58", "Why Rust?")),
+            (first, true)
+        );
+        let (second, stable) = d.observe_screen(&reading("00:57", "Why Swift?"));
+        assert_ne!(first, second);
+        assert!(!stable);
+        assert_eq!(
+            d.observe_screen(&reading("00:56", "Why Swift?")),
+            (second, true)
+        );
+        d.remember(second);
+        let (third, stable) = d.observe_screen(&reading("00:55", "Why Go?"));
+        assert_ne!(second, third);
+        assert!(!stable);
+        assert_eq!(
+            d.observe_screen(&reading("00:54", "Why Go?")),
+            (third, true)
+        );
+        assert!(d.is_new(third));
+    }
+
+    #[test]
+    fn countdown_like_exam_text_is_not_discarded() {
+        let mut d = Deduplicator::new(8);
+        let reading = |clock| {
+            format!(
+                "heading Time remaining: {clock} — how many seconds are left?\nparagraph Explain how to convert from minutes to seconds."
+            )
+        };
+        let (first, _) = d.observe_screen(&reading("04:59"));
+        let (second, _) = d.observe_screen(&reading("04:58"));
+        assert_ne!(first, second);
     }
 
     #[test]

@@ -110,7 +110,7 @@ class IncrementalScreenE2E(unittest.TestCase):
         self.proc = None
         self.addCleanup(self.close_process)
 
-    def write_tree(self, question, *, insert=False, remove_hint=False, partial=False, window="window:1"):
+    def write_tree(self, question, *, insert=False, remove_hint=False, partial=False, window="window:1", clock=None):
         nodes = [
             {"id": 1, "stable_id": "root", "parent": None, "role": "frame"},
             {"id": 2, "stable_id": "question", "parent": 1, "role": "paragraph", "text": question},
@@ -119,6 +119,13 @@ class IncrementalScreenE2E(unittest.TestCase):
             nodes.insert(1, {"id": 4, "stable_id": "added", "parent": 1, "role": "label", "text": "New instruction"})
         if not remove_hint:
             nodes.append({"id": 3, "stable_id": "hint", "parent": 1, "role": "paragraph", "text": "UNMODIFIED_HINT_SENT_ONCE"})
+        if clock is not None:
+            nodes.extend([
+                {"id": 5, "stable_id": "instructions", "parent": 1, "role": "paragraph",
+                 "text": "Think aloud and explain your reasoning as you work through the problem."},
+                {"id": 6, "stable_id": "clock", "parent": 1, "role": "statictext",
+                 "text": f"Answer time · {clock} until the next prompt."},
+            ])
         value = {"schema": 1, "source": "atspi", "app": "Fixture", "pid": 42,
                  "window_id": window, "truncated": partial, "nodes": nodes}
         temporary = self.tree_file.with_suffix(".new")
@@ -194,6 +201,21 @@ class IncrementalScreenE2E(unittest.TestCase):
     def read(self):
         self.send("read-screen")
         self.until("answer_completed")
+
+    def test_automatic_tracking_ignores_countdown_but_detects_short_follow_up(self):
+        self.write_tree("Why Rust?", clock="00:59")
+        self.start(interval=2)
+        reads = self.marker.read_text().count("\n")
+        self.write_tree("Why Rust?", clock="00:58")
+        deadline = time.monotonic() + 7
+        while self.marker.read_text().count("\n") < reads + 2:
+            self.assertLess(time.monotonic(), deadline, "automatic reads did not repeat")
+            time.sleep(0.05)
+        self.assertEqual(len(self.provider.requests), 1, "countdown alone triggered an answer")
+        self.write_tree("Why Swift?", clock="00:57")
+        self.until("answer_completed")
+        self.assertEqual(len(self.provider.requests), 2)
+        self.assertIn("Why Swift?", self.prompt())
 
     def prompt(self, index=-1):
         return self.provider.requests[index]["messages"][-1]["content"]
