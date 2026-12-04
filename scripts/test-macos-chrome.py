@@ -14,6 +14,8 @@ run. Missing grants are reported; this script never changes TCC permissions.
 import argparse
 import json
 import os
+import plistlib
+from xml.parsers.expat import ExpatError
 from pathlib import Path
 import secrets
 import shutil
@@ -264,7 +266,26 @@ def compile_swift(source, output, flags, timeout=60):
 def compile_accessibility_helper(root):
     return compile_swift(ROOT / "scripts/macos-accessibility.swift", root / "a11y-helper",
                          ["-D", "SOCKET_STREAM_ACCESSIBILITY_STANDALONE", "-O",
-                          "-framework", "AppKit", "-framework", "ApplicationServices"])
+                           "-framework", "AppKit", "-framework", "ApplicationServices"])
+
+
+def accessibility_command(root, bundle):
+    if bundle is None:
+        return [str(compile_accessibility_helper(root))]
+    bundle = bundle.resolve()
+    try:
+        with (bundle / "Contents/Info.plist").open("rb") as file:
+            info = plistlib.load(file)
+    except (plistlib.InvalidFileException, ExpatError, ValueError, TypeError):
+        raise LabFailure("invalid_socketstream_plist") from None
+    require(isinstance(info, dict) and info.get("CFBundleIdentifier") == "dev.socket_stream.app"
+            and info.get("CFBundleExecutable") == "SocketStream", "not_socketstream_bundle")
+    executable = bundle / "Contents/MacOS/SocketStream"
+    require(executable.is_file() and os.access(executable, os.X_OK), "socketstream_executable_missing")
+    result = subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(bundle)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    require(result.returncode == 0, "socketstream_signature_invalid")
+    return [str(executable), "--socket_stream_accessibility"]
 
 
 def compile_metadata_helper(root):
@@ -312,7 +333,7 @@ def accessibility_read(helper, metadata_helper, chrome_pid):
     require(owned_frontmost(metadata_helper, chrome_pid), "fixture_not_foreground")
     try:
         result = subprocess.run(
-            [str(helper), "--mode", "tree", "--max-nodes", "800", "--max-depth", "20",
+            [*helper, "--mode", "tree", "--max-nodes", "800", "--max-depth", "20",
              "--max-chars", "32000"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, timeout=8, check=False, text=True)
     except subprocess.TimeoutExpired:
@@ -466,7 +487,8 @@ def run_live(args):
         root = Path(temp.name)
         os.chmod(root, 0o700)
         os.umask(0o077)
-        helper = compile_accessibility_helper(root)
+        helper = accessibility_command(root, args.app)
+        report["ax"]["reader"] = "app_bundle" if args.app else "standalone_helper"
         metadata_helper = compile_metadata_helper(root)
         fixture = Fixture()
         profile = root / "chrome-profile"
@@ -643,6 +665,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--chrome", type=Path, default=DEFAULT_CHROME,
                         help="absolute path to the Chrome executable (default: standard macOS app)")
+    parser.add_argument("--app", type=Path,
+                        help="test the signed SocketStream.app's actual Accessibility reader")
     parser.add_argument("--ocr", action="store_true",
                         help="explicitly capture only the owned Chrome window, after Screen Recording preflight")
     parser.add_argument("--self-test", action="store_true",

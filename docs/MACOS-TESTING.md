@@ -74,6 +74,20 @@ check-only mode from both archives. This checks the bundled CLI runtime, not
 live Hex audio. The command produces ZIP and PKG checksums. The QA PKG is
 unnotarized and is not a production release.
 
+For the bundle-specific Accessibility check, run from an interactive desktop:
+
+```sh
+python3 scripts/test-macos-chrome.py --app /Applications/SocketStream.app
+```
+
+The check validates the bundle signature and runs its actual Accessibility
+reader against the isolated Chrome window. A foreground or missing-grant
+failure is not a passing capture test. This does not exercise the GUI buttons
+or hardware audio. Tagged releases require a Developer ID-signed app, a valid
+stapled ticket, and Gatekeeper approval. The current CI build does not obtain
+those credentials or perform notarization; keep producing QA artifacts via
+manual workflow runs until release signing and notarization are configured.
+
 The bundle layout is:
 
 ```
