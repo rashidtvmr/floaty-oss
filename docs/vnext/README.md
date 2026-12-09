@@ -82,3 +82,7 @@ Start with FXN-001; do not claim upstream parity from docs alone. Commit actual 
 ## 6. Petly subsystem
 
 See [PETLY.md](PETLY.md) for seven dependency-aware Petly work packages and thirty acceptance cases. Petly is a separate opt-in, share-visible local-first companion, not an expansion of the Floaty capture/answer authorization. Shared Rust policy gateway, permissioned observation, separate action adapter and scheduler, scoped profile/memory, user review, native-first desktop actions and optional computer-use fallback. All grants must be checked independently of provider selection and Floaty's existing capture session. Read-only planning may reuse the router; one authorized action executor controls side effects. No kernel privileges, covert monitoring, automatic form submission, or inherited capture-exclusion behavior. Cloud/remote/multi-device/voice extensions are separate optional capability milestones, not claims of current implementation.
+
+## 7. Five-platform native UI and common-server sync
+
+[MOBILE-SYNC.md](MOBILE-SYNC.md) is normative for FXN-045, SYN-010 and MOB-010 and supersedes earlier desktop-only UI and optional device-sync assumptions. Evaluate pure Rust Native Shell and Rune on all five OS before selecting a UI framework. Petly iOS/Android and authenticated common-server continuity are core requirements; optional cloud execution is separate. Local-only operation remains supported. No OS permissions or provider credentials transfer between devices. Native mobile restrictions and store policies are release gates.
