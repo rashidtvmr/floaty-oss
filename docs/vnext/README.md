@@ -2,7 +2,7 @@
 
 Status: **PROPOSED / spec-only**. No runtime implementation or test pass is implied. Base: `c9bc797be90cf733a92bb48055b7b94040abccb2` (main at drafting). Product name Floaty; retain SocketStream internal identifiers, settings and existing installations unless migration is explicitly tested.
 
-Read in order: this file, [provider architecture](PROVIDERS.md), [design system and screens](DESIGN.md), [quality, observability and release](QUALITY.md), [agent work plan](TASKS.json), [design tokens](tokens.json), [asset manifest](ASSETS.md). Existing AGENTS.md and docs/ACCEPTANCE.md remain mandatory. The vNext work must be implemented in bounded, independently reviewable worktrees, not a wholesale rewrite.
+Read in order: this file, [provider architecture](PROVIDERS.md), [Petly proactive companion](PETLY.md), [design system and screens](DESIGN.md), [quality, observability and release](QUALITY.md), [agent work plan](TASKS.json), [design tokens](tokens.json), [asset manifest](ASSETS.md). Existing AGENTS.md and docs/ACCEPTANCE.md remain mandatory. The vNext work must be implemented in bounded, independently reviewable worktrees, not a wholesale rewrite.
 
 ## 1. Product outcome and non-goals
 
@@ -20,12 +20,13 @@ A lightweight cross-platform, permission-based desktop companion for authorized 
 | FXN-001 | Freeze baseline and version shared contracts | Existing tests green; source inventory; fixture hashes; migration fixtures |
 | FXN-010 | T3 provider parity | Pinned upstream inventory; adapter parity matrix; contract and live smoke evidence per driver/platform |
 | FXN-020 | models.dev catalog, profiles and model pins | Offline cache, verified availability, pin persistence, capability gating |
-| FXN-030 | Ordered failover and provider racing | Deterministic virtual-clock tests, cost/disclosure, no cross-attempt token mixing |
+| FXN-030 | Ordered failover and provider racing | Deterministic virtual-clock tests, qualified response readiness (TTQR), cost/disclosure, no cross-attempt token mixing |
 | FXN-040 | Direct-answer prompt and evals | Versioned prompt, authorized practice corpus, measured quality/latency, refusal handling |
 | FXN-050 | Unified design system and all screens | Generated tokens/components, reference screenshots, cross-platform visual and accessibility evidence |
 | FXN-060 | Native overlay and Windows port | Pointer/keyboard/focus/drag/resize tests with real native host evidence and honest capability states |
 | FXN-070 | Observability and privacy | Redaction, opt-in, retention, health/cost/timing dashboards and fault injection |
 | FXN-080 | Test gates, signed releases, CI/CD | 99% measurable target, native test reports, reproducible installers, provenance and rollback |
+| PET-001–060 | Petly: visible proactive companion, scoped computer actions, profile/memory, tasks and approvals | PETLY.md; PET-A01..30; native/security/permission evidence |
 
 All IDs use MUST as a release-blocking requirement. An item is done only when implementation, tests and linked evidence exist. Unsupported platform behavior must be capability-gated and shown in diagnostics; no simulated UI may be presented as native verification.
 
@@ -77,3 +78,7 @@ User-selectable presets: Direct (default), Explain, Hint, Coding; prompt version
 
 ## 5. Agent instructions
 Start with FXN-001; do not claim upstream parity from docs alone. Commit actual source, tests, evidence and docs together per task after failing tests exist. Keep acceptance fixture changes separately reviewed, never change a test merely to pass. Use the dependency graph in TASKS.json and existing bounded runner, reconcile with current backlog schema/owners before importing. Release only after native evidence for claimed capabilities and all release gates; if a dependency cannot be met, publish a precise blocker, not a fake pass.
+
+## 6. Petly subsystem
+
+See [PETLY.md](PETLY.md) for seven dependency-aware Petly work packages and thirty acceptance cases. Petly is a separate opt-in, share-visible local-first companion, not an expansion of the Floaty capture/answer authorization. Shared Rust policy gateway, permissioned observation, separate action adapter and scheduler, scoped profile/memory, user review, native-first desktop actions and optional computer-use fallback. All grants must be checked independently of provider selection and Floaty's existing capture session. Read-only planning may reuse the router; one authorized action executor controls side effects. No kernel privileges, covert monitoring, automatic form submission, or inherited capture-exclusion behavior. Cloud/remote/multi-device/voice extensions are separate optional capability milestones, not claims of current implementation.
