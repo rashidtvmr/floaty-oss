@@ -68,6 +68,20 @@
       "state": "todo"
     },
     {
+      "id": "FXN-046",
+      "title": "Shared Rust motion system, OpenCode Android parity and motion playground",
+      "owner": "motion",
+      "dependencies": [
+        "FXN-045"
+      ],
+      "acceptance": [
+        "MOTION.md",
+        "tokens.json v2",
+        "MOT-A01..16"
+      ],
+      "state": "todo"
+    },
+    {
       "id": "FXN-050",
       "title": "Shared tokens and every setup screen",
       "owner": "ui",
@@ -75,7 +89,8 @@
         "FXN-001",
         "FXN-020",
         "FXN-030",
-        "FXN-045"
+        "FXN-045",
+        "FXN-046"
       ],
       "acceptance": [
         "DESIGN.md",
@@ -90,7 +105,8 @@
       "owner": "native",
       "dependencies": [
         "FXN-001",
-        "FXN-050"
+        "FXN-050",
+        "FXN-046"
       ],
       "acceptance": [
         "DESIGN.md native contract"
@@ -188,7 +204,8 @@
         "PET-020",
         "PET-030",
         "PET-040",
-        "FXN-050"
+        "FXN-050",
+        "FXN-046"
       ],
       "acceptance": [
         "PETLY.md PET-050",
@@ -222,7 +239,8 @@
       ],
       "acceptance": [
         "MOBILE-SYNC.md FXN-045",
-        "Native UI benchmark and platform evidence"
+        "Native UI benchmark and platform evidence",
+        "MOTION.md reference solver, gestures, IME and native frame benchmarking in both candidates"
       ],
       "state": "todo"
     },
@@ -248,11 +266,13 @@
       "dependencies": [
         "FXN-045",
         "PET-050",
-        "SYN-010"
+        "SYN-010",
+        "FXN-046"
       ],
       "acceptance": [
         "MOBILE-SYNC.md MOB-010",
-        "MOB-A01..07"
+        "MOB-A01..07",
+        "Native ActivityKit/WidgetKit/SwiftUI Dynamic Island, APNs state projection and fallback; MOB-A08..12"
       ],
       "state": "todo"
     },
@@ -270,11 +290,13 @@
         "FXN-070",
         "PET-060",
         "SYN-010",
-        "MOB-010"
+        "MOB-010",
+        "FXN-046"
       ],
       "acceptance": [
         "QUALITY.md",
-        "docs/ACCEPTANCE.md"
+        "docs/ACCEPTANCE.md",
+        "MOT-A01..16, MOB-A08..12 and five-platform native frame traces"
       ],
       "state": "todo"
     }
