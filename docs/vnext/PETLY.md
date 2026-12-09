@@ -102,3 +102,7 @@ Local visible suggestion mode + permission broker first; native bounded actions 
 ## Update: mobile and cross-device continuity (normative)
 
 [MOBILE-SYNC.md](MOBILE-SYNC.md) supersedes earlier optional device pairing/sync and desktop-only delivery assumptions: iOS/Android Petly and common-server synchronization are core scope. User account sync is explicit and local-only operation is supported. Cloud worker execution and voice remain optional. Mobile capability-gated surfaces do not inherit desktop observation/action grants, and Android Play policy and iOS sandbox restrictions are mandatory. See SYN-A01..15 and MOB-A01..07.
+
+## Shared motion and native mobile status
+
+PET-050 uses [MOTION.md](MOTION.md) and tokens.json v2 for the pet character, suggestions, gestures, sheets, task transitions and reduced motion. Mobile Petly includes ActivityKit Live Activities/Dynamic Island for active task progress on supported iPhones, following the system's motion and lifetime; see MOBILE-SYNC.md. Do not use this surface for an always-on snooper or persistent system-wide pet.
