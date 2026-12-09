@@ -74,7 +74,8 @@
       "dependencies": [
         "FXN-001",
         "FXN-020",
-        "FXN-030"
+        "FXN-030",
+        "FXN-045"
       ],
       "acceptance": [
         "DESIGN.md",
@@ -213,6 +214,49 @@
       "state": "todo"
     },
     {
+      "id": "FXN-045",
+      "title": "Rust-only Native Shell vs Rune five-platform benchmark and ADR",
+      "owner": "ui-architecture",
+      "dependencies": [
+        "FXN-001"
+      ],
+      "acceptance": [
+        "MOBILE-SYNC.md FXN-045",
+        "Native UI benchmark and platform evidence"
+      ],
+      "state": "todo"
+    },
+    {
+      "id": "SYN-010",
+      "title": "Common server sync, account/device identity and task continuity",
+      "owner": "sync",
+      "dependencies": [
+        "FXN-001",
+        "PET-030",
+        "PET-040"
+      ],
+      "acceptance": [
+        "MOBILE-SYNC.md SYN-010",
+        "SYN-A01..15"
+      ],
+      "state": "todo"
+    },
+    {
+      "id": "MOB-010",
+      "title": "Native iOS and Android Petly companion, permissions and lifecycle",
+      "owner": "mobile",
+      "dependencies": [
+        "FXN-045",
+        "PET-050",
+        "SYN-010"
+      ],
+      "acceptance": [
+        "MOBILE-SYNC.md MOB-010",
+        "MOB-A01..07"
+      ],
+      "state": "todo"
+    },
+    {
       "id": "FXN-080",
       "title": "Native test matrix, coverage and signed release",
       "owner": "release",
@@ -224,7 +268,9 @@
         "FXN-050",
         "FXN-060",
         "FXN-070",
-        "PET-060"
+        "PET-060",
+        "SYN-010",
+        "MOB-010"
       ],
       "acceptance": [
         "QUALITY.md",
@@ -236,13 +282,15 @@
   "optional_milestones": [
     {
       "id": "PET-OPT-001",
-      "title": "Separately authorized cloud worker, device pairing and voice",
+      "title": "Separately authorized cloud worker and voice",
       "dependencies": [
-        "PET-060"
+        "PET-060",
+        "SYN-010",
+        "MOB-010"
       ],
       "state": "proposed",
       "acceptance": [
-        "PETLY.md optional remote/device/voice constraints; PET-A27 if implemented",
+        "PETLY.md optional remote/cloud/voice constraints and MOBILE-SYNC.md execution separation",
         "independent security review and actual runtime proof"
       ]
     }
