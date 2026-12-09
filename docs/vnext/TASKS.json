@@ -49,7 +49,8 @@
       ],
       "acceptance": [
         "PROVIDERS.md sections 3-4",
-        "RTE-01..20"
+        "RTE-01..30",
+        "Response readiness gate and TTQR, first usable / first complete response"
       ],
       "state": "todo"
     },
@@ -108,6 +109,110 @@
       "state": "todo"
     },
     {
+      "id": "PET-001",
+      "title": "Petly scoped permission broker and grant monitor",
+      "owner": "petly-policy",
+      "dependencies": [
+        "FXN-001"
+      ],
+      "acceptance": [
+        "PETLY.md PET-001",
+        "PET-A01,A07,A12,A14,A20,A21,A24"
+      ],
+      "state": "todo"
+    },
+    {
+      "id": "PET-010",
+      "title": "Visible Snoop mode and proactive suggestions",
+      "owner": "petly-observe",
+      "dependencies": [
+        "PET-001"
+      ],
+      "acceptance": [
+        "PETLY.md PET-010",
+        "PET-A02..04,A13,A26"
+      ],
+      "state": "todo"
+    },
+    {
+      "id": "PET-020",
+      "title": "Native desktop action adapters and controlled computer-use fallback",
+      "owner": "petly-native",
+      "dependencies": [
+        "PET-001",
+        "PET-010",
+        "FXN-060"
+      ],
+      "acceptance": [
+        "PETLY.md PET-020",
+        "PET-A05..12,A21..23"
+      ],
+      "state": "todo"
+    },
+    {
+      "id": "PET-030",
+      "title": "Local profile, protected memory and form mappings",
+      "owner": "petly-data",
+      "dependencies": [
+        "PET-001"
+      ],
+      "acceptance": [
+        "PETLY.md PET-030",
+        "PET-A05,A06,A15,A16"
+      ],
+      "state": "todo"
+    },
+    {
+      "id": "PET-040",
+      "title": "Persistent local goals, scheduler, connectors and task engine",
+      "owner": "petly-task",
+      "dependencies": [
+        "PET-001",
+        "PET-020",
+        "PET-030",
+        "FXN-030"
+      ],
+      "acceptance": [
+        "PETLY.md PET-040",
+        "PET-A17..19,A22,A23,A28"
+      ],
+      "state": "todo"
+    },
+    {
+      "id": "PET-050",
+      "title": "Pet character and all shared settings/review screens",
+      "owner": "petly-ui",
+      "dependencies": [
+        "PET-010",
+        "PET-020",
+        "PET-030",
+        "PET-040",
+        "FXN-050"
+      ],
+      "acceptance": [
+        "PETLY.md PET-050",
+        "DESIGN.md",
+        "tokens.json",
+        "PET-A25"
+      ],
+      "state": "todo"
+    },
+    {
+      "id": "PET-060",
+      "title": "Petly native verification, privacy/security and release gate",
+      "owner": "petly-qa",
+      "dependencies": [
+        "PET-050",
+        "FXN-070"
+      ],
+      "acceptance": [
+        "PETLY.md PET-060",
+        "PET-A01..30",
+        "QUALITY.md"
+      ],
+      "state": "todo"
+    },
+    {
       "id": "FXN-080",
       "title": "Native test matrix, coverage and signed release",
       "owner": "release",
@@ -118,13 +223,28 @@
         "FXN-040",
         "FXN-050",
         "FXN-060",
-        "FXN-070"
+        "FXN-070",
+        "PET-060"
       ],
       "acceptance": [
         "QUALITY.md",
         "docs/ACCEPTANCE.md"
       ],
       "state": "todo"
+    }
+  ],
+  "optional_milestones": [
+    {
+      "id": "PET-OPT-001",
+      "title": "Separately authorized cloud worker, device pairing and voice",
+      "dependencies": [
+        "PET-060"
+      ],
+      "state": "proposed",
+      "acceptance": [
+        "PETLY.md optional remote/device/voice constraints; PET-A27 if implemented",
+        "independent security review and actual runtime proof"
+      ]
     }
   ]
 }
