@@ -1,0 +1,130 @@
+{
+  "schema_version": 1,
+  "max_parallel_agents": 4,
+  "status": "proposed; reconcile with existing tasks/backlog.json before scheduling",
+  "tasks": [
+    {
+      "id": "FXN-001",
+      "title": "Baseline, contracts and migration",
+      "owner": "core",
+      "dependencies": [],
+      "acceptance": [
+        "README.md",
+        "QUALITY.md"
+      ],
+      "state": "todo"
+    },
+    {
+      "id": "FXN-010",
+      "title": "Pinned upstream adapter parity and bridge",
+      "owner": "providers",
+      "dependencies": [
+        "FXN-001"
+      ],
+      "acceptance": [
+        "PROVIDERS.md section 1"
+      ],
+      "state": "todo"
+    },
+    {
+      "id": "FXN-020",
+      "title": "Model catalog and profile pins",
+      "owner": "catalog",
+      "dependencies": [
+        "FXN-001"
+      ],
+      "acceptance": [
+        "PROVIDERS.md section 2"
+      ],
+      "state": "todo"
+    },
+    {
+      "id": "FXN-030",
+      "title": "Failover and race reducer",
+      "owner": "router",
+      "dependencies": [
+        "FXN-001",
+        "FXN-010",
+        "FXN-020"
+      ],
+      "acceptance": [
+        "PROVIDERS.md sections 3-4",
+        "RTE-01..20"
+      ],
+      "state": "todo"
+    },
+    {
+      "id": "FXN-040",
+      "title": "Authorized direct-answer quality evaluation",
+      "owner": "prompt",
+      "dependencies": [
+        "FXN-001",
+        "FXN-010"
+      ],
+      "acceptance": [
+        "README.md section 4"
+      ],
+      "state": "todo"
+    },
+    {
+      "id": "FXN-050",
+      "title": "Shared tokens and every setup screen",
+      "owner": "ui",
+      "dependencies": [
+        "FXN-001",
+        "FXN-020",
+        "FXN-030"
+      ],
+      "acceptance": [
+        "DESIGN.md",
+        "tokens.json",
+        "ASSETS.md"
+      ],
+      "state": "todo"
+    },
+    {
+      "id": "FXN-060",
+      "title": "Native overlay parity and Windows platform",
+      "owner": "native",
+      "dependencies": [
+        "FXN-001",
+        "FXN-050"
+      ],
+      "acceptance": [
+        "DESIGN.md native contract"
+      ],
+      "state": "todo"
+    },
+    {
+      "id": "FXN-070",
+      "title": "Redacted local telemetry and opt-in OTLP",
+      "owner": "observability",
+      "dependencies": [
+        "FXN-001"
+      ],
+      "acceptance": [
+        "QUALITY.md observability"
+      ],
+      "state": "todo"
+    },
+    {
+      "id": "FXN-080",
+      "title": "Native test matrix, coverage and signed release",
+      "owner": "release",
+      "dependencies": [
+        "FXN-010",
+        "FXN-020",
+        "FXN-030",
+        "FXN-040",
+        "FXN-050",
+        "FXN-060",
+        "FXN-070"
+      ],
+      "acceptance": [
+        "QUALITY.md",
+        "docs/ACCEPTANCE.md"
+      ],
+      "state": "todo"
+    }
+  ]
+}
