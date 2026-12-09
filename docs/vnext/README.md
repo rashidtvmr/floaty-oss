@@ -2,7 +2,7 @@
 
 Status: **PROPOSED / spec-only**. No runtime implementation or test pass is implied. Base: `c9bc797be90cf733a92bb48055b7b94040abccb2` (main at drafting). Product name Floaty; retain SocketStream internal identifiers, settings and existing installations unless migration is explicitly tested.
 
-Read in order: this file, [provider architecture](PROVIDERS.md), [Petly proactive companion](PETLY.md), [design system and screens](DESIGN.md), [quality, observability and release](QUALITY.md), [agent work plan](TASKS.json), [design tokens](tokens.json), [asset manifest](ASSETS.md). Existing AGENTS.md and docs/ACCEPTANCE.md remain mandatory. The vNext work must be implemented in bounded, independently reviewable worktrees, not a wholesale rewrite.
+Read in order: this file, [provider architecture](PROVIDERS.md), [Petly proactive companion](PETLY.md), [design system and screens](DESIGN.md), [shared motion](MOTION.md), [mobile and sync](MOBILE-SYNC.md), [quality, observability and release](QUALITY.md), [agent work plan](TASKS.json), [design tokens](tokens.json), [asset manifest](ASSETS.md). Existing AGENTS.md and docs/ACCEPTANCE.md remain mandatory. The vNext work must be implemented in bounded, independently reviewable worktrees, not a wholesale rewrite.
 
 ## 1. Product outcome and non-goals
 
@@ -86,3 +86,19 @@ See [PETLY.md](PETLY.md) for seven dependency-aware Petly work packages and thir
 ## 7. Five-platform native UI and common-server sync
 
 [MOBILE-SYNC.md](MOBILE-SYNC.md) is normative for FXN-045, SYN-010 and MOB-010 and supersedes earlier desktop-only UI and optional device-sync assumptions. Evaluate pure Rust Native Shell and Rune on all five OS before selecting a UI framework. Petly iOS/Android and authenticated common-server continuity are core requirements; optional cloud execution is separate. Local-only operation remains supported. No OS permissions or provider credentials transfer between devices. Native mobile restrictions and store policies are release gates.
+
+## 8. Consolidated vNext technology stack and motion
+
+| Layer | Normative direction / status |
+| --- | --- |
+| Shared UI | Pure Rust Native Shell (preferred candidate) versus Rune; FXN-045 five-platform evidence/ADR determines selection; no QuickJS or WebView in production UI. |
+| Motion | Shared pure Rust analytical spring solver and semantic tokens, OpenCode Android pinned reference, FXN-046. |
+| Native platform glue | AppKit/AX, Win32/UIA, GTK/AT-SPI/portals, Swift iOS ActivityKit/WidgetKit/SwiftUI, Android Kotlin platform APIs. |
+| Domain | Existing Rust + Tokio; shared router, capture, permission broker, Petly scheduler/reducer; no duplicate per-OS business logic. |
+| Agent integration | Isolated T3-derived protocol adapters; desktop-only TypeScript/Node sidecar where required, not a UI runtime or full T3 app installation. |
+| Providers | models.dev metadata, verified native API adapters, local and agent profiles, model pins, fallback and TTQR-based racing. |
+| Local storage | SQLite/outbox for synced state, OS secure credential storage; preserve and migrate existing settings safely. |
+| Common server | Proposed Rust Axum/Tokio + PostgreSQL, durable sync events, authenticated device/task leases, encrypted opt-in artifacts, WebSocket/SSE hints, APNs/FCM. |
+| Telemetry/release | Redacted tracing/opt-in OTLP, 99% changed first-party coverage target, five-platform native QA and signed CI/CD. |
+
+See [MOTION.md](MOTION.md) for mandatory motion acceptance and [MOBILE-SYNC.md](MOBILE-SYNC.md) for native iOS Dynamic Island task status and device continuity. UI framework/server deployment decisions are pending ADR and measured proof; this is a spec, not implementation.
