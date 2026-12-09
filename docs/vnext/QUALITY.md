@@ -14,3 +14,7 @@ Instrument raw TTFT separately from TTQR (qualified response), completed-respons
 ## Mobile and sync release gates
 
 [MOBILE-SYNC.md](MOBILE-SYNC.md) adds FXN-045, SYN-010 and MOB-010; benchmark UI before rewrite, run SYN-A01..15 and MOB-A01..07, validate five-platform builds, real mobile hardware, app-store policy, account/device isolation, key lifecycle, tenant auth, conflict resolution, fencing/idempotency and offline recovery. Maintain >=99% changed first-party coverage target across sync server/client and mobile glue. Mobile signing and store submission require independent review; cloud execution is not part of the core sync gate.
+
+## Native motion release gate
+
+Run MOT-A01..16 in [MOTION.md](MOTION.md), including reference vectors, role/token generator parity, interruption/velocity and gesture invariants, streaming/IME/scroll tests, live OS reduced-motion updates, coherent hit-testing, no idle repaint, actual frame presentation metrics, battery/thermal and playground replay. Capture native five-platform traces and documented limits; source inspection is not measured parity. iOS ActivityKit MOB-A08..12 are mandatory on supported devices, including APNs throttling/out-of-order/revoke/end and privacy. Keep coverage and evidence requirements; never claim 120Hz without measuring actual presentation.
