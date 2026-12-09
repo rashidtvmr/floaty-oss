@@ -10,3 +10,7 @@ Extend existing workflows instead of replacing them blindly. PR jobs: fmt, clipp
 
 ## vNext additions: race readiness and Petly
 Instrument raw TTFT separately from TTQR (qualified response), completed-response latency and gate outcome/version. Report false-ready and missed-ready rates on reviewed synthetic fixtures, no answer text in telemetry. Add RTE-21..30 to required router acceptance. Petly release gates add PET-A01..30 and an independently reviewed permission/approval broker, consent and revocation race tests, native action and visible sharing checks with authorized synthetic data, form-readback, task scheduler restart/idempotency, memory deletion, tool injection tests, and confirmation that no Petly grants are inherited from Floaty. PETLY.md specifies additional redaction and release conditions. Optional remote/device/cloud capability cannot be marked ready without its own security and native evidence.
+
+## Mobile and sync release gates
+
+[MOBILE-SYNC.md](MOBILE-SYNC.md) adds FXN-045, SYN-010 and MOB-010; benchmark UI before rewrite, run SYN-A01..15 and MOB-A01..07, validate five-platform builds, real mobile hardware, app-store policy, account/device isolation, key lifecycle, tenant auth, conflict resolution, fencing/idempotency and offline recovery. Maintain >=99% changed first-party coverage target across sync server/client and mobile glue. Mobile signing and store submission require independent review; cloud execution is not part of the core sync gate.
