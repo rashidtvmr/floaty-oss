@@ -98,3 +98,7 @@ Telemetry event categories only: observation/session started/stopped (no app nam
 
 ## Delivery and non-goals
 Local visible suggestion mode + permission broker first; native bounded actions + synthetic form workflow second; memory/task scheduler and connectors third; UI parity and release gates; optional remote/cloud/multidevice/voice after local security proof. No guarantee that third-party runtimes, every application or every OS exposes all semantic actions. No actual privileged kernel access, covert surveillance, capture-exclusion features or safeguard bypass as part of Petly. No implementation done on spec branch.
+
+## Update: mobile and cross-device continuity (normative)
+
+[MOBILE-SYNC.md](MOBILE-SYNC.md) supersedes earlier optional device pairing/sync and desktop-only delivery assumptions: iOS/Android Petly and common-server synchronization are core scope. User account sync is explicit and local-only operation is supported. Cloud worker execution and voice remain optional. Mobile capability-gated surfaces do not inherit desktop observation/action grants, and Android Play policy and iOS sandbox restrictions are mandatory. See SYN-A01..15 and MOB-A01..07.
