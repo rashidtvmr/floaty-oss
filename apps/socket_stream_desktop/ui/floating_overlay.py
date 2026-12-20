@@ -613,9 +613,8 @@ class FloatingOverlay:
         # Wheel/trackpad scrolling must outrank a render's pending restore.
         self.answer_scroll.connect("scroll-event", self._on_answer_scroll)
         self.answer_stack.add_named(self.answer_scroll, "answer")
-        # The production reader is a vertically stacked, scrollable chat feed.
-        # Keep the legacy answer widgets as an inert compatibility surface; the
-        # reader owns presentation and preserves each question/answer pair.
+        self.answer_scroll.set_no_show_all(True)
+        # The production reader preserves each question/answer pair in a scrollable feed.
         self.chat_scroll = Gtk.ScrolledWindow()
         self.chat_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         self.answer_stack.add_named(self.chat_scroll, "conversation")
@@ -1136,11 +1135,18 @@ class FloatingOverlay:
         alpha = self.opacity if self._has_alpha else 1.0
         from ui_theme import resolved_theme
         light = resolved_theme(self.theme) == "light"
+        self.conversation.apply_theme(light)
         background = "248,250,253" if light else "23,23,28"
         foreground = "#202735" if light else "#edf0f4"
         muted = "#53647a" if light else "#abb9c9"
+        panel_background = (
+            f"background-color: rgba({background},{alpha}); "
+            if light else
+            f"background-color: rgba({background},{alpha}); "
+            f"background-image: linear-gradient(145deg, rgba(45,50,87,{alpha}), rgba(25,28,49,{alpha})); "
+        )
         self._surface_css.load_from_data((
-            f"#socket-stream-answer-panel .ss-panel, #socket-stream-answer-panel .ss-command-bar {{ background-color: rgba({background},{alpha}); }}\n"
+            f"#socket-stream-answer-panel .ss-panel, #socket-stream-answer-panel .ss-command-bar {{ {panel_background}}}\n"
             f"#socket-stream-answer-panel .ss-answer {{ font-size: {self.font_size}px; }}\n"
             f"#socket-stream-answer-panel label, #socket-stream-answer-panel .ss-answer, #socket-stream-answer-panel .ss-answer text {{ color: {foreground}; }}\n"
             f"#socket-stream-answer-panel .ss-muted, #socket-stream-answer-panel .ss-transcript text {{ color: {muted}; }}\n"
@@ -1737,6 +1743,16 @@ class FloatingOverlay:
                 else:
                     buffer.insert_with_tags_by_name(buffer.get_end_iter(), text, tag)
             self._rendered_runs = runs
+        view = self._model.state.display_snapshot()
+        self.conversation.update(
+            self._model.state.history(),
+            pinned_id=view["request_id"] if view["pinned"] else "",
+            session_id=view["session_id"],
+        )
+        if self.conversation.card_count():
+            self.answer_stack.set_visible_child_name("conversation")
+            self.copy_button.set_sensitive(bool(self.answer_text().strip()))
+            return False  # The conversation reader manages its own scroll position.
         self.answer_stack.set_visible_child_name("answer" if runs else "empty")
         self._sync_turn_pins()
         self.copy_button.set_sensitive(bool(self.answer_text().strip()))
@@ -1807,12 +1823,17 @@ class FloatingOverlay:
         self._raw_answer = state["answer"]
         # Source/history changes may occur without any change to the selected
         # answer, especially while an older question is pinned.
-        self._schedule_render()
-        self.conversation.update(self._model.state.history(),
-                                 pinned_id=state.get("request_id") if state.get("pinned") else "",
-                                 session_id=state.get("session_id", ""))
-        if self.conversation.card_count() and key_changed and state.get("pinned"):
-            self.conversation.jump(state["request_id"])
+        self.conversation.update(
+            self._model.state.history(),
+            pinned_id=state["request_id"] if state["pinned"] else "",
+            session_id=state["session_id"],
+        )
+        if self.conversation.card_count():
+            self.answer_stack.set_visible_child_name("conversation")
+            if state["pinned"] and key_changed:
+                self.conversation.jump(state["request_id"])
+        else:
+            self._schedule_render()
         sources = {"screen": "Screen", "accessibility": "Accessibility", "ocr": "Local OCR",
                    "microphone": "Microphone", "playback": "System audio", "file": "Imported",
                    "manual": "Typed question"}

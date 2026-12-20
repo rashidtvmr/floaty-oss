@@ -117,11 +117,19 @@ class ConversationLayoutContract(unittest.TestCase):
     def test_linux_panel_uses_bounded_history_reader(self):
         source = (UI / "floating_overlay.py").read_text()
         self.assertIn("from conversation_reader import ConversationReader", source)
-        self.assertIn("self.conversation.update(self._model.state.history()", source)
+        self.assertIn("self.conversation.update(", source)
+        self.assertIn("self.conversation.set_motion_duration(duration)", source)
+        self.assertIn('"conversation"', source)
+        self.assertIn("linear-gradient(145deg, rgba(45,50,87,{alpha}), rgba(25,28,49,{alpha}))", source)
+        self.assertIn("if light else", source)
+        self.assertIn("background-color: rgba({background},{alpha}); ", source)
         reader = (UI / "conversation_reader.py").read_text()
         self.assertIn("Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)", reader)
         self.assertIn("reorder_child(question, 0)", reader)
         self.assertIn("def update(self, history", reader)
+        runs = (UI / "answer_format.py").read_text()
+        self.assertIn("def conversation_turn_runs(item", runs)
+        self.assertIn('"turn_question"', runs)
 
     def test_macos_panel_has_scrollable_vertical_question_answer_feed(self):
         source = (UI / "mac-app.swift").read_text()
